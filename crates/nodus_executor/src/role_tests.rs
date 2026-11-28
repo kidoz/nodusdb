@@ -416,6 +416,32 @@ fn role_ddl_authority() {
 }
 
 #[test]
+fn delegated_role_creation_checks_attributes_before_catalog_writes() {
+    let h = Harness::new();
+    let (_, ctx) = h.principal("role_admin");
+    h.sql("ALTER ROLE role_admin CREATEROLE").unwrap();
+    h.run(&ctx, "CREATE ROLE ordinary LOGIN").unwrap();
+    for attribute in ["SUPERUSER", "REPLICATION", "BYPASSRLS", "CREATEDB"] {
+        let error = h
+            .run(&ctx, &format!("CREATE ROLE restricted {attribute}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error_fields(&error).contains(&("code", "42501")), "{error}");
+        assert!(h.catalog.get_principal_by_name("restricted").is_err());
+        let error = h
+            .run(&ctx, &format!("ALTER ROLE ordinary {attribute}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error_fields(&error).contains(&("code", "42501")), "{error}");
+    }
+    h.sql("ALTER ROLE role_admin CREATEDB").unwrap();
+    h.run(&ctx, "CREATE ROLE db_creator CREATEDB").unwrap();
+    h.run(&ctx, "ALTER ROLE ordinary CREATEDB").unwrap();
+    h.sql("CREATE ROLE privileged SUPERUSER REPLICATION BYPASSRLS")
+        .unwrap();
+}
+
+#[test]
 fn set_role_switches_the_session() {
     let h = Harness::new();
     let (_role, role_ctx) = h.principal("sa");

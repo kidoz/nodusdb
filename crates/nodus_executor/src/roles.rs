@@ -100,6 +100,39 @@ impl MemExecutor {
         self.is_superuser(ctx) || self.effective_attributes(ctx).create_role
     }
 
+    fn check_role_attributes(
+        &self,
+        ctx: &ExecutionContext,
+        operation: &str,
+        superuser_only: [(bool, &str); 3],
+        create_db: bool,
+    ) -> Result<()> {
+        if self.is_superuser(ctx) {
+            return Ok(());
+        }
+        for (requested, attribute) in superuser_only {
+            if requested {
+                return Err(DbError::new(format!("permission denied to {operation} role"))
+                    .detail(format!(
+                        "Only roles with the SUPERUSER attribute may change the {attribute} attribute."
+                    ))
+                    .code("42501")
+                    .into());
+            }
+        }
+        if create_db && !self.effective_attributes(ctx).create_db {
+            return Err(
+                DbError::new(format!("permission denied to {operation} role"))
+                    .detail(
+                        "Only roles with the CREATEDB attribute may change the CREATEDB attribute.",
+                    )
+                    .code("42501")
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Whether the effective principal holds `role` membership with the
     /// admin option (or is the role itself), which lets it grant it onward.
     fn may_administer_role(&self, ctx: &ExecutionContext, role: PrincipalId) -> bool {
@@ -160,6 +193,16 @@ impl MemExecutor {
                 .code("42501")
                 .into());
         }
+        self.check_role_attributes(
+            ctx,
+            "create",
+            [
+                (attributes.superuser, "SUPERUSER"),
+                (attributes.replication, "REPLICATION"),
+                (attributes.bypass_rls, "BYPASSRLS"),
+            ],
+            attributes.create_db,
+        )?;
         if name.eq_ignore_ascii_case(nodus_catalog::PUBLIC_ROLE) {
             anyhow::bail!("role name \"{name}\" is reserved");
         }
@@ -201,22 +244,16 @@ impl MemExecutor {
     ) -> Result<crate::QueryOutput> {
         let principal = self.role_named(&name)?;
         if let AlterRoleAction::Attributes { patch } = &action {
-            // `SUPERUSER`, `REPLICATION`, and `BYPASSRLS` are the
-            // superuser's to change.
-            for (changed, attribute) in [
-                (patch.superuser.is_some(), "SUPERUSER"),
-                (patch.replication.is_some(), "REPLICATION"),
-                (patch.bypass_rls.is_some(), "BYPASSRLS"),
-            ] {
-                if changed && !self.is_superuser(ctx) {
-                    return Err(DbError::new("permission denied to alter role")
-                        .detail(format!(
-                            "Only roles with the SUPERUSER attribute may change the {attribute} attribute."
-                        ))
-                        .code("42501")
-                        .into());
-                }
-            }
+            self.check_role_attributes(
+                ctx,
+                "alter",
+                [
+                    (patch.superuser.is_some(), "SUPERUSER"),
+                    (patch.replication.is_some(), "REPLICATION"),
+                    (patch.bypass_rls.is_some(), "BYPASSRLS"),
+                ],
+                patch.create_db.is_some(),
+            )?;
         }
         if !self.may_create_role(ctx) || !self.may_administer_role(ctx, principal.id) {
             return Err(DbError::new("permission denied to alter role")

@@ -52,6 +52,41 @@ async fn no_recipient_grants(admin: &Client) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn role_attribute_delegation_rechecks_authority_at_execution() {
+    let server = TestServer::start_with_transactional_ddl().await.unwrap();
+    let admin = connect(&server, "nodus").await;
+    admin
+        .batch_execute("CREATE ROLE role_admin LOGIN PASSWORD 'nodus' CREATEROLE CREATEDB")
+        .await
+        .unwrap();
+    let delegated = connect(&server, "role_admin").await;
+    let statement = delegated
+        .prepare("CREATE ROLE db_creator CREATEDB")
+        .await
+        .unwrap();
+    admin
+        .batch_execute("ALTER ROLE role_admin NOCREATEDB")
+        .await
+        .unwrap();
+    let error = delegated.execute(&statement, &[]).await.unwrap_err();
+    assert_eq!(error.code().unwrap().code(), "42501");
+    let count: i64 = admin
+        .query_one(
+            "SELECT COUNT(*) FROM pg_roles WHERE rolname = 'db_creator'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0);
+    delegated
+        .batch_execute("CREATE ROLE db_creator LOGIN")
+        .await
+        .unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mixed_privileges_cannot_escalate_delegation() {
     let (server, admin, delegator) = fixture().await;
     for privileges in ["SELECT, UPDATE", "UPDATE, SELECT", "ALL"] {

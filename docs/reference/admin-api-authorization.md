@@ -82,6 +82,13 @@ replacement identity or a different database.
 
 ## SQL privilege delegation
 
+A role with `CREATEROLE` can create ordinary login and group roles. Only a
+superuser can create a role with `SUPERUSER`, `REPLICATION`, or `BYPASSRLS`,
+or change those attributes on an existing role. A delegated role administrator
+must also hold `CREATEDB` to confer it on a new role or change it on a role
+they administer. A denied attribute request returns SQLSTATE `42501` before
+the catalog change.
+
 SQL `GRANT` validates every requested privilege, target, and grantee before
 publishing grants. The caller must own the target, hold explicit authority to
 manage grants on the target or globally, be a superuser, or hold the grant option
