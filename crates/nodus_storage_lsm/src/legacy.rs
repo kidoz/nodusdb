@@ -143,7 +143,9 @@ pub fn migrate_legacy_manifest(
             !records.iter().any(|record| matches!(
                 record,
                 WalRecord::V1(
-                    WalRecordV1::SegmentHeader { .. } | WalRecordV1::CommitTxnBatchV1 { .. }
+                    WalRecordV1::SegmentHeader { .. }
+                        | WalRecordV1::CommitTxnBatchV1 { .. }
+                        | WalRecordV1::ClearIntentV6 { .. }
                 )
             )),
             "modern WAL records in {}; restore its original manifest instead of legacy migration",

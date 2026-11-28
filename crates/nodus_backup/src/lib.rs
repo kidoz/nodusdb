@@ -1388,6 +1388,12 @@ impl BackupOrchestrator {
                         active_txns.remove(&txn_id);
                         report.aborts_applied += 1;
                     }
+                    WalRecordV1::ClearIntentV6 { txn_id, key } => {
+                        if !is_backup_excluded_key(&key) {
+                            kv.delete_intent(txn_id, Bytes::from(key))?;
+                        }
+                        active_txns.insert(txn_id);
+                    }
                     // Lineage/metadata records carry no replayable mutation.
                     WalRecordV1::Checkpoint { .. } | WalRecordV1::SegmentHeader { .. } => {}
                 }

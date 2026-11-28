@@ -51,6 +51,11 @@ pub(super) fn scan_chain(
         );
         let path = dir.join(format!("{id}.log"));
         let scan = FileWalEngine::scan(&path, key)?;
+        ensure!(
+            id == active || !scan.needs_repair(),
+            "invalid tail in sealed WAL {}",
+            path.display()
+        );
         for (position, record) in scan.records().iter().enumerate() {
             if matches!(record, WalRecord::V1(WalRecordV1::SegmentHeader { .. })) {
                 ensure!(

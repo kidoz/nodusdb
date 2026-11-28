@@ -237,50 +237,43 @@ fn wal_archive_txn_index(
     bytes: &[u8],
     wal_key: Option<[u8; 32]>,
 ) -> anyhow::Result<(Vec<String>, Vec<WalCommittedTxn>, Option<u64>)> {
-    use nodus_storage_wal::{FileWalEngine, WalEngine, WalRecord, WalRecordV1};
-
-    let path = std::env::temp_dir().join(format!("nodus-wal-index-{}.log", uuid::Uuid::new_v4()));
-    std::fs::write(&path, bytes)?;
-    let result = (|| {
-        let wal = FileWalEngine::with_encryption(&path, wal_key)?;
-        let records = wal.recover()?;
-        let mut record_txn_ids = Vec::new();
-        let mut committed_txns = Vec::new();
-        // The segment's lineage: the WAL-segment id this one follows (`None` for
-        // the first/root segment, or a segment written before lineage records).
-        let mut predecessor = None;
-        for record in records {
-            let WalRecord::V1(record) = record;
-            match record {
-                WalRecordV1::SegmentHeader { predecessor: prev } => {
-                    predecessor = prev;
-                }
-                WalRecordV1::BeginTxn { txn_id }
-                | WalRecordV1::WriteIntent { txn_id, .. }
-                | WalRecordV1::DeleteIntent { txn_id, .. } => {
-                    record_txn_ids.push(txn_id.0.to_string());
-                }
-                WalRecordV1::CommitTxn { txn_id, commit_ts } => {
-                    committed_txns.push(WalCommittedTxn {
+    use nodus_storage_wal::{FileWalEngine, WalRecord, WalRecordV1};
+    let records = FileWalEngine::inspect_bytes("closed segment", bytes, wal_key)?;
+    let mut record_txn_ids = Vec::new();
+    let mut committed_txns = Vec::new();
+    // The segment's lineage: the WAL-segment id this one follows (`None` for
+    // the first/root segment, or a segment written before lineage records).
+    let mut predecessor = None;
+    for record in records {
+        let WalRecord::V1(record) = record;
+        match record {
+            WalRecordV1::SegmentHeader { predecessor: prev } => {
+                predecessor = prev;
+            }
+            WalRecordV1::BeginTxn { txn_id }
+            | WalRecordV1::WriteIntent { txn_id, .. }
+            | WalRecordV1::DeleteIntent { txn_id, .. }
+            | WalRecordV1::ClearIntentV6 { txn_id, .. } => {
+                record_txn_ids.push(txn_id.0.to_string());
+            }
+            WalRecordV1::CommitTxn { txn_id, commit_ts } => {
+                committed_txns.push(WalCommittedTxn {
+                    txn_id: txn_id.0.to_string(),
+                    commit_ts,
+                });
+            }
+            WalRecordV1::CommitTxnBatchV1 { commits } => {
+                committed_txns.extend(commits.into_iter().map(|(txn_id, commit_ts)| {
+                    WalCommittedTxn {
                         txn_id: txn_id.0.to_string(),
                         commit_ts,
-                    });
-                }
-                WalRecordV1::CommitTxnBatchV1 { commits } => {
-                    committed_txns.extend(commits.into_iter().map(|(txn_id, commit_ts)| {
-                        WalCommittedTxn {
-                            txn_id: txn_id.0.to_string(),
-                            commit_ts,
-                        }
-                    }));
-                }
-                WalRecordV1::AbortTxn { .. } | WalRecordV1::Checkpoint { .. } => {}
+                    }
+                }));
             }
+            WalRecordV1::AbortTxn { .. } | WalRecordV1::Checkpoint { .. } => {}
         }
-        Ok((record_txn_ids, committed_txns, predecessor))
-    })();
-    let _ = std::fs::remove_file(&path);
-    result
+    }
+    Ok((record_txn_ids, committed_txns, predecessor))
 }
 
 async fn archive_closed_wal_segments(
@@ -2347,6 +2340,7 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         let (record_txn_ids, committed_txns, _predecessor) =
             wal_archive_txn_index(&bytes, None).unwrap();
+        assert!(wal_archive_txn_index(&bytes[..bytes.len() - 1], None).is_err());
         let _ = std::fs::remove_file(&path);
 
         assert!(record_txn_ids.contains(&txn_id.0.to_string()));

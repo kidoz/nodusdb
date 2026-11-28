@@ -1,7 +1,8 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::Context;
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{LittleEndian, ReadBytesExt};
+use crc32fast::hash as crc32;
 use nodus_storage_api::{Timestamp, TxnId};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,12 @@ pub enum WalRecordV1 {
     Checkpoint {
         ts: Timestamp,
     },
+    /// Level six and later. Removes only this owner's uncommitted version
+    /// of the key, preserving prior committed versions and sibling writes.
+    ClearIntentV6 {
+        txn_id: TxnId,
+        key: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,23 +74,16 @@ pub enum WalRecord {
 /// binary refuses to misreplay a record from a newer format.
 const WAL_RECORD_VERSION: u16 = 1;
 
-/// CRC32 (IEEE/reflected) of `data`, used to detect torn or corrupt WAL records
-/// on recovery. Bit-by-bit (no table) — WAL records are small, so the cost is
-/// negligible and it keeps the crate dependency-free.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
-
 pub trait WalEngine: Send + Sync {
     fn append(&self, record: WalRecord) -> anyhow::Result<u64>; // returns LSN
+    /// All-or-nothing publication of old-format undo records in one segment.
+    fn append_legacy_repair(&self, records: Vec<WalRecord>) -> anyhow::Result<()> {
+        let [record]: [WalRecord; 1] = records
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("atomic legacy repair unsupported by WAL"))?;
+        self.append(record)?;
+        self.sync()
+    }
     fn sync(&self) -> anyhow::Result<()>;
     /// Replays supported records. File-backed recovery may repair a torn tail,
     /// but authentication and record-decoding errors must preserve the file.
@@ -161,7 +161,26 @@ impl FileWalEngine {
         path: P,
         key: Option<[u8; 32]>,
     ) -> anyhow::Result<Vec<WalRecord>> {
-        let scan = Self::scan(path, key)?;
+        Self::require_complete(Self::scan(path, key)?)
+    }
+
+    /// Decode an immutable segment received from a backup repository or read
+    /// for archival. A partial frame invalidates the entire archive object.
+    pub fn inspect_bytes(
+        name: &str,
+        bytes: &[u8],
+        key: Option<[u8; 32]>,
+    ) -> anyhow::Result<Vec<WalRecord>> {
+        let cipher = key.map(|k| Aes256Gcm::new(&Key::<Aes256Gcm>::from(k)));
+        Self::require_complete(scan_reader(
+            Path::new(name),
+            bytes,
+            bytes.len() as u64,
+            cipher.as_ref(),
+        )?)
+    }
+
+    fn require_complete(scan: WalRecoveryScan) -> anyhow::Result<Vec<WalRecord>> {
         anyhow::ensure!(
             !scan.needs_repair(),
             "WAL {} at byte offset {}: incomplete or checksum-failing frame; read-only inspection does not repair tails",
@@ -208,39 +227,86 @@ impl FileWalEngine {
     }
 }
 
-impl WalEngine for FileWalEngine {
-    fn append(&self, record: WalRecord) -> anyhow::Result<u64> {
-        let mut file = self.file.lock().unwrap();
-        // Wrap the serialized record in a versioned envelope before framing, so a
-        // reader can dispatch on the record format version.
-        let mut data =
-            nodus_common::versioned::encode(WAL_RECORD_VERSION, &serde_json::to_vec(&record)?);
-
+impl FileWalEngine {
+    fn write_frame(&self, file: &mut File, record: WalRecord) -> anyhow::Result<()> {
+        // Assemble the original little-endian frame in one buffer. Even a small
+        // legacy Raft write appends multiple WAL frames. Writing each header
+        // field separately triples the number of file writes on that path.
+        const HEADER: usize = 8;
+        let mut frame = Vec::with_capacity(256);
+        frame.extend_from_slice(&[0; HEADER]);
+        frame.extend_from_slice(&nodus_common::versioned::encode(WAL_RECORD_VERSION, &[]));
+        serde_json::to_writer(&mut frame, &record)?;
         if let Some(cipher) = &self.cipher {
             let mut nonce_bytes = [0u8; 12];
             rand::rng().fill_bytes(&mut nonce_bytes);
-            let nonce = Nonce::from(nonce_bytes);
-            data = cipher
-                .encrypt(&nonce, data.as_ref())
-                .map_err(|e| anyhow::anyhow!("encryption failed: {}", e))?;
-            // Prepend nonce to data
-            let mut final_data = nonce_bytes.to_vec();
-            final_data.extend_from_slice(&data);
-            data = final_data;
+            let encrypted = cipher
+                .encrypt(&Nonce::from(nonce_bytes), &frame[HEADER..])
+                .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?;
+            frame.truncate(HEADER);
+            frame.extend_from_slice(&nonce_bytes);
+            frame.extend_from_slice(&encrypted);
         }
+        let length = u32::try_from(frame.len() - HEADER)?;
+        let checksum = crc32(&frame[HEADER..]);
+        frame[..4].copy_from_slice(&length.to_le_bytes());
+        frame[4..HEADER].copy_from_slice(&checksum.to_le_bytes());
+        file.write_all(&frame)?;
+        Ok(())
+    }
+}
 
-        let len = data.len() as u32;
-        let crc = crc32(&data);
+#[cfg(test)]
+fn legacy_repair_checkpoint(path: &Path, boundary: &str) {
+    if std::env::var_os("NODUS_TEST_REPAIR_WAL").as_deref() == Some(path.as_os_str())
+        && std::env::var("NODUS_TEST_REPAIR_BOUNDARY").as_deref() == Ok(boundary)
+    {
+        std::process::exit(74);
+    }
+}
 
-        // Frame: [len: u32][crc32: u32][payload]. The CRC lets recovery detect a
-        // torn or corrupt trailing record and stop cleanly rather than replaying
-        // garbage.
-        file.write_u32::<LittleEndian>(len)?;
-        file.write_u32::<LittleEndian>(crc)?;
-        file.write_all(&data)?;
-
+impl WalEngine for FileWalEngine {
+    fn append(&self, record: WalRecord) -> anyhow::Result<u64> {
+        let mut file = self.file.lock().unwrap();
+        self.write_frame(&mut file, record)?;
         // Return a dummy LSN for MVP
         Ok(0)
+    }
+
+    fn append_legacy_repair(&self, records: Vec<WalRecord>) -> anyhow::Result<()> {
+        if records.len() == 1 {
+            self.append(records.into_iter().next().expect("single record"))?;
+            return self.sync();
+        }
+        // Older readers understand abort and re-put, but must never recover
+        // only the abort prefix. Replace the active file with its byte-identical
+        // prefix plus every undo frame in a single rename. Exclude appenders
+        // until the new inode is installed as their file handle.
+        let mut active = self.file.lock().unwrap();
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut stage = tempfile::NamedTempFile::new_in(parent)?;
+        std::fs::set_permissions(stage.path(), active.metadata()?.permissions())?;
+        std::io::copy(&mut File::open(&self.path)?, stage.as_file_mut())?;
+        for record in records {
+            self.write_frame(stage.as_file_mut(), record)?;
+            #[cfg(test)]
+            legacy_repair_checkpoint(&self.path, "staging");
+        }
+        stage.as_file().sync_all()?;
+        let append_handle = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(stage.path())?;
+        stage.persist(&self.path)?;
+        #[cfg(test)]
+        legacy_repair_checkpoint(&self.path, "published");
+        *active = append_handle;
+        File::open(parent)?.sync_all()?;
+        Ok(())
     }
 
     fn sync(&self) -> anyhow::Result<()> {
@@ -259,7 +325,15 @@ impl WalEngine for FileWalEngine {
 fn read_records(path: &Path, cipher: Option<&Aes256Gcm>) -> anyhow::Result<WalRecoveryScan> {
     let file = File::open(path).with_context(|| format!("reading WAL {}", path.display()))?;
     let file_len = file.metadata()?.len();
-    let mut reader = BufReader::new(file);
+    scan_reader(path, BufReader::new(file), file_len, cipher)
+}
+
+fn scan_reader(
+    path: &Path,
+    mut reader: impl Read,
+    file_len: u64,
+    cipher: Option<&Aes256Gcm>,
+) -> anyhow::Result<WalRecoveryScan> {
     let mut records = Vec::new();
     // Offset just past the last fully-valid record. Only a torn frame may
     // reach tail repair; complete-frame authentication/decode errors return
@@ -291,8 +365,16 @@ fn read_records(path: &Path, cipher: Option<&Aes256Gcm>) -> anyhow::Result<WalRe
         reader
             .read_exact(&mut buf)
             .map_err(|e| frame_error(format!("failed to read frame payload: {e}")))?;
-        // Retain the existing checksum-based torn-write repair policy.
         if crc32(&buf) != crc {
+            // Torn-sector residue can extend past the last frame. A complete
+            // successor frame, however, makes discarding this suffix unsafe.
+            let remaining = file_len - valid_end - 8 - u64::from(len);
+            if remaining >= 8 {
+                let next = reader.read_u32::<LittleEndian>()?;
+                if u64::from(next) <= remaining - 8 {
+                    return Err(frame_error("checksum mismatch before end of WAL".into()));
+                }
+            }
             break;
         }
 
@@ -354,6 +436,7 @@ fn read_records(path: &Path, cipher: Option<&Aes256Gcm>) -> anyhow::Result<WalRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use byteorder::WriteBytesExt;
     use tempfile::NamedTempFile;
 
     #[test]
@@ -523,6 +606,56 @@ mod tests {
         file.write_u32::<LittleEndian>(crc32(payload)).unwrap();
         file.write_all(payload).unwrap();
         file.sync_data().unwrap();
+    }
+
+    #[test]
+    fn interrupted_legacy_repair_exposes_all_or_none_of_its_frames() {
+        if let Some(path) = std::env::var_os("NODUS_TEST_REPAIR_WAL") {
+            let wal = FileWalEngine::new(path).unwrap();
+            let txn_id = TxnId::new();
+            wal.append_legacy_repair(vec![
+                WalRecord::V1(WalRecordV1::AbortTxn { txn_id }),
+                WalRecord::V1(WalRecordV1::WriteIntent {
+                    txn_id,
+                    key: b"sibling".to_vec(),
+                    value: b"kept".to_vec(),
+                    started_at: Some(42),
+                }),
+            ])
+            .unwrap();
+            panic!("expected repair checkpoint to terminate process");
+        }
+        for boundary in ["staging", "published"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("1.log");
+            let wal = FileWalEngine::new(&path).unwrap();
+            wal.append(checkpoint(10)).unwrap();
+            wal.sync().unwrap();
+            drop(wal);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::interrupted_legacy_repair_exposes_all_or_none_of_its_frames",
+                ])
+                .env("NODUS_TEST_REPAIR_WAL", &path)
+                .env("NODUS_TEST_REPAIR_BOUNDARY", boundary)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(74));
+            let records = FileWalEngine::new(&path).unwrap().recover().unwrap();
+            let [WalRecord::V1(WalRecordV1::Checkpoint { ts: 10 }), rest @ ..] = records.as_slice()
+            else {
+                panic!("lost WAL prefix during {boundary}");
+            };
+            if boundary == "staging" {
+                assert!(rest.is_empty());
+            } else {
+                assert!(matches!(rest, [
+                    WalRecord::V1(WalRecordV1::AbortTxn {txn_id: a}),
+                    WalRecord::V1(WalRecordV1::WriteIntent {txn_id: b, key, value, started_at: Some(42)})
+                ] if a == b && key == b"sibling" && value == b"kept"));
+            }
+        }
     }
 
     #[test]

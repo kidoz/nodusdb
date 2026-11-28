@@ -102,6 +102,29 @@ fn header(predecessor: Option<u64>) -> WalRecord {
 }
 
 #[test]
+fn interior_checksum_failure_preserves_later_commits_for_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    put(&engine, "before", "one", 1);
+    let path = dir.path().join("1.log");
+    let offset = std::fs::metadata(&path).unwrap().len() as usize;
+    put(&engine, "middle", "two", 2);
+    put(&engine, "after", "three", 3);
+    drop(engine);
+    let original = std::fs::read(&path).unwrap();
+    let mut damaged = original.clone();
+    damaged[offset + 4] ^= 1;
+    std::fs::write(&path, damaged).unwrap();
+    assert!(rejected_without_changes(dir.path()).contains("checksum mismatch"));
+    std::fs::write(&path, original).unwrap();
+    let recovered = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    assert_eq!(
+        recovered.get(b"after", 3).unwrap(),
+        Some(Bytes::from("three"))
+    );
+}
+
+#[test]
 fn missing_active_middle_or_root_wal_rejects_startup_and_restores_commits() {
     for missing in ["active", "middle", "root"] {
         let dir = tempfile::tempdir().unwrap();

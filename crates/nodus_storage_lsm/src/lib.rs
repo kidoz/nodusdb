@@ -885,6 +885,95 @@ impl LsmKvEngine {
         self.append_pause.release.notify_all();
     }
 
+    fn forget_intent(
+        rows: &mut BTreeMap<Bytes, VersionChain>,
+        intents: &mut HashMap<TxnId, Vec<(Bytes, Timestamp)>>,
+        txn: TxnId,
+        key: &[u8],
+    ) {
+        if let Some(chain) = rows.get_mut(key) {
+            let _ = chain.abort(txn);
+        }
+        if let Some(keys) = intents.get_mut(&txn) {
+            keys.retain(|(k, _)| k.as_ref() != key);
+            if keys.is_empty() {
+                intents.remove(&txn);
+            }
+        }
+    }
+
+    fn clear_one_intent(&self, txn: TxnId, key: Bytes, v6: bool) -> KvResult<()> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        self.snapshot_available()?;
+        let _mutation = self.intent_mutation_lock.lock().unwrap();
+        let _inflight = self.track_append();
+        let owns_intent = self
+            .memtable
+            .read()
+            .unwrap()
+            .get(&key)
+            .and_then(VersionChain::active_intent)
+            .is_some_and(|intent| intent.txn_id == Some(txn));
+        if !owns_intent {
+            return Ok(());
+        }
+        // Build the legacy undo outside the WAL lock. Flush takes memtable
+        // before WAL and can rotate the active segment in between these steps.
+        let undo = if v6 {
+            None
+        } else {
+            let rows = self.memtable.read().unwrap();
+            let intents = self.intents.read().unwrap();
+            let mut undo = vec![WalRecord::V1(WalRecordV1::AbortTxn { txn_id: txn })];
+            let mut seen = HashSet::new();
+            for (other, started_at) in intents.get(&txn).into_iter().flatten() {
+                if other == &key || !seen.insert(other) {
+                    continue;
+                }
+                let intent = rows
+                    .get(other)
+                    .and_then(VersionChain::active_intent)
+                    .filter(|v| v.txn_id == Some(txn))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing sibling intent during savepoint repair")
+                    })?;
+                let record = match &intent.value {
+                    Some(value) => WalRecordV1::WriteIntent {
+                        txn_id: txn,
+                        key: other.to_vec(),
+                        value: value.clone(),
+                        started_at: Some(*started_at),
+                    },
+                    None => WalRecordV1::DeleteIntent {
+                        txn_id: txn,
+                        key: other.to_vec(),
+                        started_at: Some(*started_at),
+                    },
+                };
+                undo.push(WalRecord::V1(record));
+            }
+            Some(undo)
+        };
+        if let Some(wal) = self.wal.read().unwrap().as_ref() {
+            if let Some(records) = undo {
+                wal.append_legacy_repair(records)?;
+            } else {
+                wal.append(WalRecord::V1(WalRecordV1::ClearIntentV6 {
+                    txn_id: txn,
+                    key: key.to_vec(),
+                }))?;
+                wal.sync()?;
+            }
+        }
+        Self::forget_intent(
+            &mut self.memtable.write().unwrap(),
+            &mut self.intents.write().unwrap(),
+            txn,
+            &key,
+        );
+        Ok(())
+    }
+
     fn replay(&self, segments: Vec<Vec<WalRecord>>) {
         {
             let mut mem_guard = self.memtable.write().unwrap();
@@ -925,6 +1014,9 @@ impl LsmKvEngine {
                                 .entry(txn_id)
                                 .or_default()
                                 .push((k, started_at.unwrap_or_else(wallclock_micros)));
+                        }
+                        WalRecordV1::ClearIntentV6 { txn_id, key } => {
+                            Self::forget_intent(&mut mem_guard, &mut int_guard, txn_id, &key);
                         }
                         WalRecordV1::CommitTxn { txn_id, commit_ts } => {
                             if let Some(keys) = int_guard.remove(&txn_id) {
