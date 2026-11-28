@@ -602,7 +602,10 @@ pub async fn run_server_full(
         &config.server.max_connections.to_string(),
     );
 
-    let state = Arc::new(AppState::default());
+    let state = Arc::new(AppState {
+        metrics_enabled: config.observability.metrics_enabled,
+        ..Default::default()
+    });
     state
         .is_ready
         .store(false, std::sync::atomic::Ordering::Release);
@@ -1621,21 +1624,12 @@ pub async fn run_server_full(
                     if res.is_err() { break; }
                     let m = raft_metrics.borrow().clone();
                     let voters = m.membership_config.membership().voter_ids().count() as u32;
-                    // Live nodes from the meta leader's view: itself, plus voters
-                    // it is actively replicating to. A follower cannot assess its
-                    // peers, so it reports the full membership. (Heartbeat-recency
-                    // liveness would be more precise; this replaces the previous
-                    // "assume every voter is live".)
-                    let live = if m.current_leader == Some(metrics_node_id) {
-                        let followers = m
-                            .replication
-                            .as_ref()
-                            .map(|r| r.values().filter(|v| v.is_some()).count() as u32)
-                            .unwrap_or(0);
-                        (1 + followers).min(voters.max(1))
-                    } else {
-                        voters
-                    };
+                    let leader = m.current_leader == Some(metrics_node_id);
+                    let live = m.membership_config.membership().voter_ids().filter(|id| {
+                        *id == metrics_node_id || leader && m.replication.as_ref()
+                            .is_some_and(|replicas| replicas.get(id).is_some_and(Option::is_some))
+                    }).count() as u32;
+                    metrics_state.cluster.nodes_live_known.store(leader, Relaxed);
                     metrics_state.cluster.nodes_total.store(voters, Relaxed);
                     metrics_state.cluster.nodes_live.store(live, Relaxed);
                 }

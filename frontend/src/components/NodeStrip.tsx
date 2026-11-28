@@ -12,6 +12,7 @@ type NodeStripProps = {
  */
 function deriveNodes(overview: ClusterOverview): NodeInfo[] {
   if (overview.nodes && overview.nodes.length) return overview.nodes
+  if (overview.nodes_live_known === false) return []
   const total = overview.nodes_total
   const live = overview.nodes_live
   const perNode = total > 0 ? Math.round(overview.shards_total / total) : 0
@@ -29,7 +30,11 @@ export function NodeStrip({ overview }: NodeStripProps) {
   return (
     <section className="node-strip" aria-label="Cluster nodes">
       <div className="node-strip__head">
-        <p>Nodes · {overview.nodes_live} live</p>
+        <p>
+          {overview.nodes_live_known === false
+            ? 'Node liveness unavailable on this replica'
+            : `Nodes · ${overview.nodes_live} live`}
+        </p>
         <span>
           {overview.shards_total} shards ·{' '}
           {Math.round(

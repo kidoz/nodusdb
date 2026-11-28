@@ -73,3 +73,20 @@ async fn test_server_health_endpoints() {
     assert_eq!(body["cluster_status"], "Healthy");
     assert_eq!(body["nodes_total"], 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn metrics_disabled_keeps_health_routes_available() {
+    let mut config = nodus_config::NodusConfig::default();
+    config.admin.password = Some("nodus".into());
+    config.observability.metrics_enabled = false;
+    let server = TestServer::start_with_config(config).await.unwrap();
+    let client = Client::new();
+    for (path, expected) in [("metrics", 404), ("healthz", 200), ("readyz", 200)] {
+        let response = client
+            .get(format!("http://{}/{path}", server.http_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), expected, "{path}");
+    }
+}

@@ -10,6 +10,7 @@ const TITLE: Record<string, string> = {
   Healthy: 'Cluster Healthy',
   Degraded: 'Cluster Degraded',
   Critical: 'Cluster Critical',
+  Unknown: 'Cluster liveness unknown',
 }
 
 export function StatusStrip({ overview, tone = 'healthy' }: StatusStripProps) {
@@ -29,13 +30,13 @@ export function StatusStrip({ overview, tone = 'healthy' }: StatusStripProps) {
             <strong>{title}</strong>
             <span>{subline}</span>
           </div>
-          <p>PostgreSQL-wire distributed SQL · all replicas in sync</p>
         </div>
       </div>
       <div className="status-strip__vitals">
         <div className="vital">
           <strong>
-            {overview.nodes_live}/{overview.nodes_total}
+            {overview.nodes_live_known === false ? '—' : overview.nodes_live}/
+            {overview.nodes_total}
           </strong>
           <span>nodes live</span>
         </div>

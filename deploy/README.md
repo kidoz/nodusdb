@@ -141,3 +141,5 @@ For host-local development outside Docker, use the repository-root
 ```bash
 NODUS_CONFIG=nodus.toml.example cargo run --bin nodus_server
 ```
+
+With `observability.metrics_enabled = false`, the HTTP listener returns `404` for `/metrics`. The `/healthz` and `/readyz` endpoints keep their usual responses. The cluster overview includes `nodes_live_known`. A follower reports its locally observed voter count and marks cluster-wide liveness unknown.

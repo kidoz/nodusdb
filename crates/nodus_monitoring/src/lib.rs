@@ -32,6 +32,8 @@ fn batch_size_histogram() -> Histogram {
 pub struct ClusterOverview {
     pub cluster_status: String,
     pub nodes_live: u32,
+    /// Whether this node has the meta leader’s replication view.
+    pub nodes_live_known: bool,
     pub nodes_total: u32,
     pub shards_total: u32,
     pub shards_unavailable: u32,
@@ -549,6 +551,7 @@ impl SlowQueryLog {
 #[derive(Debug)]
 pub struct ClusterState {
     pub nodes_live: AtomicU32,
+    pub nodes_live_known: AtomicBool,
     pub nodes_total: AtomicU32,
     pub shards_total: AtomicU32,
     pub shards_unavailable: AtomicU32,
@@ -560,6 +563,7 @@ impl Default for ClusterState {
         // Single-node default until the control plane reports membership.
         Self {
             nodes_live: AtomicU32::new(1),
+            nodes_live_known: AtomicBool::new(true),
             nodes_total: AtomicU32::new(1),
             shards_total: AtomicU32::new(0),
             shards_unavailable: AtomicU32::new(0),
@@ -571,11 +575,14 @@ impl Default for ClusterState {
 impl ClusterState {
     pub fn overview(&self, active_alerts: u32) -> ClusterOverview {
         let nodes_live = self.nodes_live.load(Ordering::Relaxed);
+        let nodes_live_known = self.nodes_live_known.load(Ordering::Relaxed);
         let nodes_total = self.nodes_total.load(Ordering::Relaxed);
         let shards_unavailable = self.shards_unavailable.load(Ordering::Relaxed);
         let qps = f64::from_bits(self.qps.load(Ordering::Relaxed));
         let cluster_status = if shards_unavailable > 0 {
             "Unhealthy"
+        } else if !nodes_live_known {
+            "Unknown"
         } else if nodes_live < nodes_total {
             "Degraded"
         } else {
@@ -584,6 +591,7 @@ impl ClusterState {
         ClusterOverview {
             cluster_status: cluster_status.into(),
             nodes_live,
+            nodes_live_known,
             nodes_total,
             shards_total: self.shards_total.load(Ordering::Relaxed),
             shards_unavailable,
@@ -597,6 +605,7 @@ pub struct AppState {
     /// Immediate health of the locally hosted consensus workers, when present.
     pub raft_ready: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     pub is_ready: AtomicBool,
+    pub metrics_enabled: bool,
     /// When set, the node is draining and reports not-ready so load balancers
     /// stop sending new traffic. Shared with the admin drain endpoint.
     pub draining: Arc<AtomicBool>,
@@ -612,6 +621,7 @@ impl Default for AppState {
         Self {
             raft_ready: Default::default(),
             is_ready: AtomicBool::new(false),
+            metrics_enabled: true,
             draining: Arc::new(AtomicBool::new(false)),
             registry: std::sync::Mutex::new(registry),
             metrics,
@@ -668,6 +678,9 @@ async fn readyz(
 async fn metrics(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
 ) -> Result<String, StatusCode> {
+    if !state.metrics_enabled {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let mut buffer = String::new();
     let registry = state
         .registry
@@ -702,6 +715,17 @@ mod tests {
         assert_eq!(cs.overview(0).cluster_status, "Degraded");
         cs.shards_unavailable.store(1, Ordering::Relaxed);
         assert_eq!(cs.overview(0).cluster_status, "Unhealthy");
+    }
+
+    #[test]
+    fn follower_reports_unknown_liveness() {
+        let cluster = ClusterState::default();
+        cluster.nodes_total.store(3, Ordering::Relaxed);
+        cluster.nodes_live_known.store(false, Ordering::Relaxed);
+        let overview = cluster.overview(0);
+        assert_eq!(overview.cluster_status, "Unknown");
+        assert!(!overview.nodes_live_known);
+        assert_eq!(overview.nodes_live, 1);
     }
 
     #[test]

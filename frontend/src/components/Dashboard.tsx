@@ -14,6 +14,7 @@ export interface NodeInfo {
 
 export interface ClusterOverview {
   cluster_status: string
+  nodes_live_known?: boolean
   nodes_live: number
   nodes_total: number
   shards_total: number

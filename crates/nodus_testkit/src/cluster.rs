@@ -405,25 +405,6 @@ impl ClusterFixture {
             .await?)
     }
 
-    /// Polls node `idx`'s overview until `pred` holds or `timeout` elapses.
-    async fn wait_until(
-        &self,
-        idx: usize,
-        pred: impl Fn(&serde_json::Value) -> bool,
-        timeout: Duration,
-    ) -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Ok(ov) = self.overview(idx).await {
-                if pred(&ov) {
-                    return true;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        false
-    }
-
     /// Waits until node `idx`'s `/readyz` reports ready (200) — for the seed this
     /// means the catalog has been bootstrapped.
     pub async fn wait_ready(&self, idx: usize, timeout: Duration) -> bool {
@@ -440,14 +421,21 @@ impl ClusterFixture {
         false
     }
 
-    /// Waits until the seed/leader (node 0) reports exactly `expected` live nodes.
+    /// Waits until the current meta leader observes the expected voter count.
     pub async fn wait_nodes_live(&self, expected: u32, timeout: Duration) -> bool {
-        self.wait_until(
-            0,
-            |ov| ov.get("nodes_live").and_then(|v| v.as_u64()) == Some(expected as u64),
-            timeout,
-        )
-        .await
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            for node in 0..self.nodes.len() {
+                if let Ok(overview) = self.overview(node).await
+                    && overview["nodes_live_known"] == true
+                    && overview["nodes_live"].as_u64() == Some(u64::from(expected))
+                {
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        false
     }
 
     /// Opens an authenticated pgwire client to node `idx`, retrying until the
