@@ -60,14 +60,10 @@ spec:
             - name: http
               containerPort: {{ .Values.service.httpPort }}
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: http
+            {{- include "nodusdb.probe" (dict "root" . "path" "healthz") | nindent 12 }}
             initialDelaySeconds: 5
           readinessProbe:
-            httpGet:
-              path: /readyz
-              port: http
+            {{- include "nodusdb.probe" (dict "root" . "path" "readyz") | nindent 12 }}
             initialDelaySeconds: 5
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
@@ -78,6 +74,11 @@ spec:
             - name: tls
               mountPath: /etc/nodus/tls
               readOnly: true
+            {{- if .Values.tls.requireClientAuth }}
+            - name: probe-client
+              mountPath: /etc/nodus/probe
+              readOnly: true
+            {{- end }}
             {{- end }}
             - name: data
               mountPath: /var/lib/nodus
@@ -93,6 +94,12 @@ spec:
         - name: tls
           secret:
             secretName: {{ include "nodusdb.fullname" . }}-tls
+        {{- if .Values.tls.requireClientAuth }}
+        - name: probe-client
+          secret:
+            secretName: {{ required "tls.probeClientSecret is required for mTLS probes" .Values.tls.probeClientSecret | quote }}
+            defaultMode: 0440
+        {{- end }}
         {{- end }}
         {{- if not .Values.persistence.enabled }}
         - name: data

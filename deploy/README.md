@@ -72,6 +72,34 @@ kubectl get secret nodus-nodusdb-admin \
   -o jsonpath='{.data.admin-token}' | base64 -d
 ```
 
+### TLS probes and metrics
+
+With `tls.enabled=true`, kubelet probes use HTTPS and the ServiceMonitor
+scrapes HTTPS. The default certificate DNS name for scraping is
+`<service>.<namespace>.svc`. Set `tls.serverName` to match the server
+certificate if needed. For a private server CA, configure
+`serviceMonitor.tlsConfig.ca.secret` with its Secret name and key.
+
+When `tls.requireClientAuth=true`, set `tls.clientCa` to the CA that signs
+client certificates. Set `tls.probeClientSecret` to an existing Secret in the
+release namespace containing a probe client certificate (`tls.crt`), private
+key (`tls.key`), and trusted server CA (`ca.crt`). The pod probes connect to
+loopback with those credentials and verify the configured certificate name.
+
+For mTLS scraping, configure a client identity that Prometheus can read in
+the ServiceMonitor namespace. For example:
+
+```yaml
+serviceMonitor:
+  enabled: true
+  tlsConfig:
+    ca:
+      secret: {name: metrics-client, key: ca.crt}
+    cert:
+      secret: {name: metrics-client, key: tls.crt}
+    keySecret: {name: metrics-client, key: tls.key}
+```
+
 ### Backup storage and recovery verification
 
 For a filesystem repository, `backupPersistence.enabled=true` creates a backup

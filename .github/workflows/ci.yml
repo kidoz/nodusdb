@@ -177,10 +177,12 @@ jobs:
         run: cargo test -p nodus_telemetry --locked otlp_export_smoke -- --nocapture
       - name: Run live S3 full, incremental, and PITR restore drills
         run: cargo test -p nodus_integration_tests --test restore_drill --locked s3_full_incremental_pitr_restore_drill -- --nocapture
-      - name: Validate Helm backup storage and drill alerts
+      - name: Validate Helm backup storage, drill alerts and TLS probes
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -w /work alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9 lint deploy/helm/nodusdb
-          docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -w /work alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9 template nodus deploy/helm/nodusdb --set restoreDrillAlerts.enabled=true > /dev/null
+          helm=(docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -w /work alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9)
+          "${helm[@]}" lint deploy/helm/nodusdb
+          "${helm[@]}" template nodus deploy/helm/nodusdb --set restoreDrillAlerts.enabled=true > /dev/null
+          ruby deploy/helm/test_probes.rb "${helm[@]}"
       - name: Build and smoke-test the Compose MinIO image
         run: |
           image="nodus-minio:${{ github.sha }}"

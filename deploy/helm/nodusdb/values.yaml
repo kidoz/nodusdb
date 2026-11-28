@@ -57,6 +57,10 @@ tls:
   key: ""
   clientCa: ""
   requireClientAuth: false
+  # Existing probe client Secret for mTLS: tls.crt, tls.key and ca.crt (server CA).
+  probeClientSecret: ""
+  # Certificate DNS name for mTLS probes and HTTPS metrics. Defaults to <service>.<namespace>.svc.
+  serverName: ""
   # Reject plaintext PostgreSQL connections when TLS is enabled.
   requireTls: true
 
@@ -68,6 +72,9 @@ podDisruptionBudget:
 serviceMonitor:
   enabled: false
   interval: 15s
+  # Prometheus Operator SafeTLSConfig, e.g. ca.secret and (for mTLS) cert.secret + keySecret.
+  # These Secrets belong in the ServiceMonitor namespace.
+  tlsConfig: {}
 
 # Requires restore-drill .prom metrics to be exported through your metrics
 # pipeline. Enable only when that pipeline is configured.
