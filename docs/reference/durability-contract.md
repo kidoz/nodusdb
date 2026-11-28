@@ -290,6 +290,14 @@ existing manifest format and does not require upgrade finalization.
 
 ## Raft log purge
 
+A follower receiving a snapshot can receive its purge request before the
+state-machine worker installs the snapshot. The follower retains the old logs
+and purge boundary until the new state and its applied pointer are durable. A
+crash during transfer leaves the previous state available for a retry. During
+startup a purge boundary ahead of durable applied state is an error. An
+affected replica needs a verified copy from a healthy member before it can
+participate again.
+
 Prefix purge writes at most 256 log tombstones and the corresponding applied-state
 record (including `last_purged`) in one KV transaction per batch. The WAL commit
 is synced before that batch updates the cached log and watermark. A crash between

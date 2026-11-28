@@ -44,6 +44,21 @@ impl NodusRaftStore {
         if sm.last_purged.is_some_and(|id| id.index >= target.index) {
             return Ok(());
         }
+        if sm
+            .last_applied_log
+            .is_none_or(|id| id.index < target.index || id < target)
+        {
+            // OpenRaft queues snapshot installation and log purge on separate
+            // workers. Their shared storage adaptor can dispatch the purge
+            // first. Preserve both logs and the durable watermark until install
+            // publishes the snapshot and applied state. A crash before then
+            // lets the leader retry the transfer against the original prefix.
+            let mut pending = self.deferred_purge.lock().unwrap();
+            if pending.is_none_or(|id| id.index < target.index) {
+                *pending = Some(target);
+            }
+            return Ok(());
+        }
         let meta = self.meta.clone();
         let serialized_sizes = self.log_serialized_sizes.clone();
         let byte_retention = self.log_byte_retention.clone();

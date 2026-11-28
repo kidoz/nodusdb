@@ -837,6 +837,7 @@ pub struct NodusRaftStore {
     /// [`SNAPSHOT_RETRY_INTERVAL`] reports no progress without rescanning, and
     /// the node's metrics loop can watch per-group deferrals.
     deferral: SnapshotDeferral,
+    deferred_purge: Arc<std::sync::Mutex<Option<LogId<u64>>>>,
     telemetry_observer: RaftTelemetryObserver,
     pub log: Arc<RwLock<BTreeMap<u64, Entry<NodusTypeConfig>>>>,
     /// Serialized sizes share the log's lifetime so conflict truncation and
@@ -919,6 +920,7 @@ impl NodusRaftStore {
             snapshot_group: "unscoped".into(),
             snapshot_compatibility: None,
             deferral: SnapshotDeferral::default(),
+            deferred_purge: Default::default(),
             telemetry_observer: Arc::new(|_| {}),
             snapshot_dir: temp_snapshot_dir(),
             current_snapshot_meta: Arc::new(RwLock::new(None)),
@@ -948,6 +950,18 @@ impl NodusRaftStore {
         let mut log = meta.load_log()?;
         let vote = meta.load_vote()?;
         let mut applied = meta.load_applied()?;
+        // An older follower could publish a purge for an incoming snapshot
+        // before its state-machine worker installed the image. No retained
+        // log or local snapshot proves that this replica applied those entries.
+        // Rebuilding from the older state or lowering the voting log would
+        // invent or forget acknowledged history. Preserve the store for repair.
+        anyhow::ensure!(
+            applied.last_purged.map(|id| id.index) <= applied.last_applied.map(|id| id.index)
+                && applied.last_purged <= applied.last_applied,
+            "cannot reopen Raft replica: durable purge boundary {:?} exceeds applied state {:?}; recover this replica from a healthy member",
+            applied.last_purged,
+            applied.last_applied
+        );
         let persisted_snapshot_meta = meta.load_snapshot_meta()?;
         // All committed metadata has decoded successfully. Only now discard
         // unfinished local metadata writes, before any consensus worker starts.
@@ -1028,6 +1042,7 @@ impl NodusRaftStore {
             snapshot_group: "unscoped".into(),
             snapshot_compatibility: None,
             deferral: SnapshotDeferral::default(),
+            deferred_purge: Default::default(),
             telemetry_observer: Arc::new(|_| {}),
             snapshot_dir,
             current_snapshot_meta: Arc::new(RwLock::new(snapshot_meta)),
@@ -1968,7 +1983,13 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
         snapshot: Box<tokio::fs::File>,
     ) -> Result<(), StorageError<u64>> {
         match self.install_atomic_snapshot(meta, *snapshot).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let deferred = self.deferred_purge.lock().unwrap().take();
+                if let Some(target) = deferred {
+                    self.purge_log_prefix(target).await?;
+                }
+                Ok(())
+            }
             Err(error) => {
                 tracing::error!(
                     group = %self.snapshot_group,
@@ -2521,6 +2542,98 @@ mod tests {
             store.try_get_log_entries(1..=2).await.unwrap().is_empty(),
             "no stale entries below the purge watermark"
         );
+    }
+
+    #[tokio::test]
+    async fn incoming_snapshot_purge_waits_for_durable_install_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv: Arc<dyn KvEngine> = Arc::new(nodus_storage_mem::MemKvEngine::new());
+        let mut dst = NodusRaftStore::with_kv_at(kv.clone(), dir.path().into()).unwrap();
+        let old = blank_entry(1, 1);
+        let tail = blank_entry(1, 2);
+        let target = blank_entry(2, 3);
+        dst.append_to_log(vec![old.clone(), tail.clone()])
+            .await
+            .unwrap();
+        dst.apply_to_state_machine(std::slice::from_ref(&old))
+            .await
+            .unwrap();
+        dst.build_snapshot().await.unwrap();
+
+        // The log-store worker can get the incoming target before the
+        // snapshot worker even starts. A killed transfer must leave the
+        // old snapshot, its applied pointer, and the retained log intact.
+        dst.purge_logs_upto(target.log_id).await.unwrap();
+        assert_eq!(dst.get_log_state().await.unwrap().last_purged_log_id, None);
+        drop(dst);
+        let mut dst = NodusRaftStore::with_kv_at(kv.clone(), dir.path().into()).unwrap();
+        assert_eq!(
+            dst.get_current_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .meta
+                .last_log_id,
+            Some(old.log_id)
+        );
+        assert_eq!(
+            dst.get_log_state().await.unwrap().last_log_id,
+            Some(tail.log_id)
+        );
+        let mut src =
+            NodusRaftStore::with_kv(Arc::new(nodus_storage_mem::MemKvEngine::new())).unwrap();
+        src.apply_to_state_machine(&[old, tail, target.clone()])
+            .await
+            .unwrap();
+        let incoming = src.build_snapshot().await.unwrap();
+        dst.purge_logs_upto(target.log_id).await.unwrap();
+        dst.install_snapshot(&incoming.meta, incoming.snapshot)
+            .await
+            .unwrap();
+        drop(dst);
+        let mut recovered = NodusRaftStore::with_kv_at(kv, dir.path().into()).unwrap();
+        assert_eq!(
+            recovered.last_applied_state().await.unwrap().0,
+            Some(target.log_id)
+        );
+        assert_eq!(
+            recovered.get_log_state().await.unwrap().last_purged_log_id,
+            Some(target.log_id)
+        );
+        assert_eq!(
+            recovered
+                .get_current_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .meta
+                .last_log_id,
+            Some(target.log_id)
+        );
+        assert!(recovered.try_get_log_entries(..).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovery_rejects_purge_ahead_of_applied_without_destroying_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let kv: Arc<dyn KvEngine> = Arc::new(nodus_storage_mem::MemKvEngine::new());
+        let mut store = NodusRaftStore::with_kv_at(kv.clone(), dir.path().into()).unwrap();
+        store
+            .apply_to_state_machine(&[blank_entry(8, 10127)])
+            .await
+            .unwrap();
+        let published = store.build_snapshot().await.unwrap().meta;
+        drop(store);
+        let durable = RaftMetaStore::new(kv.clone());
+        let mut applied = durable.load_applied().unwrap();
+        applied.last_purged = Some(blank_entry(8, 15003).log_id);
+        durable.save_applied(&applied).unwrap();
+        let err = NodusRaftStore::with_kv_at(kv, dir.path().into())
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("durable purge boundary"));
+        assert_eq!(durable.load_snapshot_meta().unwrap().unwrap(), published);
+        assert!(dir.path().join(CURRENT_SNAPSHOT_FILE).exists());
     }
 
     /// When the reconciled purge watermark moves past the durable snapshot,
