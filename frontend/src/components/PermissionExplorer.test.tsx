@@ -14,7 +14,7 @@ function response(isAllowed: boolean, ok = true, status = 200): Response {
 }
 
 function submitForm() {
-  render(<PermissionExplorer apiBase="" />)
+  render(<PermissionExplorer />)
   fireEvent.change(screen.getByLabelText('Principal'), {
     target: { value: '00000000-0000-0000-0000-000000000001' },
   })
@@ -34,6 +34,9 @@ describe('PermissionExplorer', () => {
     )
 
     submitForm()
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.stringMatching(/^\/api\/v1\/authz\/explain\?/),
+    )
     expect(screen.getByRole('button', { name: 'Checking…' })).toBeDisabled()
 
     resolveFetch(response(true))

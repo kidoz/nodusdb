@@ -16,7 +16,7 @@ const ACTIONS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE_TABLE']
 export function PermissionExplorer({
   principalPlaceholder = 'Principal id (uuid)',
   resourcePlaceholder = "Table, e.g. 'users'",
-  apiBase = 'http://127.0.0.1:8088',
+  apiBase = '',
 }: PermissionExplorerProps) {
   const [principal, setPrincipal] = useState('')
   const [resource, setResource] = useState('')
