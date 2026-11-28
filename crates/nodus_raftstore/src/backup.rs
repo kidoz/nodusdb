@@ -24,7 +24,8 @@ const JOURNAL_PREFIX_END: &[u8] = b"\x01backup/v1/job0";
 const MAX_TERMINAL_JOBS: usize = 64;
 const MAX_CLUSTER_ID: usize = 128;
 const MAX_BACKUP_ID: usize = 128;
-const MAX_REASON: usize = 512;
+/// Maximum UTF-8 byte length of a persisted failure reason.
+pub const MAX_REASON: usize = 512;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PhaseV1 {

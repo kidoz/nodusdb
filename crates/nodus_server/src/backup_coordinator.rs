@@ -56,7 +56,8 @@ pub(crate) async fn complete_job(router: &RaftRouter, job: Uuid) -> Result<()> {
     submit(router, CommandV1::Complete { job }).await
 }
 
-pub(crate) async fn fail_job(router: &RaftRouter, job: Uuid, reason: String) -> Result<()> {
+pub(crate) async fn fail_job(router: &RaftRouter, job: Uuid, mut reason: String) -> Result<()> {
+    reason.truncate(reason.floor_char_boundary(backup::MAX_REASON));
     submit(router, CommandV1::Fail { job, reason }).await
 }
 

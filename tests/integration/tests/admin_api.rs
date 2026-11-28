@@ -525,10 +525,18 @@ async fn pgwire_rejects_bad_password() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_backup_pitr_restore() {
-    let data_dir = std::env::temp_dir().join(format!("nodus_data_{}", std::process::id()));
-    let backup_dir = std::env::temp_dir().join(format!("nodus_bk_pitr_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&data_dir);
-    let _ = std::fs::remove_dir_all(&backup_dir);
+    pitr_catalog_and_rows(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admin_backup_pitr_restores_transactional_catalog() {
+    pitr_catalog_and_rows(true).await;
+}
+
+async fn pitr_catalog_and_rows(upgraded: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("source");
+    let backup_dir = dir.path().join("repository");
 
     let mut config = nodus_config::NodusConfig::default();
     config.admin.password = Some("nodus".into());
@@ -537,9 +545,16 @@ async fn admin_backup_pitr_restore() {
     config.backup.repository_uri = format!("file://{}", backup_dir.to_string_lossy());
 
     println!("Starting TestServer");
-    let server = TestServer::start_with_config(config.clone())
-        .await
-        .expect("server starts");
+    let start = |config| async move {
+        if upgraded {
+            TestServer::start_with_config_and_transactional_ddl(config)
+                .await
+                .unwrap()
+        } else {
+            TestServer::start_with_config(config).await.unwrap()
+        }
+    };
+    let server = start(config.clone()).await;
     println!("TestServer started, connecting");
     let client = connect(&server.pgwire_addr).await;
 
@@ -573,11 +588,32 @@ async fn admin_backup_pitr_restore() {
     let backup_id = backup_resp["backup_id"].as_str().unwrap().to_string();
     println!("Backup ID: {}", backup_id);
 
-    println!("Executing INSERT 2");
     client
-        .execute("INSERT INTO pitr (id, val) VALUES (2, 'two');", &[])
+        .batch_execute("CREATE TABLE before_target (id INT PRIMARY KEY)")
         .await
         .unwrap();
+    client
+        .execute("INSERT INTO before_target VALUES (7)", &[])
+        .await
+        .unwrap();
+    if upgraded {
+        client
+            .batch_execute(
+                "BEGIN; SAVEPOINT before_edit;
+             UPDATE pitr SET val = 'discarded' WHERE id = 1;
+             CREATE TABLE discarded_at_savepoint (id INT PRIMARY KEY);
+             ROLLBACK TO before_edit;
+             INSERT INTO pitr VALUES (2, 'two');
+             COMMIT",
+            )
+            .await
+            .unwrap();
+    } else {
+        client
+            .execute("INSERT INTO pitr VALUES (2, 'two')", &[])
+            .await
+            .unwrap();
+    }
 
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let target_ts = std::time::SystemTime::now()
@@ -586,6 +622,10 @@ async fn admin_backup_pitr_restore() {
         .as_micros() as u64;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
+    client
+        .batch_execute("CREATE TABLE after_target (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
     println!("Executing INSERT 3");
     client
         .execute("INSERT INTO pitr (id, val) VALUES (3, 'three');", &[])
@@ -598,16 +638,15 @@ async fn admin_backup_pitr_restore() {
 
     // Shut down old server
     drop(client);
-    drop(server);
+    server.shutdown().await;
 
-    // Clear data dir to simulate a fresh cluster
-    let _ = std::fs::remove_dir_all(&data_dir);
-
-    // Start a new server
-    println!("Starting new TestServer for restore");
-    let server2 = TestServer::start_with_config(config)
-        .await
-        .expect("new server starts");
+    config.storage.data_dir = Some(
+        dir.path()
+            .join("destination")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let server2 = start(config).await;
     let http2 = reqwest::Client::new();
     let base2 = format!("http://{}", server2.http_addr);
 
@@ -636,18 +675,39 @@ async fn admin_backup_pitr_restore() {
 
     let client2 = connect(&server2.pgwire_addr).await;
     let msgs = client2
-        .query("SELECT id FROM pitr ORDER BY id;", &[])
+        .query("SELECT id, val FROM pitr ORDER BY id;", &[])
         .await
         .unwrap();
     assert_eq!(msgs.len(), 2, "Expected exactly 2 rows after PITR restore");
 
+    assert_eq!(msgs[0].get::<_, String>(1), "one");
+    if upgraded {
+        assert!(
+            client2
+                .query("SELECT id FROM discarded_at_savepoint", &[])
+                .await
+                .is_err()
+        );
+    }
+
+    let restored = client2
+        .query_one("SELECT id FROM before_target", &[])
+        .await
+        .unwrap();
+    assert_eq!(restored.get::<_, i32>(0), 7);
+    assert!(
+        client2
+            .query("SELECT id FROM after_target", &[])
+            .await
+            .is_err()
+    );
     let id1: i32 = msgs[0].get(0);
     let id2: i32 = msgs[1].get(0);
     assert_eq!(id1, 1);
     assert_eq!(id2, 2);
 
-    let _ = std::fs::remove_dir_all(&data_dir);
-    let _ = std::fs::remove_dir_all(&backup_dir);
+    drop(client2);
+    server2.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

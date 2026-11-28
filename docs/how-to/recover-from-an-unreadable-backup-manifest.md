@@ -93,7 +93,7 @@ of the corrupt `manifest.json` or of the missing objects it references, then
 verify:
 
 ```bash
-nodusctl backup verify <backup_id>
+nodusctl backup verify --id <backup_id>
 ```
 
 Do not edit or rewrite a manifest by hand. Verification checks recorded

@@ -563,7 +563,7 @@ impl MultiRaftManager {
         format!("shard-{shard_id}")
     }
 
-    fn completed_migration_sources(&self) -> Result<HashSet<String>> {
+    pub(crate) fn completed_migration_sources(&self) -> Result<HashSet<String>> {
         let mut retired = HashSet::new();
         for row in self.base_kv.scan(
             KeyRange {

@@ -2,12 +2,12 @@ mod recovery;
 mod s3;
 pub use s3::{S3BackupRepository, S3Config};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use nodus_storage_api::KvEngine;
-use nodus_storage_wal::{FileWalEngine, WalEngine, WalRecord, WalRecordV1};
+use nodus_storage_api::{KvEngine, TxnId};
+use nodus_storage_wal::{FileWalEngine, WalRecord, WalRecordV1};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +197,10 @@ pub fn is_transaction_control_key(key: &[u8]) -> bool {
     inner.starts_with(b"\x01txn-authority/")
         || inner.starts_with(b"\x01txn-participant/")
         || inner.starts_with(b"\x01txn-resolution/")
+        || inner.starts_with(nodus_storage_api::catalog::PART_PREFIX)
+        || inner.starts_with(nodus_storage_api::catalog::WRITER_PREFIX)
+        || inner.starts_with(nodus_storage_api::catalog::READ_AT_PREFIX)
+        || inner == nodus_storage_api::catalog::LAST_WRITE_KEY
 }
 
 /// Strips a `shard-{id}\0` data-group namespace prefix, returning the inner
@@ -224,10 +228,14 @@ impl FsBackupRepository {
     }
 
     fn collect(dir: &Path, root: &Path, out: &mut Vec<ObjectMetadata>) -> Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        for entry in std::fs::read_dir(dir)? {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if dir == root && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let entry = entry?;
             let path = entry.path();
             if path.is_dir() {
@@ -335,7 +343,7 @@ impl BackupRepository for FsBackupRepository {
     }
 
     async fn object_exists(&self, key: &str) -> Result<bool> {
-        Ok(self.path_for(key).exists())
+        Ok(self.path_for(key).try_exists()?)
     }
 }
 
@@ -575,6 +583,12 @@ fn manifest_key(backup_id: &str) -> String {
     format!("{backup_id}/manifest.json")
 }
 
+fn is_row_dump(name: &str) -> bool {
+    name == "kv_data.json"
+        || name == "meta.json"
+        || (name.starts_with("shard-") && name.ends_with(".json"))
+}
+
 fn data_key(backup_id: &str, name: &str) -> String {
     format!("{backup_id}/data/{name}")
 }
@@ -600,18 +614,7 @@ fn recover_wal_records(
     bytes: &Bytes,
     wal_key: Option<[u8; 32]>,
 ) -> Result<Vec<WalRecord>> {
-    let path = std::env::temp_dir().join(format!(
-        "nodus-pitr-replay-{}-{}",
-        segment_id.replace('/', "_"),
-        Uuid::new_v4()
-    ));
-    std::fs::write(&path, bytes)?;
-    let result = (|| {
-        let wal = FileWalEngine::with_encryption(&path, wal_key)?;
-        wal.recover()
-    })();
-    let _ = std::fs::remove_file(&path);
-    result
+    FileWalEngine::inspect_bytes(segment_id, bytes, wal_key)
 }
 
 fn json_bytes_field(value: &serde_json::Value, field: &str) -> Option<Bytes> {
@@ -662,12 +665,88 @@ struct ManifestScan {
     unreadable: Vec<String>,
 }
 
+/// Logical restore can reconstruct the source catalog separately from the
+/// destination's Raft-owned catalog. Raw KV callers use a single engine.
+#[derive(Clone, Copy)]
+struct ReplayTarget<'a> {
+    data: &'a dyn KvEngine,
+    catalog: Option<&'a dyn KvEngine>,
+}
+
+impl<'a> ReplayTarget<'a> {
+    fn engine(&self, key: &[u8]) -> &'a dyn KvEngine {
+        if matches!(
+            key,
+            nodus_storage_api::catalog::STATE_KEY | nodus_storage_api::catalog::SQL_STATE_KEY
+        ) {
+            return self.catalog.unwrap_or(self.data);
+        }
+        self.data
+    }
+
+    fn commit(&self, txn: TxnId, ts: u64) -> Result<()> {
+        self.data.commit(txn, ts)?;
+        if let Some(catalog) = self.catalog {
+            catalog.commit(txn, ts)?;
+        }
+        Ok(())
+    }
+
+    fn abort(&self, txn: TxnId) -> Result<()> {
+        self.data.abort(txn)?;
+        if let Some(catalog) = self.catalog {
+            catalog.abort(txn)?;
+        }
+        Ok(())
+    }
+}
+
+/// Buffer the last mutation to each key until its archived commit. This makes a
+/// savepoint clear local to the source transaction and avoids installing a
+/// version-six repair command on a destination running an earlier cluster level.
+#[derive(Default)]
+struct ReplayIntents {
+    pending: HashMap<TxnId, BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+}
+
+impl ReplayIntents {
+    fn commit(
+        &mut self,
+        target: ReplayTarget<'_>,
+        txn: TxnId,
+        ts: u64,
+        target_ts: u64,
+        report: &mut PitrReplayReport,
+    ) -> Result<()> {
+        let writes = self.pending.remove(&txn).unwrap_or_default();
+        if ts > target_ts {
+            report.commits_skipped += 1;
+            return Ok(());
+        }
+        for (key, value) in writes {
+            let engine = target.engine(&key);
+            let result = match value {
+                Some(value) => engine.write_intent(txn, key.into(), value.into()),
+                None => engine.delete_intent(txn, key.into()),
+            };
+            if let Err(error) = result {
+                target.abort(txn)?;
+                return Err(error.into());
+            }
+        }
+        target.commit(txn, ts)?;
+        report.commits_applied += 1;
+        Ok(())
+    }
+}
+
 /// Drives backups and restores against a [`BackupRepository`], writing a
 /// versioned manifest and per-file SHA-256 checksums. The manifest is only
 /// marked `Completed` after every object and the manifest itself are durably
 /// written and re-verified, upholding the invariant that a backup reported
 /// COMPLETE is restorable.
 pub struct BackupOrchestrator {
+    backup_requested: std::sync::atomic::AtomicBool,
     repo: Arc<dyn BackupRepository>,
     recovery_source: Option<Arc<dyn KvEngine>>,
     recovery_publication: tokio::sync::Mutex<()>,
@@ -677,9 +756,17 @@ impl BackupOrchestrator {
     pub fn new(repo: Arc<dyn BackupRepository>) -> Self {
         Self {
             repo,
+            backup_requested: false.into(),
             recovery_source: None,
             recovery_publication: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// An anonymous development repository starts continuous archiving when
+    /// an operator first requests a base for recovery.
+    pub fn backup_requested(&self) -> bool {
+        self.backup_requested
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn manifest_template(&self, input: ManifestTemplate) -> BackupManifest {
@@ -739,18 +826,57 @@ impl BackupOrchestrator {
         self.put_manifest(&key, manifest).await
     }
 
+    async fn verified_file(&self, manifest: &BackupManifest, key: &str) -> Result<Bytes> {
+        let bytes = self
+            .repo
+            .get_object(key, None)
+            .await
+            .with_context(|| format!("read backup object {key}"))?;
+        let expected = manifest
+            .checksums
+            .get(key)
+            .with_context(|| format!("missing checksum for {key}"))?;
+        anyhow::ensure!(&checksum(&bytes) == expected, "checksum mismatch for {key}");
+        Ok(bytes)
+    }
+
     async fn verify_manifest_files(&self, manifest: &BackupManifest) -> Result<()> {
         for key in &manifest.files {
-            let bytes = self.repo.get_object(key, None).await?;
-            let expected = manifest
-                .checksums
-                .get(key)
-                .ok_or_else(|| anyhow::anyhow!("missing checksum for {key}"))?;
-            if &checksum(&bytes) != expected {
-                anyhow::bail!("checksum mismatch for {key}");
-            }
+            self.verified_file(manifest, key).await?;
         }
         Ok(())
+    }
+
+    /// Return the latest committed version already captured for each key in
+    /// the verified ancestry. Independent coordinators can publish commits in
+    /// an order different from the order in which they allocated timestamps.
+    pub async fn parent_key_versions(
+        &self,
+        id: &str,
+        cluster_id: &str,
+    ) -> Result<HashMap<Bytes, u64>> {
+        #[derive(Deserialize)]
+        struct RowVersion {
+            key: Vec<u8>,
+            version: u64,
+        }
+        let mut versions = HashMap::<Bytes, u64>::new();
+        let manifest = self.load_manifest(id).await?;
+        for member in self.backup_chain_for_restore(&manifest, cluster_id).await? {
+            let manifest = self.load_manifest(&member).await?;
+            let prefix = format!("{member}/data/");
+            for key in &manifest.files {
+                if !key.strip_prefix(&prefix).is_some_and(is_row_dump) {
+                    continue;
+                }
+                let bytes = self.verified_file(&manifest, key).await?;
+                for row in serde_json::from_slice::<Vec<RowVersion>>(&bytes)? {
+                    let latest = versions.entry(row.key.into()).or_default();
+                    *latest = (*latest).max(row.version);
+                }
+            }
+        }
+        Ok(versions)
     }
 
     async fn upload_objects(
@@ -820,6 +946,8 @@ impl BackupOrchestrator {
         objects: Vec<BackupObject>,
         shard_coverage: Option<Vec<ShardCoverage>>,
     ) -> Result<BackupManifest> {
+        self.backup_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.validate_export_generation(&objects).await?;
         let recovery_generation =
             recovery::object_generation(&objects)?.map(|generation| generation.id.to_string());
@@ -932,6 +1060,8 @@ impl BackupOrchestrator {
         objects: Vec<BackupObject>,
         shard_coverage: Option<Vec<ShardCoverage>>,
     ) -> Result<BackupManifest> {
+        self.backup_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let backup_id = backup_id.to_string();
         let started_at = Utc::now();
 
@@ -941,14 +1071,7 @@ impl BackupOrchestrator {
 
         self.verify(parent_backup_id).await?;
         let parent = self.load_manifest(parent_backup_id).await?;
-        if parent.cluster_id != cluster_id {
-            anyhow::bail!(
-                "parent backup {} belongs to cluster {}, not {}",
-                parent_backup_id,
-                parent.cluster_id,
-                cluster_id
-            );
-        }
+        self.backup_chain_for_restore(&parent, cluster_id).await?;
         if backup_ts <= parent.snapshot_ts {
             anyhow::bail!(
                 "incremental backup timestamp {} must be greater than parent snapshot {}",
@@ -1007,23 +1130,17 @@ impl BackupOrchestrator {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<BackupObject>>> + Send + 'a>>
     {
         Box::pin(async move {
-            self.verify(backup_id).await?;
             let manifest = self.load_manifest(backup_id).await?;
-
-            if manifest.backup_type == BackupType::Incremental {
-                if let Some(parent) = manifest.parent_backup_id.as_ref() {
-                    let parent_manifest = self.load_manifest(parent).await?;
-                    self.validate_chain_generation(&parent_manifest, &manifest)
-                        .await?;
-                    let mut objects = self.restore(parent).await?;
-                    objects.extend(self.restore_manifest_objects(&manifest).await?);
-                    return Ok(objects);
-                } else {
-                    anyhow::bail!("Incremental backup {} missing parent_backup_id", backup_id);
-                }
+            let chain = self
+                .backup_chain_for_restore(&manifest, &manifest.cluster_id)
+                .await?;
+            let mut objects = Vec::new();
+            for member in chain {
+                self.verify(&member).await?;
+                let manifest = self.load_manifest(&member).await?;
+                objects.extend(self.restore_manifest_objects(&manifest).await?);
             }
-
-            self.restore_manifest_objects(&manifest).await
+            Ok(objects)
         })
     }
 
@@ -1050,6 +1167,20 @@ impl BackupOrchestrator {
         // manifests are eligible base backups; unreadable manifests are
         // logged by the scan and cannot serve as a restore base.
         let manifests = self.scan_manifests().await?.completed;
+        // Archived WAL is repository-scoped. Multiple source identities in
+        // one prefix make its segments ambiguous even if a base looks suitable.
+        let mut source_id = None;
+        for manifest in &manifests {
+            let id = self.source_cluster_id(manifest).await?;
+            if let Some(expected) = &source_id {
+                anyhow::ensure!(
+                    *expected == id,
+                    "PITR requires a repository prefix for one source cluster; found {expected} and {id}"
+                );
+            } else {
+                source_id = Some(id);
+            }
+        }
         let base = manifests
             .iter()
             .filter(|manifest| manifest.snapshot_ts <= target_ts)
@@ -1067,7 +1198,9 @@ impl BackupOrchestrator {
 
         self.verify(&base.backup_id).await?;
         self.validate_pitr_generation(&base, target_ts).await?;
-        let base_backup_chain = self.backup_chain_for_restore(&base).await?;
+        let base_backup_chain = self
+            .backup_chain_for_restore(&base, &base.cluster_id)
+            .await?;
         let wal_segments = if target_ts == base.snapshot_ts {
             Vec::new()
         } else {
@@ -1089,19 +1222,70 @@ impl BackupOrchestrator {
         })
     }
 
-    async fn backup_chain_for_restore(&self, manifest: &BackupManifest) -> Result<Vec<String>> {
+    async fn source_cluster_id(&self, manifest: &BackupManifest) -> Result<String> {
+        let key = data_key(&manifest.backup_id, "catalog.json");
+        if manifest.cluster_id != "local" || !manifest.files.contains(&key) {
+            return Ok(manifest.cluster_id.clone());
+        }
+        // Older servers used one literal for every installation. Their
+        // checksummed catalog identifies the cluster that produced the data.
+        let bytes = self.repo.get_object(&key, None).await?;
+        anyhow::ensure!(
+            manifest.checksums.get(&key) == Some(&checksum(&bytes)),
+            "legacy catalog checksum mismatch for {key}"
+        );
+        let catalog: nodus_catalog::CatalogSnapshot = serde_json::from_slice(&bytes)?;
+        let mut defaults = catalog.databases.iter().filter(|db| db.name == "default");
+        let database = defaults
+            .next()
+            .context("legacy catalog has no default database")?;
+        anyhow::ensure!(
+            defaults.next().is_none(),
+            "legacy catalog has ambiguous cluster identity"
+        );
+        Ok(database.id.to_string())
+    }
+
+    async fn backup_chain_for_restore(
+        &self,
+        manifest: &BackupManifest,
+        cluster_id: &str,
+    ) -> Result<Vec<String>> {
         let mut chain = Vec::new();
+        let mut seen = HashSet::new();
         let mut current = manifest.clone();
         loop {
+            anyhow::ensure!(
+                seen.insert(current.backup_id.clone()),
+                "cycle in backup chain at {}",
+                current.backup_id
+            );
+            anyhow::ensure!(
+                current.status == BackupStatus::Completed,
+                "backup chain member {} is not COMPLETE",
+                current.backup_id
+            );
+            if current.cluster_id != cluster_id {
+                anyhow::ensure!(
+                    self.source_cluster_id(&current).await? == cluster_id,
+                    "parent backup {} belongs to another cluster (expected {cluster_id}, manifest {}); start a new full backup",
+                    current.backup_id,
+                    current.cluster_id
+                );
+            }
             chain.push(current.backup_id.clone());
-            let Some(parent_id) = current.parent_backup_id.clone() else {
-                break;
-            };
-            let parent = self.load_manifest(&parent_id).await?;
-            self.validate_chain_generation(&parent, &current).await?;
-            current = parent;
-            if current.status != BackupStatus::Completed {
-                anyhow::bail!("backup chain parent {parent_id} is not COMPLETE");
+            match (&current.backup_type, &current.parent_backup_id) {
+                (BackupType::Full, None) => break,
+                (BackupType::Incremental, Some(parent_id)) => {
+                    let parent = self.load_manifest(parent_id).await?;
+                    self.validate_chain_generation(&parent, &current).await?;
+                    current = parent;
+                }
+                _ => anyhow::bail!(
+                    "invalid parent for {:?} backup {}",
+                    current.backup_type,
+                    current.backup_id
+                ),
             }
         }
         chain.reverse();
@@ -1297,6 +1481,23 @@ impl BackupOrchestrator {
         kv: &dyn KvEngine,
         wal_key: Option<[u8; 32]>,
     ) -> Result<PitrReplayReport> {
+        Self::replay_wal(
+            plan,
+            segments,
+            ReplayTarget {
+                data: kv,
+                catalog: None,
+            },
+            wal_key,
+        )
+    }
+
+    fn replay_wal(
+        plan: &PitrRestorePlan,
+        segments: &[PitrWalSegmentBytes],
+        target: ReplayTarget<'_>,
+        wal_key: Option<[u8; 32]>,
+    ) -> Result<PitrReplayReport> {
         if plan.plan_version != CURRENT_PITR_RESTORE_PLAN_VERSION {
             anyhow::bail!(
                 "unsupported PITR restore plan version {}",
@@ -1312,7 +1513,7 @@ impl BackupOrchestrator {
         }
 
         let mut report = PitrReplayReport::default();
-        let mut active_txns = HashSet::new();
+        let mut intents = ReplayIntents::default();
         for (planned, segment) in plan.wal_segments.iter().zip(segments.iter()) {
             if planned.segment_id != segment.segment_id {
                 anyhow::bail!(
@@ -1341,7 +1542,7 @@ impl BackupOrchestrator {
                 let WalRecord::V1(record) = record;
                 match record {
                     WalRecordV1::BeginTxn { txn_id } => {
-                        active_txns.insert(txn_id);
+                        intents.pending.entry(txn_id).or_default();
                     }
                     WalRecordV1::WriteIntent {
                         txn_id, key, value, ..
@@ -1349,50 +1550,44 @@ impl BackupOrchestrator {
                         if is_backup_excluded_key(&key) {
                             continue;
                         }
-                        kv.write_intent(txn_id, Bytes::from(key), Bytes::from(value))?;
-                        active_txns.insert(txn_id);
+                        intents
+                            .pending
+                            .entry(txn_id)
+                            .or_default()
+                            .insert(key, Some(value));
                         report.writes_applied += 1;
                     }
                     WalRecordV1::DeleteIntent { txn_id, key, .. } => {
                         if is_backup_excluded_key(&key) {
                             continue;
                         }
-                        kv.delete_intent(txn_id, Bytes::from(key))?;
-                        active_txns.insert(txn_id);
+                        intents.pending.entry(txn_id).or_default().insert(key, None);
                         report.deletes_applied += 1;
                     }
-                    WalRecordV1::CommitTxn { txn_id, commit_ts } => {
-                        if commit_ts <= plan.target_ts {
-                            kv.commit(txn_id, commit_ts)?;
-                            report.commits_applied += 1;
-                        } else {
-                            kv.abort(txn_id)?;
-                            report.commits_skipped += 1;
+                    WalRecordV1::ClearIntentV6 { txn_id, key } => {
+                        if !is_backup_excluded_key(&key)
+                            && let Some(writes) = intents.pending.get_mut(&txn_id)
+                        {
+                            writes.remove(&key);
                         }
-                        active_txns.remove(&txn_id);
+                    }
+                    WalRecordV1::CommitTxn { txn_id, commit_ts } => {
+                        intents.commit(target, txn_id, commit_ts, plan.target_ts, &mut report)?;
                     }
                     WalRecordV1::CommitTxnBatchV1 { commits } => {
                         for (txn_id, commit_ts) in commits {
-                            if commit_ts <= plan.target_ts {
-                                kv.commit(txn_id, commit_ts)?;
-                                report.commits_applied += 1;
-                            } else {
-                                kv.abort(txn_id)?;
-                                report.commits_skipped += 1;
-                            }
-                            active_txns.remove(&txn_id);
+                            intents.commit(
+                                target,
+                                txn_id,
+                                commit_ts,
+                                plan.target_ts,
+                                &mut report,
+                            )?;
                         }
                     }
                     WalRecordV1::AbortTxn { txn_id } => {
-                        kv.abort(txn_id)?;
-                        active_txns.remove(&txn_id);
+                        intents.pending.remove(&txn_id);
                         report.aborts_applied += 1;
-                    }
-                    WalRecordV1::ClearIntentV6 { txn_id, key } => {
-                        if !is_backup_excluded_key(&key) {
-                            kv.delete_intent(txn_id, Bytes::from(key))?;
-                        }
-                        active_txns.insert(txn_id);
                     }
                     // Lineage/metadata records carry no replayable mutation.
                     WalRecordV1::Checkpoint { .. } | WalRecordV1::SegmentHeader { .. } => {}
@@ -1400,10 +1595,7 @@ impl BackupOrchestrator {
             }
         }
 
-        report.pending_txns_aborted = active_txns.len();
-        for txn_id in active_txns {
-            kv.abort(txn_id)?;
-        }
+        report.pending_txns_aborted = intents.pending.len();
         Ok(report)
     }
 
@@ -1447,15 +1639,58 @@ impl BackupOrchestrator {
         objects: &[BackupObject],
         kv: &dyn KvEngine,
     ) -> Result<PitrReplayReport> {
+        Self::restore_objects(
+            objects,
+            ReplayTarget {
+                data: kv,
+                catalog: None,
+            },
+        )
+    }
+
+    /// Restore user data while collecting catalog MVCC versions on a scratch
+    /// engine. The caller installs committed catalog changes through Raft.
+    /// A committed SQL catalog image takes precedence over the public snapshot.
+    /// Legacy backups retain the public snapshot unless PITR advances it.
+    pub fn restore_logical_data(
+        objects: &[BackupObject],
+        pitr: Option<(&PitrRestorePlan, &[PitrWalSegmentBytes])>,
+        data: &dyn KvEngine,
+        catalog: &dyn KvEngine,
+        wal_key: Option<[u8; 32]>,
+    ) -> Result<(PitrReplayReport, Option<Bytes>)> {
+        let target = ReplayTarget {
+            data,
+            catalog: Some(catalog),
+        };
+        let base = Self::restore_objects(objects, target)?;
+        let Some((plan, segments)) = pitr else {
+            return Ok((
+                base,
+                catalog.get(nodus_storage_api::catalog::SQL_STATE_KEY, u64::MAX)?,
+            ));
+        };
+        let before = nodus_storage_api::catalog::read_at(catalog, u64::MAX)?;
+        let wal = Self::replay_wal(plan, segments, target, wal_key)?;
+        let after = nodus_storage_api::catalog::read_at(catalog, u64::MAX)?;
+        let advanced = if before == after {
+            catalog.get(nodus_storage_api::catalog::SQL_STATE_KEY, u64::MAX)?
+        } else {
+            Some(after.context("PITR deleted the source catalog")?)
+        };
+        Ok((Self::merge_pitr_replay_reports(base, wal), advanced))
+    }
+
+    fn restore_objects(
+        objects: &[BackupObject],
+        target: ReplayTarget<'_>,
+    ) -> Result<PitrReplayReport> {
         let mut report = PitrReplayReport {
             base_objects_restored: objects.len(),
             ..PitrReplayReport::default()
         };
         for obj in objects {
-            let is_rows = obj.name == "kv_data.json"
-                || obj.name == "meta.json"
-                || (obj.name.starts_with("shard-") && obj.name.ends_with(".json"));
-            if !is_rows {
+            if !is_row_dump(&obj.name) {
                 continue;
             }
             let dump = serde_json::from_slice::<Vec<serde_json::Value>>(&obj.bytes)?;
@@ -1469,7 +1704,8 @@ impl BackupOrchestrator {
                 let Some(version) = pair.get("version").and_then(|value| value.as_u64()) else {
                     continue;
                 };
-                let txn_id = nodus_storage_api::TxnId::new();
+                let kv = target.engine(&key);
+                let txn_id = TxnId::new();
                 if pair
                     .get("deleted")
                     .and_then(|deleted| deleted.as_bool())
@@ -1907,6 +2143,7 @@ mod tests {
     use super::*;
     use nodus_storage_api::{KvEngine, TxnId};
     use nodus_storage_mem::MemKvEngine;
+    use nodus_storage_wal::WalEngine;
     use nodus_storage_wal::{WalRecord, WalRecordV1};
 
     fn test_wal_bytes(records: Vec<WalRecord>) -> Bytes {
@@ -1940,6 +2177,9 @@ mod tests {
             b"\x01txn-authority/v1/txn",
             b"shard-1234\0\x01txn-participant/v1/txn",
             b"\x01txn-resolution/v1/high-water",
+            b"\0catalog\0writer/txn",
+            b"\0catalog\0read_at/snapshot",
+            b"\0catalog\0last_write",
         ] {
             assert!(
                 is_backup_excluded_key(key),
@@ -3490,7 +3730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_pitr_replay_preserves_aborts_and_delete_tombstones() {
+    async fn test_pitr_replay_preserves_cleared_intents_aborts_and_delete_tombstones() {
         let repo: Arc<dyn BackupRepository> = Arc::new(MemBackupRepository::new());
         let orch = BackupOrchestrator::new(repo);
         orch.create_full_backup(
@@ -3516,6 +3756,12 @@ mod tests {
                 value: b"visible-before-delete".to_vec(),
                 started_at: None,
             }),
+            WalRecord::V1(WalRecordV1::WriteIntent {
+                txn_id: put,
+                key: b"retained".to_vec(),
+                value: b"original".to_vec(),
+                started_at: None,
+            }),
             WalRecord::V1(WalRecordV1::CommitTxn {
                 txn_id: put,
                 commit_ts: 12,
@@ -3524,6 +3770,30 @@ mod tests {
                 txn_id: delete,
                 key: b"d".to_vec(),
                 started_at: None,
+            }),
+            // A legacy savepoint repair aborts then re-creates the remaining
+            // sibling intents under the same transaction ID.
+            WalRecord::V1(WalRecordV1::WriteIntent {
+                txn_id: delete,
+                key: b"legacy-discarded".to_vec(),
+                value: b"transient".to_vec(),
+                started_at: None,
+            }),
+            WalRecord::V1(WalRecordV1::AbortTxn { txn_id: delete }),
+            WalRecord::V1(WalRecordV1::DeleteIntent {
+                txn_id: delete,
+                key: b"d".to_vec(),
+                started_at: None,
+            }),
+            WalRecord::V1(WalRecordV1::WriteIntent {
+                txn_id: delete,
+                key: b"retained".to_vec(),
+                value: b"rolled-back".to_vec(),
+                started_at: None,
+            }),
+            WalRecord::V1(WalRecordV1::ClearIntentV6 {
+                txn_id: delete,
+                key: b"retained".to_vec(),
             }),
             WalRecord::V1(WalRecordV1::CommitTxn {
                 txn_id: delete,
@@ -3570,10 +3840,15 @@ mod tests {
             kv.get(b"d", 17).unwrap(),
             Some(Bytes::from_static(b"visible-before-delete"))
         );
+        assert_eq!(
+            kv.get(b"retained", 20).unwrap(),
+            Some(Bytes::from_static(b"original"))
+        );
         assert_eq!(kv.get(b"d", 20).unwrap(), None);
         assert_eq!(kv.get(b"x", 20).unwrap(), None);
-        assert_eq!(report.deletes_applied, 1);
-        assert_eq!(report.aborts_applied, 1);
+        assert_eq!(kv.get(b"legacy-discarded", 20).unwrap(), None);
+        assert_eq!(report.deletes_applied, 2);
+        assert_eq!(report.aborts_applied, 2);
     }
 
     #[test]

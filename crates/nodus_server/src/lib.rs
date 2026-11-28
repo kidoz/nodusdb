@@ -286,8 +286,11 @@ async fn archive_closed_wal_segments(
     backup: &BackupOrchestrator,
     local_kv: &Arc<dyn nodus_storage_api::KvEngine>,
     wal_key: Option<[u8; 32]>,
+    force_checkpoint: bool,
 ) {
-    let _ = local_kv.flush();
+    if force_checkpoint && let Err(error) = local_kv.flush() {
+        tracing::warn!(%error, "WAL archive checkpoint failed");
+    }
     let Ok(entries) = std::fs::read_dir(dir_path) else {
         return;
     };
@@ -311,28 +314,25 @@ async fn archive_closed_wal_segments(
         if id >= max_id {
             continue;
         }
-        if let Ok(bytes) = std::fs::read(&path) {
-            let filename = format!("{}.log", id);
-            if let Ok((record_txn_ids, committed_txns, predecessor)) =
-                wal_archive_txn_index(&bytes, wal_key)
-            {
-                if backup
-                    .archive_wal_indexed(
-                        &filename,
-                        bytes::Bytes::from(bytes),
-                        record_txn_ids,
-                        committed_txns,
-                        predecessor,
-                    )
-                    .await
-                    .is_ok()
-                {
-                    archived.push((id, filename));
-                }
-            } else {
-                let _ = backup
-                    .archive_wal(&filename, bytes::Bytes::from(bytes))
-                    .await;
+        let filename = format!("{id}.log");
+        // Decode the exact bytes to be uploaded, away from Raft runtime workers.
+        let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let bytes = std::fs::read(path)?;
+            let index = wal_archive_txn_index(&bytes, wal_key)?;
+            Ok((bytes, index))
+        })
+        .await;
+        let result = async {
+            let (bytes, (intents, commits, predecessor)) = read??;
+            backup
+                .archive_wal_indexed(&filename, bytes.into(), intents, commits, predecessor)
+                .await
+        }
+        .await;
+        match result {
+            Ok(_) => archived.push((id, filename)),
+            Err(error) => {
+                tracing::warn!(segment_id = id, %error, "WAL archive failed; retaining local segment")
             }
         }
     }
@@ -357,6 +357,29 @@ async fn archive_closed_wal_segments(
         };
         if cleanup_allowed && let Err(error) = local_kv.reclaim_archived_wal_segment(id) {
             tracing::warn!(segment_id = id, %error, "archived WAL cleanup failed; retaining local segment");
+        }
+    }
+}
+
+async fn wal_archiver_loop(
+    data_dir: &std::path::Path,
+    repository_uri: &str,
+    backup: &BackupOrchestrator,
+    kv: &Arc<dyn nodus_storage_api::KvEngine>,
+    wal_key: Option<[u8; 32]>,
+    mut ticker: tokio::time::Interval,
+    mut shutdown: tokio::sync::watch::Receiver<()>,
+) {
+    let configured = !matches!(repository_uri, "" | "file://");
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                archive_closed_wal_segments(data_dir, backup, kv, wal_key, configured || backup.backup_requested()).await;
+            }
+            _ = shutdown.changed() => {
+                archive_closed_wal_segments(data_dir, backup, kv, wal_key, true).await;
+                return;
+            }
         }
     }
 }
@@ -1413,34 +1436,20 @@ pub async fn run_server_full(
     let data_dir_clone = config.storage.data_dir.clone();
     let local_kv_clone = local_kv.clone();
     let wal_key = encryption_key;
-    let mut wal_shutdown = shutdown.clone();
+    let repository_uri = config.backup.repository_uri.clone();
+    let wal_shutdown = shutdown.clone();
     let wal_archiver_task = tokio::spawn(async move {
-        if let Some(dir_path_str) = data_dir_clone {
-            let dir_path = std::path::PathBuf::from(dir_path_str);
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        archive_closed_wal_segments(
-                            &dir_path,
-                            &backup_clone,
-                            &local_kv_clone,
-                            wal_key,
-                        )
-                        .await;
-                    }
-                    _ = wal_shutdown.changed() => {
-                        archive_closed_wal_segments(
-                            &dir_path,
-                            &backup_clone,
-                            &local_kv_clone,
-                            wal_key,
-                        )
-                        .await;
-                        break;
-                    }
-                }
-            }
+        if let Some(path) = data_dir_clone {
+            wal_archiver_loop(
+                std::path::Path::new(&path),
+                &repository_uri,
+                &backup_clone,
+                &local_kv_clone,
+                wal_key,
+                tokio::time::interval(std::time::Duration::from_secs(1)),
+                wal_shutdown,
+            )
+            .await;
         }
     });
 
@@ -2287,6 +2296,144 @@ mod tests {
         );
         // Empty falls back to a unique temp dir.
         assert!(backup_dir("").starts_with(std::env::temp_dir()));
+    }
+
+    #[tokio::test]
+    async fn anonymous_archiver_preserves_pre_base_intents_without_periodic_checkpoints()
+    -> anyhow::Result<()> {
+        use nodus_storage_api::{KvEngine, TxnId};
+        use std::time::Duration;
+
+        for uri in ["", "file://"] {
+            let dir = tempfile::tempdir()?;
+            let lsm = Arc::new(nodus_storage_lsm::LsmKvEngine::with_wal(dir.path(), None)?);
+            let kv: Arc<dyn KvEngine> = lsm.clone();
+            let backup = Arc::new(BackupOrchestrator::new(Arc::new(
+                nodus_backup::MemBackupRepository::new(),
+            )));
+            let natural = TxnId::new();
+            kv.write_intent(natural, "base".into(), "base-row".into())?;
+            kv.commit(natural, 10)?;
+            // Trigger the ordinary size flush while a second transaction's
+            // intent is still open. Its eventual commit lands in the next WAL.
+            lsm.set_flush_threshold(1);
+            let pending = TxnId::new();
+            kv.write_intent(pending, "spanning".into(), "restored".into())?;
+            lsm.set_flush_threshold(usize::MAX);
+            let active_wal = || -> anyhow::Result<serde_json::Value> {
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(dir.path().join("MANIFEST"))?)?;
+                Ok(manifest["active_wal"].clone())
+            };
+            let before = active_wal()?;
+            let (stop, shutdown) = tokio::sync::watch::channel(());
+            let worker = {
+                let kv = kv.clone();
+                let backup = backup.clone();
+                let path = dir.path().to_owned();
+                tokio::spawn(async move {
+                    wal_archiver_loop(
+                        &path,
+                        uri,
+                        &backup,
+                        &kv,
+                        None,
+                        tokio::time::interval(Duration::from_millis(10)),
+                        shutdown,
+                    )
+                    .await
+                })
+            };
+            // The natural segment's archival proves at least one timer tick
+            // completed while the active WAL still held uncommitted work.
+            wait_for_archived_commit(&backup, 10).await?;
+            assert_eq!(
+                active_wal()?,
+                before,
+                "anonymous timer sealed the active WAL"
+            );
+            backup
+                .create_full_backup(
+                    "source",
+                    10,
+                    1,
+                    1,
+                    vec![nodus_backup::BackupObject {
+                        name: "kv_data.json".into(),
+                        bytes: "[]".into(),
+                    }],
+                )
+                .await?;
+            kv.commit(pending, 20)?;
+            wait_for_archived_commit(&backup, 20).await?;
+            assert_ne!(active_wal()?, before);
+            let plan = backup.plan_pitr_restore(20).await?;
+            let segments = backup.load_pitr_wal_segments(&plan).await?;
+            let recovered = nodus_storage_mem::MemKvEngine::new();
+            BackupOrchestrator::replay_pitr_wal_segments(&plan, &segments, &recovered, None)?;
+            assert_eq!(recovered.get(b"spanning", 20)?, Some("restored".into()));
+            stop.send(())?;
+            worker.await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_archived_commit(backup: &BackupOrchestrator, ts: u64) -> anyhow::Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if backup
+                    .load_wal_archive_indexes()
+                    .await?
+                    .iter()
+                    .any(|index| index.committed_txns.iter().any(|txn| txn.commit_ts == ts))
+                {
+                    return Ok(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn configured_timer_and_anonymous_shutdown_archive_without_a_base() -> anyhow::Result<()>
+    {
+        use nodus_storage_api::{KvEngine, TxnId};
+        use std::time::Duration;
+
+        for uri in ["file:///configured", ""] {
+            let dir = tempfile::tempdir()?;
+            let kv: Arc<dyn KvEngine> =
+                Arc::new(nodus_storage_lsm::LsmKvEngine::with_wal(dir.path(), None)?);
+            let backup = Arc::new(BackupOrchestrator::new(Arc::new(
+                nodus_backup::MemBackupRepository::new(),
+            )));
+            let txn = TxnId::new();
+            kv.write_intent(txn, "row".into(), "value".into())?;
+            kv.commit(txn, 30)?;
+            let (stop, shutdown) = tokio::sync::watch::channel(());
+            let start = tokio::time::Instant::now()
+                + if uri.is_empty() {
+                    Duration::from_secs(3600)
+                } else {
+                    Duration::ZERO
+                };
+            let ticker = tokio::time::interval_at(start, Duration::from_secs(3600));
+            let task = {
+                let backup = backup.clone();
+                let path = dir.path().to_owned();
+                tokio::spawn(async move {
+                    wal_archiver_loop(&path, uri, &backup, &kv, None, ticker, shutdown).await
+                })
+            };
+            if !uri.is_empty() {
+                wait_for_archived_commit(&backup, 30).await?;
+            }
+            stop.send(())?;
+            task.await?;
+            wait_for_archived_commit(&backup, 30).await?;
+        }
+        Ok(())
     }
 
     #[test]

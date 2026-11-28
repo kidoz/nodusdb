@@ -42,11 +42,18 @@ data-group namespaces:
   PITR publish committed user versions on a new lineage; they do not resume
   source coordinators or prepared intents. Transaction control records at a
   destination still make it nonempty, preventing an overlay restore.
+- The catalog's transaction writer, read-timestamp and last-write guards
+  belong to the source transaction history and are excluded.
 
-Everything else round-trips deliberately: user and catalog data, `meta:*`
-shard maps and placements, the `\x00catalog\x00state` blob, `\x00txn2pc\x00…`
-two-phase-commit decision records (needed to resolve restored prepared
-intents), and the `\x00hlc\x00watermark` clock reservation.
+Logical restore sends the catalog snapshot through the destination's meta
+Raft group. During PITR it replays the legacy `\x00catalog\x00state` and
+level-six `\x00catalog\x00sql_state` histories in isolation, then imports the
+catalog committed at the cutoff. The SQL image takes precedence once present.
+Replay applies each transaction’s surviving mutations at its commit timestamp.
+A savepoint clear discards that transaction’s pending mutation for the key and
+preserves the previously committed row or catalog image.
+User rows, `meta:*` shard maps and placements, legacy `\x00txn2pc\x00…`
+decision records, and the `\x00hlc\x00watermark` reservation also round-trip.
 
 ## Repository layout
 
@@ -165,7 +172,36 @@ job always sets them, so its pass cannot be a vacuous skip.
     `shard-{id}.json` object per shard, with `shard_coverage` in the manifest
     (shard, group, range, placement, object, row count). Restore validates the
     coverage against the fetched objects before mutating anything. Legacy
-    V2/V1-format backups restore unchanged.
+    V2/V1-format backups restore unchanged. Export requires readable routing
+    and placement metadata and a local replica for each mapped shard. An
+    unclaimed physical data group fails the job unless a completed migration
+    identifies it as a retired source. At level six the exporter checks for
+    outstanding terminal transaction decisions, waits for local data replicas
+    to apply earlier decisions, and captures the committed SQL catalog and
+    physical MVCC rows while holding the meta state machine's read lock.
+    Open transaction intents are invisible. A decision crossing the replica
+    checks causes a retry, and persistent contention fails the job before
+    publishing a manifest. A change of meta leadership also invalidates the
+    capture. Level-six incrementals compare committed versions to the latest
+    version of each key in the checksummed parent chain. This captures late
+    commits whose timestamps precede the parent's maximum timestamp. A failed
+    export releases the job's GC
+    pin when the failure is journaled.
+14. `POST /api/v1/backups/{id}/verify` returns HTTP 200 with `verified: true`
+    on success. Failed verification returns HTTP 422 with `verified: false`
+    and an error. The audit event records `Failure`, and `nodusctl backup
+    verify` exits unsuccessfully. `GET /api/v1/backups` returns HTTP 503 if
+    the repository cannot be listed. An empty array denotes a successful scan
+    with no listable backups.
+
+The manifest and cluster job use the replicated default database UUID as the
+cluster ID. A restored copy inherits this identity with its catalog. A new
+incremental verifies every ancestor against it. For legacy manifests marked
+`local`, the checksummed `catalog.json` must contain exactly one matching
+default database. If identity cannot be established, start a new full backup.
+Use separate repository prefixes for independently operating copies because
+the WAL archive and timeline still share a repository namespace. PITR refuses
+a repository containing completed backups from different source identities.
 
 Level 1 sources write manifest V2 / object format V1 without role memberships.
 Level 2 sources write manifest V3 / object format V2 with principals, grants,
@@ -173,6 +209,13 @@ and role memberships. Level 3 sources write manifest V3 / object format V3
 with per-shard coverage. New binaries read all three pairs; older binaries
 reject what they cannot decode. V2 backups remain useful for their recorded
 data but cannot prove complete role-membership recovery.
+
+The current PITR planner selects archived transactions using the base
+manifest’s maximum commit timestamp. Across independent coordinators, a
+transaction can publish after that capture with a timestamp below the maximum.
+The planner can omit its WAL records. A consistent cross-node PITR cutoff
+requires a WAL position for each backed-up replica. Use a completed journaled
+full or incremental snapshot as the cross-node recovery point.
 
 ## Restore plan contents
 

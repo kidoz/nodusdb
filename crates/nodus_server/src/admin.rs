@@ -1,6 +1,7 @@
 #![allow(clippy::collapsible_if)]
 //! Admin HTTP API (`/api/v1/...`) backed by shared runtime handles.
 
+use anyhow::Context;
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, Request, State},
@@ -981,8 +982,15 @@ async fn explain_authz(
     Json(explanation)
 }
 
-async fn list_backups(State(state): State<AdminState>) -> Json<Vec<String>> {
-    Json(state.backup.list_backups().await.unwrap_or_default())
+async fn list_backups(State(state): State<AdminState>) -> Response {
+    match state.backup.list_backups().await {
+        Ok(ids) => Json(ids).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": error.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -1012,41 +1020,55 @@ fn catalog_snapshot_for_backup(
 async fn create_backup(
     State(state): State<AdminState>,
     Query(query): Query<CreateBackupQuery>,
-) -> Json<Value> {
-    let journaled = migration_level_finalized(&state);
+) -> (StatusCode, Json<Value>) {
+    let cluster_version = match nodus_raftstore::upgrade::read(state.upgrade.kv.as_ref()) {
+        Ok(record) => record.cluster_version,
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": error.to_string()})),
+            );
+        }
+    };
+    let cluster_id = match state.catalog.get_database("default") {
+        Ok(database) => database.id.to_string(),
+        Err(error) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": format!("read backup cluster identity: {error}")})),
+            );
+        }
+    };
+    let journaled = cluster_version >= nodus_raftstore::upgrade::MIGRATION_LEVEL;
     if journaled {
         match crate::migration_coordinator::active_migration(&state.manager).await {
             Ok(Some(active)) => {
-                return Json(json!({
-                    "error": format!("migration in flight for table {active}; backups wait for it to complete or cancel")
-                }));
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": format!("migration in flight for table {active}; backups wait for it to complete or cancel")
+                    })),
+                );
             }
             Ok(None) => {}
             Err(e) => {
-                return Json(json!({ "error": format!("migration journal scan failed: {e}") }));
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("migration journal scan failed: {e}") })),
+                );
             }
         }
     }
-    let generation = match state.backup.capture_generation() {
-        Ok(generation) => generation,
-        Err(error) => return Json(json!({ "error": error.to_string() })),
-    };
-    let version = state
-        .catalog
-        .get_cluster_version()
-        .map(|v| v.active_version)
-        .unwrap_or(0);
-    let cluster_version = match nodus_raftstore::upgrade::read(state.upgrade.kv.as_ref()) {
-        Ok(record) => record.cluster_version,
-        Err(error) => return Json(json!({"error": error.to_string()})),
-    };
     let parent_snapshot_ts = if let Some(parent_id) = query.parent_backup_id.as_ref() {
         match state.backup.load_manifest(parent_id).await {
             Ok(manifest) => Some(manifest.snapshot_ts),
             Err(e) => {
-                return Json(json!({
-                    "error": format!("Failed to load parent backup {parent_id}: {e}")
-                }));
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "error": format!("Failed to load parent backup {parent_id}: {e}")
+                    })),
+                );
             }
         }
     } else {
@@ -1076,7 +1098,7 @@ async fn create_backup(
             job_id,
             backup_id: job_id.to_string(),
             creator: state.manager.node_id(),
-            cluster_id: "local".into(),
+            cluster_id: cluster_id.clone(),
             kind,
             backup_ts: 0,
             protected_ts: parent_snapshot_ts.map(|ts| ts.saturating_add(1)),
@@ -1085,9 +1107,12 @@ async fn create_backup(
             error: None,
         };
         if let Err(e) = crate::backup_coordinator::plan_job(&state.router, job).await {
-            return Json(json!({
-                "error": format!("backup job not journaled; nothing exported: {e}")
-            }));
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("backup job not journaled; nothing exported: {e}")
+                })),
+            );
         }
         // Heartbeat while the export runs so a long scan is never mistaken
         // for a dead creator by the meta leader's sweep.
@@ -1114,242 +1139,292 @@ async fn create_backup(
         });
         heartbeat_stop = Some(stop_tx);
     }
-    let job_journal = journaled.then_some(job_id);
-
-    let snapshot = catalog_snapshot_for_backup(state.catalog.as_ref(), cluster_version);
-    let catalog_bytes = match serde_json::to_vec(&snapshot) {
-        Ok(b) => b,
-        Err(e) => return Json(json!({ "error": format!("Failed to serialize catalog: {e}") })),
-    };
-
-    let audit_events = match state.audit.query(&AuditQuery::default()) {
-        Ok(events) => events,
-        Err(e) => return Json(json!({ "error": format!("Failed to query audit: {e}") })),
-    };
-    let audit_bytes = match serde_json::to_vec(&audit_events) {
-        Ok(b) => b,
-        Err(e) => return Json(json!({ "error": format!("Failed to serialize audit: {e}") })),
-    };
-
-    let mut kv_dump = Vec::new();
-    let mut max_kv_version = 0;
-    let range = nodus_storage_api::KeyRange {
-        start: Bytes::new(),
-        end: Bytes::from(vec![255u8; 1024]),
-    };
-
-    if let Some(parent_ts) = parent_snapshot_ts {
-        match state.kv.scan_versions(range, parent_ts, u64::MAX) {
-            Ok(iter) => {
-                for version_res in iter {
-                    match version_res {
-                        Ok(version) => {
-                            // Node-local and consensus-local namespaces never
-                            // round-trip through a backup (raft votes/logs,
-                            // recovery generation, upgrade authority, migration
-                            // control); see nodus_backup::is_backup_excluded_key.
-                            if nodus_backup::is_backup_excluded_key(&version.key) {
-                                continue;
-                            }
-                            // The HLC watermark is a clock *reservation* committed
-                            // ahead of wall time (up to RESERVATION_WINDOW), so it
-                            // must be backed up but must not define the snapshot's
-                            // logical time — otherwise `snapshot_ts` lands in the
-                            // future and PITR can't select this backup for a
-                            // wall-clock `target_ts`.
-                            if version.key.as_ref() != crate::HLC_WATERMARK_KEY {
-                                max_kv_version = max_kv_version.max(version.version);
-                            }
-                            kv_dump.push(json!({
-                                "key": version.key.to_vec(),
-                                "value": version.value.as_ref().map(|value| value.to_vec()),
-                                "deleted": version.value.is_none(),
-                                "version": version.version,
-                            }));
-                        }
-                        Err(e) => {
-                            return Json(json!({
-                                "error": format!("Failed to scan KV version: {e}")
-                            }));
-                        }
-                    }
-                }
+    let result = export_backup(
+        &state,
+        query.parent_backup_id.as_deref(),
+        parent_snapshot_ts,
+        &cluster_id,
+        cluster_version,
+        job_id,
+    )
+    .await;
+    drop(heartbeat_stop);
+    match result {
+        Ok(manifest) => {
+            if journaled
+                && let Err(e) = crate::backup_coordinator::complete_job(&state.router, job_id).await
+            {
+                tracing::warn!("backup job completion not journaled: {e}");
             }
-            Err(e) => {
-                return Json(json!({
-                    "error": format!("Failed to start KV version scan: {e}")
-                }));
-            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "backup_id": manifest.backup_id,
+                    "status": format!("{:?}", manifest.status),
+                    "files": manifest.files.len(),
+                })),
+            )
         }
-    } else {
-        // A consistent base snapshot: `scan_versions` takes an atomic
-        // memtable+sstable read, so every key reflects one logical point in time
-        // (no torn mid-scan reads that a per-key `scan(.., u64::MAX)` allows) and
-        // it carries tombstones, so deletes survive a restore instead of
-        // resurrecting. Collapse the version history to the latest version per
-        // key to keep the base dump compact.
-        let mut latest: std::collections::HashMap<Vec<u8>, (u64, Option<Vec<u8>>)> =
-            std::collections::HashMap::new();
-        match state.kv.scan_versions(range, 0, u64::MAX) {
-            Ok(iter) => {
-                for version_res in iter {
-                    match version_res {
-                        Ok(version) => {
-                            if nodus_backup::is_backup_excluded_key(&version.key) {
-                                continue;
-                            }
-                            let key = version.key.to_vec();
-                            let value = version.value.as_ref().map(|value| value.to_vec());
-                            let slot = latest.entry(key).or_insert((0, None));
-                            if version.version >= slot.0 {
-                                *slot = (version.version, value);
-                            }
-                        }
-                        Err(e) => {
-                            return Json(json!({
-                                "error": format!("Failed to scan KV version: {e}")
-                            }));
-                        }
-                    }
-                }
+        Err(error) => {
+            let reason = format!("{error:#}");
+            if journaled
+                && let Err(e) =
+                    crate::backup_coordinator::fail_job(&state.router, job_id, reason.clone()).await
+            {
+                tracing::warn!("backup job failure not journaled: {e}");
             }
-            Err(e) => return Json(json!({ "error": format!("Failed to start KV scan: {e}") })),
-        }
-        for (key, (version, value)) in latest {
-            // Exclude the HLC watermark reservation from the snapshot's logical
-            // time (it is committed ahead of wall time) while still backing it up.
-            if key.as_slice() != crate::HLC_WATERMARK_KEY {
-                max_kv_version = max_kv_version.max(version);
-            }
-            let deleted = value.is_none();
-            kv_dump.push(json!({
-                "key": key,
-                "value": value,
-                "deleted": deleted,
-                "version": version,
-            }));
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": reason })),
+            )
         }
     }
+}
 
+struct BackupSnapshot {
+    catalog: CatalogSnapshot,
+    catalog_version: u64,
+    versions: Box<dyn Iterator<Item = anyhow::Result<nodus_storage_api::KvVersion>> + Send>,
+}
+
+enum BackupBaseline {
+    Timestamp(u64),
+    KeyVersions(HashMap<Bytes, u64>),
+}
+
+impl BackupBaseline {
+    fn scan(
+        self,
+        kv: &dyn nodus_storage_api::KvEngine,
+    ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<nodus_storage_api::KvVersion>> + Send>>
+    {
+        let range = nodus_storage_api::KeyRange {
+            start: Bytes::new(),
+            end: Bytes::from(vec![255u8; 1024]),
+        };
+        match self {
+            Self::Timestamp(since) => kv.scan_versions(range, since, u64::MAX),
+            Self::KeyVersions(parent) => {
+                let versions = kv.scan_versions(range, 0, u64::MAX)?;
+                Ok(Box::new(versions.filter(move |result| {
+                    match result {
+                        Ok(row) => parent
+                            .get(&row.key)
+                            .is_none_or(|&known| row.version > known),
+                        Err(_) => true,
+                    }
+                })))
+            }
+        }
+    }
+}
+
+fn snapshot_rows(
+    catalog: &dyn CatalogReader,
+    kv: &dyn nodus_storage_api::KvEngine,
+    baseline: BackupBaseline,
+    level: u64,
+) -> anyhow::Result<BackupSnapshot> {
+    Ok(BackupSnapshot {
+        catalog: catalog_snapshot_for_backup(catalog, level),
+        catalog_version: catalog.get_cluster_version()?.active_version,
+        versions: baseline.scan(kv)?,
+    })
+}
+
+/// Capture committed rows only after every locally hosted replica has applied
+/// decisions that were complete on meta at the start of its read barrier. The
+/// decision journal's high water changes atomically with each terminal decision.
+/// Holding the meta apply read lock at the second check keeps a new decision or
+/// catalog publication from crossing the physical MVCC snapshot.
+async fn capture_backup_snapshot(
+    state: &AdminState,
+    baseline: BackupBaseline,
+    level: u64,
+) -> anyhow::Result<BackupSnapshot> {
+    if level < nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL {
+        return snapshot_rows(state.catalog.as_ref(), state.kv.as_ref(), baseline, level);
+    }
+    use nodus_raftstore::txn_resolution;
+    let meta = state
+        .manager
+        .get(crate::multi_raft::META_SHARD)
+        .await
+        .context("meta group unavailable")?;
+    let leader = meta
+        .ensure_linearizable()
+        .await?
+        .context("meta log unavailable")?
+        .leader_id;
+    let machine = state.manager.machine(crate::multi_raft::META_SHARD).await?;
+    let kv = state.manager.base_kv();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let guard = machine.read().await;
+        let start = txn_resolution::high_water(kv.as_ref())?;
+        let drained = txn_resolution::pending_page(kv.as_ref(), 0, start, 1)?.is_empty();
+        drop(guard);
+        if drained {
+            let router = state.router.clone();
+            let groups = state.manager.hosted_group_ids();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                for group in groups {
+                    if group != crate::multi_raft::META_SHARD {
+                        router.read_barrier(&group)?;
+                    }
+                }
+                Ok(())
+            })
+            .await??;
+            let guard = machine.clone().read_owned().await;
+            if txn_resolution::high_water(kv.as_ref())? == start {
+                // Open SQL transactions have no terminal decision. Their data
+                // and catalog intents are invisible in both committed reads.
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    let bytes = nodus_storage_api::catalog::read_at(kv.as_ref(), u64::MAX)?
+                        .context("missing committed catalog in backup source")?;
+                    let catalog = nodus_catalog::MemoryCatalog::from_raft_catalog(&bytes)?;
+                    let snap = snapshot_rows(&catalog, kv.as_ref(), baseline, level);
+                    drop(guard);
+                    snap
+                })
+                .await??;
+                // A remote meta leader can publish decisions while our local
+                // apply lock is held. A change of leadership invalidates the cut.
+                let confirmed = meta
+                    .ensure_linearizable()
+                    .await?
+                    .context("meta log unavailable")?;
+                anyhow::ensure!(
+                    confirmed.leader_id == leader,
+                    "meta leadership changed during backup; retry"
+                );
+                return Ok(snapshot);
+            }
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "backup could not capture a consistent snapshot while distributed commits were resolving; retry"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+async fn export_backup(
+    state: &AdminState,
+    parent_id: Option<&str>,
+    parent_snapshot_ts: Option<u64>,
+    cluster_id: &str,
+    cluster_version: u64,
+    job_id: Uuid,
+) -> anyhow::Result<nodus_backup::BackupManifest> {
+    let generation = state.backup.capture_generation()?;
+    let baseline = if let Some(id) = parent_id
+        && cluster_version >= nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL
+    {
+        BackupBaseline::KeyVersions(state.backup.parent_key_versions(id, cluster_id).await?)
+    } else {
+        BackupBaseline::Timestamp(parent_snapshot_ts.unwrap_or(0))
+    };
+    let BackupSnapshot {
+        catalog: snapshot,
+        catalog_version: version,
+        versions,
+    } = capture_backup_snapshot(state, baseline, cluster_version).await?;
     let mut objects = vec![
         BackupObject {
             name: "catalog.json".into(),
-            bytes: Bytes::from(catalog_bytes),
+            bytes: serde_json::to_vec(&snapshot)?.into(),
         },
         BackupObject {
             name: "audit.jsonl".into(),
-            bytes: Bytes::from(audit_bytes),
+            bytes: serde_json::to_vec(&state.audit.query(&AuditQuery::default())?)?.into(),
         },
     ];
-    // Journaled (level ≥3) backups export per-shard objects plus a meta
-    // object, recorded in the manifest's shard coverage; the legacy layout is
-    // one kv_data.json dump. Rows whose namespace no live shard map claims
-    // (decommissioned groups awaiting physical reclamation) fold into meta.json, so no
-    // acknowledged data is silently dropped from the backup.
-    let mut shard_coverage = None;
-    if journaled {
-        let mut meta_rows: Vec<Value> = Vec::new();
-        let mut shard_rows: std::collections::BTreeMap<String, Vec<Value>> =
-            std::collections::BTreeMap::new();
-        for row in kv_dump {
-            match row
-                .get("key")
-                .and_then(|k| k.as_array())
-                .map(|bytes| {
-                    bytes
-                        .iter()
-                        .filter_map(|b| b.as_u64().map(|b| b as u8))
-                        .collect::<Vec<_>>()
-                })
-                .as_deref()
-                .and_then(shard_group_of_key)
-            {
-                Some(group) => shard_rows.entry(group).or_default().push(row),
-                None => meta_rows.push(row),
-            }
+
+    let journaled = cluster_version >= nodus_raftstore::upgrade::MIGRATION_LEVEL;
+    let mut rows = Vec::new();
+    let mut shard_rows = std::collections::BTreeMap::<String, Vec<Value>>::new();
+    let mut max_kv_version = 0;
+    let mut add_row = |v: nodus_storage_api::KvVersion| {
+        // The HLC watermark reserves future time. Restore the key, but use
+        // data timestamps to select the snapshot for wall-clock PITR.
+        if v.key.as_ref() != crate::HLC_WATERMARK_KEY {
+            max_kv_version = max_kv_version.max(v.version);
         }
-        let dump_json = |rows: &Vec<Value>| serde_json::to_vec(rows);
-        let meta_bytes = match dump_json(&meta_rows) {
-            Ok(b) => b,
-            Err(e) => return Json(json!({ "error": format!("Failed to serialize KV dump: {e}") })),
+        let dest = if journaled && let Some(group) = shard_group_of_key(&v.key) {
+            shard_rows.entry(group).or_default()
+        } else {
+            &mut rows
         };
-        objects.push(BackupObject {
-            name: "meta.json".into(),
-            bytes: Bytes::from(meta_bytes),
-        });
-        let mut coverage = Vec::new();
-        let placements = state.shards.placements();
-        for table in &snapshot.tables {
-            let Ok(map) = state.shards.shard_map(table.id) else {
-                continue;
-            };
-            for shard in &map.shards {
-                let group = crate::multi_raft::MultiRaftManager::data_group_id(shard.id);
-                let object = format!("{group}.json");
-                let rows = shard_rows.remove(&group).unwrap_or_default();
-                let bytes = match dump_json(&rows) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        return Json(
-                            json!({ "error": format!("Failed to serialize shard dump: {e}") }),
-                        );
-                    }
-                };
-                let row_count = rows.len() as u64;
-                objects.push(BackupObject {
-                    name: object.clone(),
-                    bytes: Bytes::from(bytes),
-                });
-                coverage.push(nodus_backup::ShardCoverage {
-                    shard_id: shard.id.to_string(),
-                    group,
-                    start_key: shard.start_key.clone(),
-                    end_key: shard.end_key.clone(),
-                    placed_on: placements.get(&shard.id).cloned().unwrap_or_default(),
-                    object,
-                    rows: row_count,
-                });
-            }
+        dest.push(json!({
+            "key": v.key.as_ref(),
+            "value": v.value.as_deref(),
+            "deleted": v.value.is_none(),
+            "version": v.version,
+        }));
+    };
+    let mut latest = HashMap::<Bytes, nodus_storage_api::KvVersion>::new();
+    for row in versions {
+        let v = row.context("scan backup KV history")?;
+        if nodus_backup::is_backup_excluded_key(&v.key) {
+            continue;
         }
-        shard_coverage = Some(coverage);
+        if parent_snapshot_ts.is_some() {
+            add_row(v);
+        } else if latest
+            .get(&v.key)
+            .is_none_or(|old| old.version <= v.version)
+        {
+            // Full exports retain the latest entry, including tombstones.
+            latest.insert(v.key.clone(), v);
+        }
+    }
+    for v in latest.into_values() {
+        add_row(v);
+    }
+    objects.push(BackupObject {
+        name: if journaled {
+            "meta.json"
+        } else {
+            "kv_data.json"
+        }
+        .into(),
+        bytes: serde_json::to_vec(&rows)?.into(),
+    });
+    let shard_coverage = if journaled {
+        let machine = state.manager.machine(crate::multi_raft::META_SHARD).await?;
+        let meta = machine
+            .read()
+            .await
+            .meta_store
+            .clone()
+            .context("backup routing metadata unavailable")?;
+        let retired = state.manager.completed_migration_sources()?;
+        Some(export_shards(
+            meta,
+            snapshot.tables.iter().map(|t| t.id),
+            shard_rows,
+            &mut objects,
+            &retired,
+            |group| state.manager.hosts(group),
+        )?)
     } else {
-        let kv_bytes = match serde_json::to_vec(&kv_dump) {
-            Ok(b) => b,
-            Err(e) => return Json(json!({ "error": format!("Failed to serialize KV dump: {e}") })),
-        };
-        objects.push(BackupObject {
-            name: "kv_data.json".into(),
-            bytes: Bytes::from(kv_bytes),
-        });
-    }
-    if let Err(error) = state.backup.seal_export(generation, &mut objects) {
-        return Json(json!({ "error": error.to_string() }));
-    }
+        None
+    };
+    state.backup.seal_export(generation, &mut objects)?;
     let backup_ts = parent_snapshot_ts
         .map(|parent_ts| max_kv_version.max(parent_ts.saturating_add(1)))
         .unwrap_or(max_kv_version);
 
     let backup_id = job_id.to_string();
-    let result = if let Some(parent_id) = query.parent_backup_id.clone() {
+    if let Some(parent_id) = parent_id {
         state
             .backup
             .create_incremental_backup_named(
                 &backup_id,
-                "local",
-                &parent_id,
-                backup_ts,
-                version,
-                cluster_version,
-                objects,
-                shard_coverage.clone(),
-            )
-            .await
-    } else {
-        state
-            .backup
-            .create_full_backup_named(
-                &backup_id,
-                "local",
+                cluster_id,
+                parent_id,
                 backup_ts,
                 version,
                 cluster_version,
@@ -1357,40 +1432,74 @@ async fn create_backup(
                 shard_coverage,
             )
             .await
-    };
-    if let Some(stop) = heartbeat_stop {
-        let _ = stop.send(true);
+    } else {
+        state
+            .backup
+            .create_full_backup_named(
+                &backup_id,
+                cluster_id,
+                backup_ts,
+                version,
+                cluster_version,
+                objects,
+                shard_coverage,
+            )
+            .await
     }
-    match (result, job_journal) {
-        (Ok(manifest), Some(job)) => {
-            // The manifest's commit point already landed; completing the
-            // journal is bookkeeping (a missed completion is swept to Failed
-            // by the staleness sweep only if the job never heartbeats again).
-            if let Err(e) = crate::backup_coordinator::complete_job(&state.router, job).await {
-                tracing::warn!("backup job completion not journaled: {e}");
-            }
-            Json(json!({
-                "backup_id": manifest.backup_id,
-                "status": format!("{:?}", manifest.status),
-                "files": manifest.files.len(),
-            }))
-        }
-        (Ok(manifest), None) => Json(json!({
-            "backup_id": manifest.backup_id,
-            "status": format!("{:?}", manifest.status),
-            "files": manifest.files.len(),
-        })),
-        (Err(e), job) => {
-            if let Some(job) = job {
-                if let Err(fail) =
-                    crate::backup_coordinator::fail_job(&state.router, job, e.to_string()).await
-                {
-                    tracing::warn!("backup job failure not journaled: {fail}");
-                }
-            }
-            Json(json!({ "error": e.to_string() }))
+}
+
+fn export_shards(
+    meta: Arc<dyn nodus_meta::MetaStore>,
+    tables: impl Iterator<Item = TableId>,
+    mut rows: std::collections::BTreeMap<String, Vec<Value>>,
+    objects: &mut Vec<BackupObject>,
+    retired: &std::collections::HashSet<String>,
+    hosts: impl Fn(&str) -> bool,
+) -> anyhow::Result<Vec<nodus_backup::ShardCoverage>> {
+    use nodus_sharding::{CatalogShardRouter, ShardRouter};
+    let placements = meta
+        .get_shard_placements()
+        .context("read backup shard placements")?;
+    let router = CatalogShardRouter::new(meta);
+    let mut coverage = Vec::new();
+    let mut claimed = std::collections::HashSet::new();
+    for table in tables {
+        let Some(map) = router
+            .snapshot(table)
+            .with_context(|| format!("read backup shard map for {table}"))?
+        else {
+            continue; // An explicitly unsharded table lives in the meta dump.
+        };
+        for (id, start, end) in map.ranges() {
+            let group = crate::multi_raft::MultiRaftManager::data_group_id(id);
+            anyhow::ensure!(
+                claimed.insert(id),
+                "multiple tables claim backup shard {group}"
+            );
+            anyhow::ensure!(hosts(&group), "backup shard {group} has no local replica");
+            let shard_rows = rows.remove(&group).unwrap_or_default();
+            let object = format!("{group}.json");
+            objects.push(BackupObject {
+                name: object.clone(),
+                bytes: serde_json::to_vec(&shard_rows)?.into(),
+            });
+            coverage.push(nodus_backup::ShardCoverage {
+                shard_id: id.to_string(),
+                group,
+                start_key: start.to_vec(),
+                end_key: end.to_vec(),
+                placed_on: placements.get(&id).cloned().unwrap_or_default(),
+                object,
+                rows: shard_rows.len() as u64,
+            });
         }
     }
+    if let Some(group) = rows.keys().find(|group| !retired.contains(*group)) {
+        anyhow::bail!(
+            "backup data group {group} has no authoritative shard map or completed migration"
+        );
+    }
+    Ok(coverage)
 }
 
 async fn delete_backup(State(state): State<AdminState>, Path(id): Path<String>) -> Json<Value> {
@@ -1400,10 +1509,16 @@ async fn delete_backup(State(state): State<AdminState>, Path(id): Path<String>) 
     }
 }
 
-async fn verify_backup(State(state): State<AdminState>, Path(id): Path<String>) -> Json<Value> {
+async fn verify_backup(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> (StatusCode, Json<Value>) {
     match state.backup.verify(&id).await {
-        Ok(()) => Json(json!({ "verified": true })),
-        Err(e) => Json(json!({ "verified": false, "error": e.to_string() })),
+        Ok(()) => (StatusCode::OK, Json(json!({ "verified": true }))),
+        Err(e) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "verified": false, "error": format!("{e:#}") })),
+        ),
     }
 }
 
@@ -1473,18 +1588,20 @@ fn apply_restore_mutations(
     if let Some(snapshot) = catalog_snapshot {
         catalog_writer.import_snapshot(snapshot)?;
     }
-    let base_report = BackupOrchestrator::restore_backup_objects_to_kv(objects, kv)?;
-    match pitr {
-        Some((plan, wal_segments)) => {
-            let wal_report =
-                BackupOrchestrator::replay_pitr_wal_segments(&plan, &wal_segments, kv, wal_key)?;
-            Ok(BackupOrchestrator::merge_pitr_replay_reports(
-                base_report,
-                wal_report,
-            ))
-        }
-        None => Ok(base_report),
+    let scratch = nodus_storage_mem::MemKvEngine::new();
+    let (report, recovered_catalog) = BackupOrchestrator::restore_logical_data(
+        objects,
+        pitr.as_ref()
+            .map(|(plan, segments)| (plan, segments.as_slice())),
+        kv,
+        &scratch,
+        wal_key,
+    )?;
+    if let Some(bytes) = recovered_catalog {
+        let recovered = nodus_catalog::MemoryCatalog::from_raft_catalog(&bytes)?;
+        catalog_writer.import_snapshot(recovered.export_snapshot())?;
     }
+    Ok(report)
 }
 
 /// Validates then applies a restore in one step (used by tests).
@@ -1545,7 +1662,10 @@ enum RestoreFailure {
 fn is_restore_bootstrap_key(key: &[u8]) -> bool {
     (nodus_backup::is_backup_excluded_key(key) && !nodus_backup::is_transaction_control_key(key))
         || key == crate::HLC_WATERMARK_KEY
-        || key == nodus_executor::CATALOG_STATE_KEY
+        || matches!(
+            key,
+            nodus_storage_api::catalog::STATE_KEY | nodus_storage_api::catalog::SQL_STATE_KEY
+        )
 }
 
 /// Scans the destination engine for any key beyond bootstrap-internal state
@@ -2668,6 +2788,116 @@ ALTER TABLE ONLY t ADD CONSTRAINT t_pkey PRIMARY KEY (id);
         let plan = nodus_executor::plan_statement(&stmts[0], &[]).unwrap();
         let out = executor.execute_logical(&ctx, plan).unwrap();
         assert_eq!(out.rows.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod backup_export_tests {
+    use super::*;
+    use nodus_meta::{MetaStore, PersistentMetaStore};
+    use nodus_storage_api::{KvEngine, TxnId};
+    use std::collections::{BTreeMap, HashSet};
+
+    #[test]
+    fn incremental_keeps_late_commits_below_the_parent_timestamp() {
+        use nodus_storage_mem::MemKvEngine;
+
+        let kv = MemKvEngine::new();
+        let value = Bytes::from_static(b"value");
+        for (key, ts) in [
+            ("advanced", 90),
+            ("updated", 7),
+            ("updated", 15),
+            ("new", 18),
+        ] {
+            let txn = TxnId::new();
+            kv.write_intent(txn, Bytes::copy_from_slice(key.as_bytes()), value.clone())
+                .unwrap();
+            kv.commit(txn, ts).unwrap();
+        }
+        let parent = HashMap::from([
+            (Bytes::from_static(b"advanced"), 90),
+            (Bytes::from_static(b"updated"), 7),
+        ]);
+        let rows = BackupBaseline::KeyVersions(parent)
+            .scan(&kv)
+            .unwrap()
+            .map(|v| {
+                let v = v.unwrap();
+                (v.key, v.version)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            rows,
+            BTreeMap::from([
+                (Bytes::from_static(b"updated"), 15),
+                (Bytes::from_static(b"new"), 18)
+            ])
+        );
+    }
+
+    #[test]
+    fn backup_requires_readable_routing_even_when_a_shard_has_no_rows() {
+        let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
+        let meta = Arc::new(PersistentMetaStore::new(kv.clone()));
+        let table = TableId::new();
+        let export = || {
+            export_shards(
+                meta.clone(),
+                std::iter::once(table),
+                BTreeMap::new(),
+                &mut vec![],
+                &HashSet::new(),
+                |_| true,
+            )
+        };
+        assert!(export().unwrap().is_empty());
+
+        let txn = TxnId::new();
+        kv.write_intent(
+            txn,
+            format!("meta:shard_map:{table}").into(),
+            Bytes::from_static(b"broken"),
+        )
+        .unwrap();
+        kv.commit(txn, 1).unwrap();
+        assert!(format!("{:#}", export().unwrap_err()).contains("read backup shard map"));
+
+        // A decodable but incomplete map is equally unsafe.
+        meta.update_shard_map(nodus_meta::ShardMap {
+            table_id: table,
+            shards: vec![],
+        })
+        .unwrap();
+        assert!(format!("{:#}", export().unwrap_err()).contains("empty coverage"));
+    }
+
+    #[test]
+    fn only_sources_from_completed_migrations_can_be_omitted() {
+        let meta = Arc::new(nodus_meta::MemMetaStore::new());
+        let group = "shard-unclaimed";
+        let export = |retired: &HashSet<String>| {
+            let rows = BTreeMap::from([(group.to_string(), vec![json!({"key":[1]})])]);
+            export_shards(
+                meta.clone(),
+                std::iter::empty(),
+                rows,
+                &mut vec![],
+                retired,
+                |_| true,
+            )
+        };
+        assert!(
+            export(&HashSet::new())
+                .unwrap_err()
+                .to_string()
+                .contains(group)
+        );
+        assert!(
+            export(&HashSet::from([group.to_string()]))
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 

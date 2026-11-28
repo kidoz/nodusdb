@@ -76,6 +76,13 @@ impl RoutingSnapshot {
         Ok(Self { ranges })
     }
 
+    /// Shards and their validated half-open bounds in key order.
+    pub fn ranges(&self) -> impl Iterator<Item = (ShardId, &[u8], &[u8])> {
+        self.ranges
+            .iter()
+            .map(|r| (r.id, r.start.as_slice(), r.end.as_slice()))
+    }
+
     /// Finds the unique owner in this complete, disjoint key-space cover.
     pub fn locate_key(&self, key: &[u8]) -> Result<ShardId> {
         self.ranges

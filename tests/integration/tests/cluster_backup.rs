@@ -27,27 +27,6 @@ async fn post(cluster: &ClusterFixture, idx: usize, path: &str) -> Value {
     cluster.admin_post(idx, path).await.unwrap()
 }
 
-async fn finalize(cluster: &ClusterFixture, target: &str) {
-    let body = post(
-        cluster,
-        0,
-        &format!("/api/v1/upgrade/start?target={target}"),
-    )
-    .await;
-    assert!(body["error"].is_null(), "start {target}: {body}");
-    for node in 1..=3 {
-        let body = post(
-            cluster,
-            0,
-            &format!("/api/v1/upgrade/node-upgraded?node={node}"),
-        )
-        .await;
-        assert!(body["error"].is_null(), "node-upgraded {node}: {body}");
-    }
-    let body = post(cluster, 0, "/api/v1/upgrade/finalize").await;
-    assert!(body["error"].is_null(), "finalize {target}: {body}");
-}
-
 async fn rows_on(client: &tokio_postgres::Client, expect: usize) -> Vec<i32> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -94,11 +73,12 @@ async fn backup_round_trip(tracked: bool) {
     .await
     .unwrap();
 
-    finalize(&cluster, "snapshot-v2").await;
-    finalize(&cluster, "migration-v3").await;
+    cluster.upgrade_to("migration-v3").await.unwrap();
     if tracked {
-        finalize(&cluster, "write-batching-v4").await;
-        finalize(&cluster, "transaction-authority-v5").await;
+        cluster
+            .upgrade_to("transaction-authority-v5")
+            .await
+            .unwrap();
     }
 
     let seed = connect(cluster.nodes[0].pgwire_addr()).await;
@@ -144,18 +124,60 @@ async fn backup_round_trip(tracked: bool) {
         &format!("/api/v1/shards/{table}/split?shard={source}&key={table}:2"),
     )
     .await;
-    assert!(body["error"].is_null(), "split: {body}");
-    seed.batch_execute("INSERT INTO t VALUES (10,'x'),(20,'y')")
-        .await
-        .unwrap();
+    // Group elections can outlast the synchronous part of an accepted
+    // request. Wait for the journal's routing publication before issuing SQL.
+    assert!(
+        body["operation"].is_string(),
+        "split was not journaled: {body}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        let map = cluster
+            .admin_get(0, &format!("/api/v1/shards/{table}"))
+            .await
+            .unwrap();
+        if map["shards"].as_array().is_some_and(|shards| {
+            shards.len() == 2
+                && [&body["left"], &body["right"]]
+                    .iter()
+                    .all(|id| shards.iter().any(|s| &s["id"] == *id))
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "split {body} did not publish: {map}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    // Routing publication precedes release of the destination fences. A
+    // serialization failure aborts the insert, so retry it as a fresh
+    // transaction until the migrated shards can accept writes.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        match seed
+            .batch_execute("INSERT INTO t VALUES (10,'x'),(20,'y')")
+            .await
+        {
+            Ok(()) => break,
+            Err(error)
+                if error.code()
+                    == Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            Err(error) => panic!("post-split insert failed: {error:?}"),
+        }
+    }
     let ids = rows_on(&seed, 5).await;
     assert_eq!(ids, [1, 2, 3, 10, 20]);
 
     seed.batch_execute("CREATE INDEX t_note_idx ON t (note)")
         .await
         .unwrap();
-    for index in 0..cluster.nodes.len() {
-        let client = connect(cluster.nodes[index].pgwire_addr()).await;
+    for (index, node) in cluster.nodes.iter().enumerate() {
+        let client = connect(node.pgwire_addr()).await;
         let mut indexed = false;
         for _ in 0..75 {
             if let Ok(rows) = client.query("SELECT id FROM t WHERE note = 'b'", &[]).await
@@ -215,8 +237,8 @@ async fn backup_round_trip(tracked: bool) {
         .await
         .unwrap();
     assert!(response["error"].is_null(), "restore: {response}");
-    for idx in 0..3 {
-        let client = connect(restored.nodes[idx].pgwire_addr()).await;
+    for node in &restored.nodes {
+        let client = connect(node.pgwire_addr()).await;
         assert_eq!(rows_on(&client, 5).await, [1, 2, 3, 10, 20]);
         assert_eq!(
             client
@@ -228,21 +250,17 @@ async fn backup_round_trip(tracked: bool) {
         );
     }
     if tracked {
-        for target in [
-            "snapshot-v2",
-            "migration-v3",
-            "write-batching-v4",
-            "transaction-authority-v5",
-        ] {
-            finalize(&restored, target).await;
-        }
+        restored
+            .upgrade_to("transaction-authority-v5")
+            .await
+            .unwrap();
         let client = connect(restored.nodes[1].pgwire_addr()).await;
         client
             .batch_execute("INSERT INTO t VALUES (30,'restored-write')")
             .await
             .unwrap();
-        for idx in 0..3 {
-            let client = connect(restored.nodes[idx].pgwire_addr()).await;
+        for node in &restored.nodes {
+            let client = connect(node.pgwire_addr()).await;
             assert_eq!(rows_on(&client, 6).await, [1, 2, 3, 10, 20, 30]);
             assert_eq!(
                 client

@@ -151,8 +151,8 @@ async fn restore_and_read_everywhere(journaled: bool) {
     );
 
     // Every member serves the restored rows (and the index, when journaled).
-    for idx in 0..3 {
-        let client = connect(cluster.nodes[idx].pgwire_addr()).await;
+    for (idx, node) in cluster.nodes.iter().enumerate() {
+        let client = connect(node.pgwire_addr()).await;
         let ids = ids_on(&client, 5).await;
         assert_eq!(ids, [1, 2, 3, 4, 5], "node {idx} serves all rows");
         if journaled {

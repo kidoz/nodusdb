@@ -11,7 +11,7 @@ configuration. The repository decision is made once at startup; every backup,
 WAL archive, and restore on that server uses it.
 
 - **Filesystem** — `file:///var/lib/nodus/backups` or a bare path. An empty URI
-  falls back to a unique temp directory for development and tests. Put the
+  uses a unique temporary directory for on-demand development backups. The server archives naturally sealed WAL segments there. The first backup request starts periodic checkpoints. A configured repository starts periodic checkpoints at startup. Put the
   directory on a distinct, durable backup volume. A backup on the same node is
   not protection against node loss.
 - **S3-compatible object store** — `s3://bucket[/prefix]`. This is the production
@@ -181,7 +181,7 @@ admin token globally or through the environment:
 
 ```bash
 nodusctl --token nodus-dev-token backup list --addr http://127.0.0.1:8088
-NODUS_ADMIN_TOKEN=nodus-dev-token nodusctl backup verify <backup_id>
+NODUS_ADMIN_TOKEN=nodus-dev-token nodusctl backup verify --id <backup_id>
 ```
 
 ## Run restore drills

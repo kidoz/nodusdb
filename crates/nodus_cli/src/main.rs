@@ -552,32 +552,36 @@ async fn main() -> anyhow::Result<()> {
         Commands::Backup {
             cmd: BackupCmd::List { addr },
         } => {
-            let ids: serde_json::Value = client
+            let ids: Vec<String> = client
                 .get(format!("{addr}/api/v1/backups"))
                 .send()
                 .await?
                 .error_for_status()?
                 .json()
                 .await?;
-            let empty = vec![];
-            let arr = ids.as_array().unwrap_or(&empty);
-            if arr.is_empty() {
+            if ids.is_empty() {
                 println!("No backups.");
             }
-            for id in arr {
-                println!("{}", id.as_str().unwrap_or("?"));
+            for id in ids {
+                println!("{id}");
             }
         }
         Commands::Backup {
             cmd: BackupCmd::Verify { id, addr },
         } => {
-            let v: serde_json::Value = client
+            let response = client
                 .post(format!("{addr}/api/v1/backups/{id}/verify"))
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            let status = response.status();
+            let v: serde_json::Value = response.json().await?;
+            anyhow::ensure!(
+                status.is_success() && v["verified"] == true,
+                "backup {id} verification failed ({status}): {}",
+                v["error"]
+                    .as_str()
+                    .unwrap_or("server did not confirm verification")
+            );
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Commands::Backup {

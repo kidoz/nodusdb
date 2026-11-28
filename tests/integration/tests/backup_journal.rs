@@ -266,3 +266,103 @@ async fn journaled_backup_restores_into_a_fresh_node_with_shard_layout() {
     drop(client);
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_failure_releases_the_journal_and_publishes_no_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let mut config = nodus_config::NodusConfig::default();
+    config.admin.password = Some("nodus".into());
+    config.admin.allow_insecure = true;
+    config.audit.file_path = Some(audit_path.to_string_lossy().into_owned());
+    let server = TestServer::start_with_config(config).await.unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", server.http_addr);
+    finalize(&base, "snapshot-v2").await;
+    finalize(&base, "migration-v3").await;
+    let original_audit = std::fs::read(&audit_path).unwrap();
+    std::fs::write(&audit_path, b"invalid JSON\n").unwrap();
+    let backups = format!("{base}/api/v1/backups");
+    let (status, body) = json_post(&http, &backups).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body["error"].is_string());
+    assert_eq!(json_get(&http, &backups).await, serde_json::json!([]));
+
+    std::fs::write(&audit_path, original_audit).unwrap();
+    let (status, body) = json_post(&http, &backups).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "Completed");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_parent_must_match_the_source_cluster_including_legacy_manifests() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = nodus_config::NodusConfig::default();
+    config.admin.password = Some("nodus".into());
+    config.admin.allow_insecure = true;
+    config.backup.repository_uri = format!("file://{}", dir.path().display());
+    let a = TestServer::start_with_config(config.clone()).await.unwrap();
+    let b = TestServer::start_with_config(config).await.unwrap();
+    let http = reqwest::Client::new();
+    let url = |server: &TestServer| format!("http://{}/api/v1/backups", server.http_addr);
+    let (status, full) = json_post(&http, &url(&a)).await;
+    assert!(status.is_success(), "{full}");
+    let id = full["backup_id"].as_str().unwrap();
+    let path = dir.path().join(id).join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let catalog: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join(id).join("data/catalog.json")).unwrap(),
+    )
+    .unwrap();
+    let expected = catalog["databases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|db| db["name"] == "default")
+        .unwrap()["id"]
+        .clone();
+    assert_eq!(manifest["cluster_id"], expected);
+    for legacy in [false, true] {
+        if legacy {
+            manifest["cluster_id"] = "local".into();
+            std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
+        let request = |server| format!("{}?parent_backup_id={id}", url(server));
+        let (status, error) = json_post(&http, &request(&b)).await;
+        assert!(!status.is_success(), "{error}");
+        assert!(
+            error["error"].as_str().unwrap().contains("another cluster"),
+            "{error}"
+        );
+        let (status, child) = json_post(&http, &request(&a)).await;
+        assert!(status.is_success(), "{child}");
+        let child_id = child["backup_id"].as_str().unwrap();
+        let child_manifest: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(child_id).join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(child_manifest["cluster_id"], expected);
+        assert_eq!(child_manifest["parent_backup_id"], id);
+    }
+    let (status, other_full) = json_post(&http, &url(&b)).await;
+    assert!(status.is_success(), "{other_full}");
+    let (_, refused) = json_post(
+        &http,
+        &format!(
+            "{}/{id}/restore?target_ts={}",
+            url(&a),
+            manifest["snapshot_ts"]
+        ),
+    )
+    .await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("one source cluster"),
+        "{refused}"
+    );
+    a.shutdown().await;
+    b.shutdown().await;
+}
