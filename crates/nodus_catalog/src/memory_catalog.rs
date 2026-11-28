@@ -29,6 +29,8 @@ pub struct MemoryCatalog {
     /// role-membership graph.
     memberships: RwLock<Vec<crate::RoleMembershipEdge>>,
     catalog_version: RwLock<u64>,
+    last_raft_mutation: RwLock<Option<(u64, u64, u64)>>,
+    mutation_time: Option<chrono::DateTime<Utc>>,
     /// Durable backing store; `None` for a purely in-memory catalog.
     store: Option<std::sync::Arc<dyn CatalogStore>>,
 }
@@ -52,6 +54,8 @@ struct MemoryCatalogState {
     roles: Vec<RoleMembershipDescriptor>,
     memberships: Vec<crate::RoleMembershipEdge>,
     catalog_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_raft_mutation: Option<(u64, u64, u64)>,
 }
 
 impl MemoryCatalog {
@@ -64,25 +68,19 @@ impl MemoryCatalog {
     /// a silent reset to an empty catalog (which would erase every database,
     /// table, and grant).
     pub fn with_store(store: std::sync::Arc<dyn CatalogStore>) -> Result<Self> {
-        let Some(bytes) = store.load() else {
-            // First start: no snapshot persisted yet.
-            let mut cat = Self::new();
-            cat.store = Some(store);
-            return Ok(cat);
+        let mut catalog = match store.load()? {
+            Some(bytes) => Self::from_raft_catalog(&bytes)?,
+            None => Self::new(),
         };
-        let state = Self::decode_snapshot(&bytes)?;
-        Ok(Self {
-            raft_snapshot_gate: parking_lot::ReentrantMutex::new(()),
-            databases: RwLock::new(state.databases),
-            schemas: RwLock::new(state.schemas.into_iter().collect()),
-            tables: RwLock::new(state.tables.into_iter().collect()),
-            principals: RwLock::new(state.principals),
-            grants: RwLock::new(state.grants),
-            roles: RwLock::new(state.roles),
-            memberships: RwLock::new(state.memberships),
-            catalog_version: RwLock::new(state.catalog_version),
-            store: Some(store),
-        })
+        catalog.store = Some(store);
+        Ok(catalog)
+    }
+
+    /// Construct a private catalog from the complete persisted representation.
+    pub fn from_raft_catalog(bytes: &[u8]) -> Result<Self> {
+        let catalog = Self::new();
+        catalog.replace_state(Self::decode_snapshot(bytes)?);
+        Ok(catalog)
     }
 
     /// Decodes a persisted snapshot, dispatching on its envelope version and
@@ -100,14 +98,14 @@ impl MemoryCatalog {
         }
     }
 
-    /// Persists the catalog snapshot, logging (rather than silently dropping) a
-    /// failure. The Raft-replicated catalog log remains the durable source of
-    /// truth — this local snapshot is a fast-start cache rebuilt on replay — so a
-    /// persist failure is surfaced for operators but does not fail the DDL.
-    fn persist(&self) {
-        if let Err(e) = self.save_to_disk() {
-            tracing::error!("catalog snapshot persist failed: {e}");
+    fn persist(&self, before: Option<MemoryCatalogState>) -> Result<()> {
+        if let Some(before) = before
+            && let Err(error) = self.save_to_disk()
+        {
+            self.replace_state(before);
+            return Err(error);
         }
+        Ok(())
     }
 
     /// Persists the full catalog state through the backing [`CatalogStore`]
@@ -124,8 +122,8 @@ impl MemoryCatalog {
         store.save(&self.export_raft_catalog()?)
     }
 
-    fn encode_current(&self) -> Result<Vec<u8>> {
-        let state = MemoryCatalogState {
+    fn current_state(&self) -> MemoryCatalogState {
+        MemoryCatalogState {
             databases: self.databases.read().clone(),
             schemas: self
                 .schemas
@@ -144,7 +142,12 @@ impl MemoryCatalog {
             roles: self.roles.read().clone(),
             memberships: self.memberships.read().clone(),
             catalog_version: *self.catalog_version.read(),
-        };
+            last_raft_mutation: *self.last_raft_mutation.read(),
+        }
+    }
+
+    fn encode_current(&self) -> Result<Vec<u8>> {
+        let state = self.current_state();
         let payload = serde_json::to_vec(&state)?;
         Ok(nodus_common::versioned::encode(
             CATALOG_SNAPSHOT_VERSION,
@@ -163,8 +166,26 @@ impl MemoryCatalog {
             roles: RwLock::new(Vec::new()),
             memberships: RwLock::new(Vec::new()),
             catalog_version: RwLock::new(1),
+            last_raft_mutation: RwLock::new(None),
+            mutation_time: None,
             store: None,
         }
+    }
+
+    fn replace_state(&self, state: MemoryCatalogState) {
+        *self.databases.write() = state.databases;
+        *self.schemas.write() = state.schemas.into_iter().collect();
+        *self.tables.write() = state.tables.into_iter().collect();
+        *self.principals.write() = state.principals;
+        *self.grants.write() = state.grants;
+        *self.roles.write() = state.roles;
+        *self.memberships.write() = state.memberships;
+        *self.catalog_version.write() = state.catalog_version;
+        *self.last_raft_mutation.write() = state.last_raft_mutation;
+    }
+
+    fn mutation_time(&self) -> chrono::DateTime<Utc> {
+        self.mutation_time.unwrap_or_else(Utc::now)
     }
 
     fn increment_version(&self) -> u64 {
@@ -175,6 +196,11 @@ impl MemoryCatalog {
 }
 
 impl CatalogReader for MemoryCatalog {
+    fn catalog_revision(&self) -> Result<u64> {
+        let _snapshot = self.raft_snapshot_gate.lock();
+        Ok(*self.catalog_version.read())
+    }
+
     fn export_raft_catalog(&self) -> Result<Vec<u8>> {
         let _snapshot = self.raft_snapshot_gate.lock();
         self.encode_current()
@@ -432,6 +458,53 @@ impl CatalogReader for MemoryCatalog {
 }
 
 impl CatalogWriter for MemoryCatalog {
+    fn apply_raft_mutation(
+        &self,
+        log: (u64, u64, u64),
+        timestamp: Option<u64>,
+        mutate: &mut dyn FnMut(&dyn CatalogWriter) -> Result<()>,
+    ) -> Result<Result<(), String>> {
+        let _snapshot = self.raft_snapshot_gate.lock();
+        if *self.last_raft_mutation.read() == Some(log) {
+            return Ok(Ok(()));
+        }
+        let mut stage = Self::new();
+        if let Some(timestamp) = timestamp {
+            let Some(time) = i64::try_from(timestamp)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_micros)
+            else {
+                return Ok(Err("invalid catalog mutation timestamp".into()));
+            };
+            stage.mutation_time = Some(time);
+        }
+        stage.replace_state(self.current_state());
+        if let Err(error) = mutate(&stage) {
+            return Ok(Err(error.to_string()));
+        }
+        *stage.last_raft_mutation.write() = Some(log);
+        if let Some(store) = &self.store {
+            let bytes = stage.encode_current()?;
+            match timestamp {
+                Some(timestamp) => store.save_at(&bytes, timestamp)?,
+                None => store.save(&bytes)?,
+            }
+        }
+        self.replace_state(stage.current_state());
+        Ok(Ok(()))
+    }
+
+    fn publish_catalog_commit(
+        &self,
+        commit: &mut dyn FnMut() -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let _snapshot = self.raft_snapshot_gate.lock();
+        if let Some(bytes) = commit()? {
+            self.replace_state(Self::decode_snapshot(&bytes)?);
+        }
+        Ok(())
+    }
+
     fn prepare_legacy_raft_catalog(&self, snapshot: CatalogSnapshot) -> Result<Vec<u8>> {
         let _snapshot = self.raft_snapshot_gate.lock();
         let mut state = Self::decode_snapshot(&self.encode_current()?)?;
@@ -468,19 +541,13 @@ impl CatalogWriter for MemoryCatalog {
         let state = Self::decode_snapshot(bytes)?;
         let _snapshot = self.raft_snapshot_gate.lock();
         publish()?;
-        *self.databases.write() = state.databases;
-        *self.schemas.write() = state.schemas.into_iter().collect();
-        *self.tables.write() = state.tables.into_iter().collect();
-        *self.principals.write() = state.principals;
-        *self.grants.write() = state.grants;
-        *self.roles.write() = state.roles;
-        *self.memberships.write() = state.memberships;
-        *self.catalog_version.write() = state.catalog_version;
+        self.replace_state(state);
         Ok(())
     }
 
     fn create_database(&self, request: CreateDatabaseRequest) -> Result<DatabaseDescriptor> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.databases.write();
         if guard.contains_key(&request.name) {
             anyhow::bail!("Database {} already exists", request.name);
@@ -489,19 +556,20 @@ impl CatalogWriter for MemoryCatalog {
             id: request.id,
             name: request.name.clone(),
             version: self.increment_version(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: self.mutation_time(),
+            updated_at: self.mutation_time(),
             state: DescriptorState::Public,
             owner_role_id: request.owner_role_id,
         };
         guard.insert(request.name.clone(), desc.clone());
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(desc)
     }
 
     fn create_schema(&self, request: CreateSchemaRequest) -> Result<SchemaDescriptor> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.schemas.write();
         let key = (request.database_id, request.name.clone());
         if guard.contains_key(&key) {
@@ -512,8 +580,8 @@ impl CatalogWriter for MemoryCatalog {
             database_id: request.database_id,
             name: request.name.clone(),
             version: self.increment_version(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: self.mutation_time(),
+            updated_at: self.mutation_time(),
             state: DescriptorState::Public,
             owner_role_id: request.owner_role_id,
             managed_access: request.managed_access,
@@ -521,12 +589,13 @@ impl CatalogWriter for MemoryCatalog {
         };
         guard.insert(key, desc.clone());
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(desc)
     }
 
     fn create_table(&self, request: CreateTableRequest) -> Result<TableDescriptor> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.tables.write();
         let key = (request.database_id, request.schema_id, request.name.clone());
         if guard.contains_key(&key) {
@@ -538,8 +607,8 @@ impl CatalogWriter for MemoryCatalog {
             schema_id: request.schema_id,
             name: request.name.clone(),
             version: self.increment_version(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: self.mutation_time(),
+            updated_at: self.mutation_time(),
             state: DescriptorState::Public,
             owner_role_id: None,
             columns: request.columns,
@@ -557,12 +626,13 @@ impl CatalogWriter for MemoryCatalog {
         };
         guard.insert(key, desc.clone());
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(desc)
     }
 
     fn drop_table(&self, id: TableId) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.tables.write();
         let key = guard
             .iter()
@@ -570,8 +640,9 @@ impl CatalogWriter for MemoryCatalog {
             .map(|(k, _)| k.clone());
         if let Some(key) = key {
             guard.remove(&key);
+            self.increment_version();
             drop(guard);
-            self.persist();
+            self.persist(before)?;
             Ok(())
         } else {
             anyhow::bail!("Table not found")
@@ -580,6 +651,7 @@ impl CatalogWriter for MemoryCatalog {
 
     fn set_schema_owner(&self, id: SchemaId, owner_role_id: Option<RoleId>) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.schemas.write();
         let key = guard
             .iter()
@@ -589,10 +661,10 @@ impl CatalogWriter for MemoryCatalog {
             if let Some(schema) = guard.get_mut(&key) {
                 schema.owner_role_id = owner_role_id;
                 schema.version = self.increment_version();
-                schema.updated_at = Utc::now();
+                schema.updated_at = self.mutation_time();
             }
             drop(guard);
-            self.persist();
+            self.persist(before)?;
             Ok(())
         } else {
             anyhow::bail!("Schema ID {} not found", id)
@@ -601,6 +673,7 @@ impl CatalogWriter for MemoryCatalog {
 
     fn drop_schema(&self, id: SchemaId) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.schemas.write();
         let key = guard
             .iter()
@@ -608,8 +681,9 @@ impl CatalogWriter for MemoryCatalog {
             .map(|(k, _)| k.clone());
         if let Some(key) = key {
             guard.remove(&key);
+            self.increment_version();
             drop(guard);
-            self.persist();
+            self.persist(before)?;
             Ok(())
         } else {
             anyhow::bail!("Schema not found")
@@ -618,13 +692,14 @@ impl CatalogWriter for MemoryCatalog {
 
     fn grant_privileges(&self, request: GrantPrivilegesRequest) -> Result<GrantDescriptor> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.grants.write();
         let desc = GrantDescriptor {
             id: request.id,
             name: "grant".into(),
             version: self.increment_version(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: self.mutation_time(),
+            updated_at: self.mutation_time(),
             state: DescriptorState::Public,
             principal_id: request.principal_id,
             resource: request.resource,
@@ -634,12 +709,13 @@ impl CatalogWriter for MemoryCatalog {
         };
         guard.push(desc.clone());
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(desc)
     }
 
     fn revoke_privileges(&self, request: RevokePrivilegesRequest) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.grants.write();
         guard.retain(|g| {
             !(g.principal_id == request.principal_id
@@ -648,12 +724,13 @@ impl CatalogWriter for MemoryCatalog {
         });
         self.increment_version();
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(())
     }
 
     fn update_table_descriptor(&self, change: TableDescriptorChange) -> Result<TableDescriptor> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         // The schema a relation moves to must exist (checked before the
         // tables are locked, as readers lock schemas first).
         if let TableDescriptorChange::SetSchema { schema_id, .. } = &change
@@ -697,7 +774,7 @@ impl CatalogWriter for MemoryCatalog {
         let mut table = guard[&key].clone();
 
         table.version += 1;
-        table.updated_at = Utc::now();
+        table.updated_at = self.mutation_time();
 
         let mut new_key = key.clone();
 
@@ -725,7 +802,7 @@ impl CatalogWriter for MemoryCatalog {
             } => {
                 if let Some(col) = table.columns.iter_mut().find(|c| c.name == column_name) {
                     col.data_type = data_type;
-                    col.updated_at = chrono::Utc::now();
+                    col.updated_at = self.mutation_time();
                 } else {
                     anyhow::bail!("Column {} not found", column_name);
                 }
@@ -820,16 +897,18 @@ impl CatalogWriter for MemoryCatalog {
             }
         }
 
+        self.increment_version();
         let out = table.clone();
         guard.remove(&key);
         guard.insert(new_key, table);
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(out)
     }
 
     fn create_role(&self, request: CreateRoleRequest) -> Result<PrincipalDescriptor> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.principals.write();
         if guard.contains_key(&request.name) {
             anyhow::bail!("Principal {} already exists", request.name);
@@ -838,8 +917,8 @@ impl CatalogWriter for MemoryCatalog {
             id: request.id,
             name: request.name.clone(),
             version: self.increment_version(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: self.mutation_time(),
+            updated_at: self.mutation_time(),
             state: DescriptorState::Public,
             principal_type: request.principal_type,
             database_id: request.database_id,
@@ -847,19 +926,20 @@ impl CatalogWriter for MemoryCatalog {
         };
         guard.insert(request.name.clone(), desc.clone());
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(desc)
     }
 
     fn grant_privilege(&self, request: GrantPrivilegeRequest) -> Result<GrantDescriptor> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.grants.write();
         let desc = GrantDescriptor {
             id: request.id,
             name: "grant".into(),
             version: self.increment_version(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: self.mutation_time(),
+            updated_at: self.mutation_time(),
             state: DescriptorState::Public,
             principal_id: request.principal_id,
             resource: request.resource,
@@ -869,12 +949,13 @@ impl CatalogWriter for MemoryCatalog {
         };
         guard.push(desc.clone());
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(desc)
     }
 
     fn revoke_privilege(&self, request: RevokePrivilegeRequest) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.grants.write();
         guard.retain(|g| {
             !(g.principal_id == request.principal_id
@@ -883,12 +964,13 @@ impl CatalogWriter for MemoryCatalog {
         });
         self.increment_version();
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(())
     }
 
     fn add_role_member(&self, request: AddRoleMemberRequest) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let edge = (request.role_principal_id, request.member_id);
         let mut guard = self.memberships.write();
         if let Some(existing) = guard.iter_mut().find(|e| e.0 == edge.0 && e.1 == edge.1) {
@@ -901,12 +983,13 @@ impl CatalogWriter for MemoryCatalog {
         }
         self.increment_version();
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(())
     }
 
     fn remove_role_member(&self, request: RemoveRoleMemberRequest) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.memberships.write();
         guard.retain(|e| !(e.0 == request.role_principal_id && e.1 == request.member_id));
         drop(guard);
@@ -915,21 +998,23 @@ impl CatalogWriter for MemoryCatalog {
             !(r.role_id.0 == request.role_principal_id.0 && r.member_id == request.member_id)
         });
         self.increment_version();
-        self.persist();
+        self.persist(before)?;
         Ok(())
     }
 
     fn drop_principal(&self, id: PrincipalId) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         self.principals.write().retain(|_, p| p.id != id);
         self.memberships.write().retain(|e| e.0 != id && e.1 != id);
         self.increment_version();
-        self.persist();
+        self.persist(before)?;
         Ok(())
     }
 
     fn update_principal(&self, request: UpdatePrincipalRequest) -> Result<PrincipalDescriptor> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut guard = self.principals.write();
         let Some(existing) = guard
             .values()
@@ -947,14 +1032,14 @@ impl CatalogWriter for MemoryCatalog {
         let mut desc = existing.clone();
         desc.attributes = request.attributes;
         desc.version = self.increment_version();
-        desc.updated_at = Utc::now();
+        desc.updated_at = self.mutation_time();
         if let Some(new_name) = request.new_name {
             guard.remove(&existing.name);
             desc.name = new_name;
         }
         guard.insert(desc.name.clone(), desc.clone());
         drop(guard);
-        self.persist();
+        self.persist(before)?;
         Ok(desc)
     }
 
@@ -965,6 +1050,7 @@ impl CatalogWriter for MemoryCatalog {
         state: IndexState,
     ) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         let mut tables = self.tables.write();
         for tbl in tables.values_mut() {
             for idx in tbl.indexes.iter_mut() {
@@ -972,7 +1058,7 @@ impl CatalogWriter for MemoryCatalog {
                     idx.index_state = state;
                     self.increment_version();
                     drop(tables);
-                    self.persist();
+                    self.persist(before)?;
                     return Ok(());
                 }
             }
@@ -982,6 +1068,7 @@ impl CatalogWriter for MemoryCatalog {
 
     fn import_snapshot(&self, snapshot: CatalogSnapshot) -> Result<()> {
         let _snapshot = self.raft_snapshot_gate.lock();
+        let before = self.store.as_ref().map(|_| self.current_state());
         *self.databases.write() = snapshot
             .databases
             .into_iter()
@@ -1006,7 +1093,7 @@ impl CatalogWriter for MemoryCatalog {
         *self.roles.write() = snapshot.roles;
         *self.memberships.write() = snapshot.memberships;
         self.increment_version();
-        self.persist();
+        self.persist(before)?;
         Ok(())
     }
 }
@@ -1076,7 +1163,7 @@ mod tests {
             release: Mutex<mpsc::Receiver<()>>,
         }
         impl CatalogStore for BlockingStore {
-            fn load(&self) -> Option<Vec<u8>> {
+            fn load(&self) -> Result<Option<Vec<u8>>> {
                 self.bytes.load()
             }
             fn save(&self, bytes: &[u8]) -> Result<()> {
@@ -1155,13 +1242,80 @@ mod tests {
     struct MemStore(std::sync::Mutex<Option<Vec<u8>>>);
 
     impl CatalogStore for MemStore {
-        fn load(&self) -> Option<Vec<u8>> {
-            self.0.lock().unwrap().clone()
+        fn load(&self) -> Result<Option<Vec<u8>>> {
+            Ok(self.0.lock().unwrap().clone())
         }
         fn save(&self, bytes: &[u8]) -> Result<()> {
             *self.0.lock().unwrap() = Some(bytes.to_vec());
             Ok(())
         }
+    }
+
+    #[test]
+    fn failed_store_read_prevents_bootstrap_and_failed_save_restores_live_state() {
+        struct Broken(bool);
+        impl CatalogStore for Broken {
+            fn load(&self) -> Result<Option<Vec<u8>>> {
+                if self.0 {
+                    anyhow::bail!("unreadable catalog")
+                }
+                Ok(None)
+            }
+            fn save(&self, _: &[u8]) -> Result<()> {
+                anyhow::bail!("catalog write failed")
+            }
+        }
+        assert!(MemoryCatalog::with_store(std::sync::Arc::new(Broken(true))).is_err());
+        let cat = MemoryCatalog::with_store(std::sync::Arc::new(Broken(false))).unwrap();
+        let revision = cat.catalog_revision().unwrap();
+        let request = CreateDatabaseRequest {
+            id: DatabaseId::new(),
+            name: "hidden".into(),
+            owner_role_id: None,
+        };
+        assert!(
+            cat.create_database(request.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("catalog write failed")
+        );
+        let err = cat
+            .apply_raft_mutation((1, 1, 5), None, &mut |w| {
+                w.create_database(request.clone()).map(|_| ())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("catalog write failed"));
+        assert_eq!(cat.catalog_revision().unwrap(), revision);
+        assert!(cat.get_database("hidden").is_err());
+    }
+
+    #[test]
+    fn persisted_raft_identity_distinguishes_replay_from_a_new_rejected_command() {
+        let store = std::sync::Arc::new(MemStore::default());
+        let cat = MemoryCatalog::with_store(store.clone()).unwrap();
+        let request = CreateDatabaseRequest {
+            id: DatabaseId::new(),
+            name: "only_once".into(),
+            owner_role_id: None,
+        };
+        let mut create = |w: &dyn CatalogWriter| w.create_database(request.clone()).map(|_| ());
+        cat.apply_raft_mutation((1, 1, 4), None, &mut create)
+            .unwrap()
+            .unwrap();
+        let revision = cat.catalog_revision().unwrap();
+        drop(cat);
+        let reopened = MemoryCatalog::with_store(store).unwrap();
+        reopened
+            .apply_raft_mutation((1, 1, 4), None, &mut create)
+            .unwrap()
+            .unwrap();
+        assert!(
+            reopened
+                .apply_raft_mutation((1, 1, 5), None, &mut create)
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(reopened.catalog_revision().unwrap(), revision);
     }
 
     #[test]
@@ -1177,7 +1331,7 @@ mod tests {
         cat.save_to_disk().unwrap();
 
         // Persisted bytes carry the versioned envelope.
-        let bytes = store.load().unwrap();
+        let bytes = store.load().unwrap().unwrap();
         assert!(matches!(
             nodus_common::versioned::decode(&bytes),
             nodus_common::versioned::Envelope::Versioned {
@@ -1203,6 +1357,7 @@ mod tests {
             roles: Vec::new(),
             memberships: Vec::new(),
             catalog_version: 7,
+            last_raft_mutation: None,
         };
         let store = std::sync::Arc::new(MemStore(std::sync::Mutex::new(Some(
             serde_json::to_vec(&state).unwrap(),

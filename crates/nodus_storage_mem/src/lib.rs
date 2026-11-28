@@ -169,6 +169,29 @@ impl KvEngine for MemKvEngine {
             .collect())
     }
 
+    fn own_intent_value(&self, txn: TxnId, key: &[u8]) -> Result<Option<Bytes>> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        Ok(self
+            .store
+            .read()
+            .unwrap()
+            .get(key)
+            .and_then(|chain| chain.active_intent())
+            .filter(|intent| intent.txn_id == Some(txn))
+            .and_then(|intent| intent.value.as_deref())
+            .map(Bytes::copy_from_slice))
+    }
+
+    fn key_has_intent(&self, key: &[u8]) -> Result<bool> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        Ok(self
+            .store
+            .read()
+            .unwrap()
+            .get(key)
+            .is_some_and(|chain| chain.active_intent().is_some()))
+    }
+
     fn has_pending_intents(&self, prefix: &[u8]) -> Result<bool> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         Ok(self

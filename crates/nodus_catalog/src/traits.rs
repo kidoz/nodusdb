@@ -3,6 +3,11 @@ use crate::*;
 use anyhow::Result;
 
 pub trait CatalogReader: Send + Sync {
+    /// Monotonic revision changed by every catalog mutation.
+    fn catalog_revision(&self) -> Result<u64> {
+        anyhow::bail!("catalog revision unavailable")
+    }
+
     /// Full existing durable catalog representation, including authorization.
     fn export_raft_catalog(&self) -> Result<Vec<u8>> {
         anyhow::bail!("Raft catalog export unsupported")
@@ -57,6 +62,39 @@ pub trait CatalogReader: Send + Sync {
 }
 
 pub trait CatalogWriter: Send + Sync {
+    /// Whether all storage readers support catalog publication by a SQL commit.
+    fn transactional_ddl(&self) -> Result<bool> {
+        Ok(true)
+    }
+    /// Resolve the writer-mode transition once when taking a SQL snapshot.
+    fn transactional_ddl_for_snapshot(&self) -> Result<bool> {
+        self.transactional_ddl()
+    }
+    /// Replicated state machines install their own projection during apply.
+    fn catalog_applied_by_storage(&self) -> bool {
+        false
+    }
+
+    /// Execute a replicated mutation privately. The nested error represents a
+    /// deterministic rejection. An outer error stops replica application.
+    fn apply_raft_mutation(
+        &self,
+        _log: (u64, u64, u64),
+        _timestamp: Option<u64>,
+        _mutate: &mut dyn FnMut(&dyn CatalogWriter) -> Result<()>,
+    ) -> Result<Result<(), String>> {
+        anyhow::bail!("Raft catalog mutation unsupported")
+    }
+
+    /// Hold catalog readers and writers out of a storage commit, installing the
+    /// committed value when the callback reports a catalog change.
+    fn publish_catalog_commit(
+        &self,
+        _commit: &mut dyn FnMut() -> Result<Option<Vec<u8>>>,
+    ) -> Result<()> {
+        anyhow::bail!("Raft catalog commit unsupported")
+    }
+
     /// Validate before publishing storage, then replace the local projection
     /// under the catalog operation lock. The callback must atomically persist
     /// the catalog bytes alongside the rest of the checkpoint.
@@ -109,7 +147,11 @@ pub trait CatalogWriter: Send + Sync {
 /// and user data share one durable mechanism and one recovery path.
 pub trait CatalogStore: Send + Sync {
     /// Returns the most recently saved catalog state, if any.
-    fn load(&self) -> Option<Vec<u8>>;
+    fn load(&self) -> Result<Option<Vec<u8>>>;
     /// Durably persists the catalog state.
     fn save(&self, bytes: &[u8]) -> Result<()>;
+    /// Store a replicated mutation using its proposed time as the MVCC floor.
+    fn save_at(&self, bytes: &[u8], _timestamp: u64) -> Result<()> {
+        self.save(bytes)
+    }
 }

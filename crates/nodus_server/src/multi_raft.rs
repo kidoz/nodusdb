@@ -42,6 +42,10 @@ impl ClockAdvancingKvEngine {
 }
 
 impl KvEngine for ClockAdvancingKvEngine {
+    fn own_intent_value(&self, txn: TxnId, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner.own_intent_value(txn, key)
+    }
+
     fn scan_limited(
         &self,
         range: KeyRange,
@@ -83,6 +87,10 @@ impl KvEngine for ClockAdvancingKvEngine {
         self.clock.observe_durable(max_ts)?;
         self.inner.replace_snapshot(scope, rows, pointers)
     }
+    fn key_has_intent(&self, key: &[u8]) -> Result<bool> {
+        self.inner.key_has_intent(key)
+    }
+
     fn has_pending_intents(&self, prefix: &[u8]) -> Result<bool> {
         self.inner.has_pending_intents(prefix)
     }
@@ -124,6 +132,14 @@ impl KvEngine for ClockAdvancingKvEngine {
     ) -> KvResult<()> {
         self.inner.write_intent_batch(txn_id, ops)
     }
+    fn check_savepoint_repair(&self) -> KvResult<()> {
+        self.inner.check_savepoint_repair()
+    }
+
+    fn clear_intent_v6(&self, txn: TxnId, key: Bytes) -> KvResult<()> {
+        self.inner.clear_intent_v6(txn, key)
+    }
+
     fn replace_intent(
         &self,
         txn_id: TxnId,

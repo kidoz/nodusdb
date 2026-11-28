@@ -354,7 +354,7 @@ pub trait Executor: Send + Sync {
 
 /// Reserved KV key under which the catalog's serialized state is stored. The
 /// leading NUL keeps it out of any `{table_id}:{pk}` row key space.
-pub const CATALOG_STATE_KEY: &[u8] = b"\x00catalog\x00state";
+pub use nodus_storage_api::catalog::STATE_KEY as CATALOG_STATE_KEY;
 
 /// Session GUC requesting linearizable reads (read-your-writes across nodes).
 /// See [`MemExecutor::linearizable_reads`].
@@ -366,62 +366,79 @@ const LINEARIZABLE_READS_VAR: &str = "nodus.linearizable_reads";
 /// materialization, like the meta store), not the routing engine.
 pub struct KvCatalogStore {
     kv: Arc<dyn KvEngine>,
-    last_ts: std::sync::atomic::AtomicU64,
 }
 
 impl KvCatalogStore {
     pub fn new(kv: Arc<dyn KvEngine>) -> Self {
-        Self {
-            kv,
-            last_ts: std::sync::atomic::AtomicU64::new(0),
+        Self { kv }
+    }
+
+    // Reconstruct a crashed single-key projection's identity from the last
+    // committed physical version. A later projection gets a different WAL ID.
+    fn projection_txn(key: &[u8], version: u64) -> TxnId {
+        const NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0xac2665b866235a6db651f42837e875bc);
+        TxnId(uuid::Uuid::new_v5(
+            &NAMESPACE,
+            &[key, &version.to_be_bytes()].concat(),
+        ))
+    }
+
+    fn persist(&self, key: &'static [u8], bytes: &[u8], timestamp: u64) -> Result<()> {
+        let version = nodus_storage_api::catalog::key_version(self.kv.as_ref(), key)?;
+        let txn = Self::projection_txn(key, version);
+        let next = version
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("catalog timestamp exhausted"))?;
+        let result = (|| {
+            self.kv.write_intent_batch(
+                txn,
+                vec![nodus_storage_api::IntentOperation::Put {
+                    key: Bytes::from_static(key),
+                    value: Bytes::copy_from_slice(bytes),
+                }],
+            )?;
+            self.kv.commit(txn, timestamp.max(next))?;
+            Ok(())
+        })();
+        if result.is_err()
+            && let Err(error) = self.kv.abort(txn)
+        {
+            tracing::warn!(%error, "failed to release catalog projection intent");
         }
+        result
     }
 }
 
 impl nodus_catalog::CatalogStore for KvCatalogStore {
-    fn load(&self) -> Option<Vec<u8>> {
-        self.kv
-            .get(CATALOG_STATE_KEY, u64::MAX)
-            .ok()
-            .flatten()
-            .map(|b| b.to_vec())
+    fn load(&self) -> Result<Option<Vec<u8>>> {
+        use nodus_storage_api::catalog::{SQL_STATE_KEY, STATE_KEY, key_version, read_at};
+        let bytes = read_at(self.kv.as_ref(), u64::MAX)?;
+        for key in [STATE_KEY, SQL_STATE_KEY] {
+            let txn = Self::projection_txn(key, key_version(self.kv.as_ref(), key)?);
+            let pending = self.kv.pending_intent_keys(txn);
+            if !pending.is_empty() {
+                anyhow::ensure!(
+                    pending.iter().all(|k| k.as_ref() == key),
+                    "catalog projection transaction contains unrelated keys"
+                );
+                self.kv.abort(txn)?;
+            }
+        }
+        Ok(bytes.map(|b| b.to_vec()))
     }
 
     fn save(&self, bytes: &[u8]) -> Result<()> {
-        // Strictly-monotonic commit ts so a later save always supersedes earlier
-        // ones (reads use `u64::MAX`); wall-clock alone could collide within a µs.
-        use std::sync::atomic::Ordering::SeqCst;
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-        let ts = loop {
-            let last = self.last_ts.load(SeqCst);
-            let next = wall.max(last + 1);
-            if self
-                .last_ts
-                .compare_exchange(last, next, SeqCst, SeqCst)
-                .is_ok()
-            {
-                break next;
-            }
+        use nodus_storage_api::catalog::SQL_STATE_KEY;
+        let key = if self.kv.get(SQL_STATE_KEY, u64::MAX)?.is_some() {
+            SQL_STATE_KEY
+        } else {
+            CATALOG_STATE_KEY
         };
-        let txn = TxnId::new();
-        self.kv.write_intent(
-            txn,
-            Bytes::from_static(CATALOG_STATE_KEY),
-            Bytes::copy_from_slice(bytes),
-        )?;
-        // A failed commit must not strand the catalog-write intent: later
-        // saves would conflict with it forever. The abort is best-effort —
-        // under the same outage it can fail too, so it is logged.
-        if let Err(error) = self.kv.commit(txn, ts) {
-            if let Err(abort_error) = self.kv.abort(txn) {
-                tracing::warn!(?txn, %abort_error, "failed to release the catalog-write intent after a commit failure");
-            }
-            return Err(error.into());
-        }
-        Ok(())
+        self.persist(key, bytes, nodus_storage_api::wallclock_micros())
+    }
+
+    fn save_at(&self, bytes: &[u8], timestamp: u64) -> Result<()> {
+        self.persist(nodus_storage_api::catalog::SQL_STATE_KEY, bytes, timestamp)
     }
 }
 

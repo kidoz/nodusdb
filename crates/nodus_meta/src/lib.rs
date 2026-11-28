@@ -104,11 +104,15 @@ impl MetaStore for MemMetaStore {
 
 pub struct PersistentMetaStore {
     kv: Arc<dyn KvEngine>,
+    projection: std::sync::Mutex<()>,
 }
 
 impl PersistentMetaStore {
     pub fn new(kv: Arc<dyn KvEngine>) -> Self {
-        Self { kv }
+        Self {
+            kv,
+            projection: Default::default(),
+        }
     }
 
     fn key_for(table_id: TableId) -> Bytes {
@@ -117,6 +121,50 @@ impl PersistentMetaStore {
 
     fn placements_key() -> Bytes {
         Bytes::from("meta:shard_placements")
+    }
+
+    fn persist(&self, key: Bytes, value: Bytes) -> Result<()> {
+        let _guard = self
+            .projection
+            .lock()
+            .expect("metadata projection lock poisoned");
+        // The prior committed version reconstructs this write's identity on
+        // replay, while later mutations receive new transaction IDs.
+        let mut end = key.to_vec();
+        end.push(0);
+        let latest = self
+            .kv
+            .scan_limited(
+                nodus_storage_api::KeyRange {
+                    start: key.clone(),
+                    end: end.into(),
+                },
+                u64::MAX,
+                1,
+            )?
+            .next()
+            .transpose()?
+            .map_or(0, |row| row.version);
+        let next = latest
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("metadata timestamp exhausted"))?;
+        let txn = TxnId(uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_OID,
+            &[key.as_ref(), &latest.to_be_bytes()].concat(),
+        ));
+        let result = (|| {
+            self.kv.write_intent_batch(
+                txn,
+                vec![nodus_storage_api::IntentOperation::Put { key, value }],
+            )?;
+            self.kv
+                .commit(txn, next.max(nodus_storage_api::wallclock_micros()))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = self.kv.abort(txn);
+        }
+        result
     }
 }
 
@@ -136,17 +184,7 @@ impl MetaStore for PersistentMetaStore {
         let key = Self::key_for(shard_map.table_id);
         let val = encode_meta(serde_json::to_vec(&shard_map)?);
 
-        let txn_id = TxnId::new();
-        self.kv.write_intent(txn_id, key, val)?;
-
-        // Use current timestamp as commit_ts
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-
-        self.kv.commit(txn_id, ts)?;
-        Ok(())
+        self.persist(key, val)
     }
 
     fn get_shard_placements(&self) -> Result<HashMap<nodus_catalog::ShardId, String>> {
@@ -168,16 +206,7 @@ impl MetaStore for PersistentMetaStore {
         let key = Self::placements_key();
         let val = encode_meta(serde_json::to_vec(placements)?);
 
-        let txn_id = TxnId::new();
-        self.kv.write_intent(txn_id, key, val)?;
-
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros() as u64;
-
-        self.kv.commit(txn_id, ts)?;
-        Ok(())
+        self.persist(key, val)
     }
 }
 

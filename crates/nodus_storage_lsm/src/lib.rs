@@ -1102,6 +1102,31 @@ impl KvEngine for LsmKvEngine {
         self.reclaim_namespace_rows(prefix)
     }
 
+    fn own_intent_value(&self, txn: TxnId, key: &[u8]) -> Result<Option<Bytes>> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        self.snapshot_available()?;
+        Ok(self
+            .memtable
+            .read()
+            .unwrap()
+            .get(key)
+            .and_then(|chain| chain.active_intent())
+            .filter(|intent| intent.txn_id == Some(txn))
+            .and_then(|intent| intent.value.as_deref())
+            .map(Bytes::copy_from_slice))
+    }
+
+    fn key_has_intent(&self, key: &[u8]) -> Result<bool> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        self.snapshot_available()?;
+        Ok(self
+            .memtable
+            .read()
+            .unwrap()
+            .get(key)
+            .is_some_and(|chain| chain.active_intent().is_some()))
+    }
+
     fn has_pending_intents(&self, prefix: &[u8]) -> Result<bool> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         self.snapshot_available()?;
@@ -1427,40 +1452,19 @@ impl KvEngine for LsmKvEngine {
         key: Bytes,
         replacement: IntentReplacement,
     ) -> KvResult<()> {
-        let _snapshot = self.snapshot_gate.read().unwrap();
-        self.snapshot_available()?;
-        let _mutation = self.intent_mutation_lock.lock().unwrap();
-        let mut store_guard = self.memtable.write().unwrap();
-        let mut intents_guard = self.intents.write().unwrap();
-        let chain = store_guard.entry(key.clone()).or_default();
-        chain
-            .versions
-            .retain(|v| !(v.is_intent && v.txn_id == Some(txn_id)));
         match replacement {
             IntentReplacement::Put(value) => {
-                chain.write_intent(txn_id, value.to_vec())?;
-                intents_guard
-                    .entry(txn_id)
-                    .or_default()
-                    .push((key, wallclock_micros()));
+                self.write_intent_batch(txn_id, vec![IntentOperation::Put { key, value }])
             }
             IntentReplacement::Delete => {
-                chain.delete_intent(txn_id)?;
-                intents_guard
-                    .entry(txn_id)
-                    .or_default()
-                    .push((key, wallclock_micros()));
+                self.write_intent_batch(txn_id, vec![IntentOperation::Delete { key }])
             }
-            IntentReplacement::Clear => {
-                if let Some(keys) = intents_guard.get_mut(&txn_id) {
-                    keys.retain(|(k, _)| k != &key);
-                    if keys.is_empty() {
-                        intents_guard.remove(&txn_id);
-                    }
-                }
-            }
+            IntentReplacement::Clear => self.clear_one_intent(txn_id, key, false),
         }
-        Ok(())
+    }
+
+    fn clear_intent_v6(&self, txn_id: TxnId, key: Bytes) -> KvResult<()> {
+        self.clear_one_intent(txn_id, key, true)
     }
 
     fn pending_intent_keys(&self, txn_id: TxnId) -> Vec<Bytes> {
@@ -2388,6 +2392,93 @@ mod sst_tests {
             Bytes::from("v"),
             "recovered after restoring the authoritative manifest"
         );
+    }
+
+    #[test]
+    fn savepoint_repairs_survive_wal_rotation_and_restart() {
+        for v6 in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let encryption = Some([31; 32]);
+            let txn = TxnId::new();
+            let concurrent = TxnId::new();
+            let put = |engine: &LsmKvEngine, owner, key: &'static str, value: &'static str| {
+                engine
+                    .write_intent(owner, Bytes::from(key), Bytes::from(value))
+                    .unwrap();
+            };
+            {
+                let engine = LsmKvEngine::with_wal(dir.path(), encryption).unwrap();
+                let seed = TxnId::new();
+                put(&engine, seed, "existing", "original");
+                put(&engine, seed, "delete", "original");
+                engine.commit(seed, 10).unwrap();
+                engine.flush().unwrap();
+
+                put(&engine, concurrent, "other", "other transaction");
+                for key in ["existing", "added", "updated", "delete"] {
+                    put(&engine, txn, key, "discard");
+                }
+                engine.flush().unwrap();
+                let path = dir.path().join(format!(
+                    "{}.log",
+                    engine.active_wal_id.load(Ordering::Relaxed)
+                ));
+                let prefix = std::fs::read(&path).unwrap();
+                for key in ["existing", "added"] {
+                    if v6 {
+                        engine.clear_intent_v6(txn, Bytes::from(key)).unwrap();
+                    } else {
+                        engine
+                            .replace_intent(txn, Bytes::from(key), IntentReplacement::Clear)
+                            .unwrap();
+                    }
+                }
+                engine
+                    .replace_intent(
+                        txn,
+                        Bytes::from("updated"),
+                        IntentReplacement::Put(Bytes::from("kept")),
+                    )
+                    .unwrap();
+                engine
+                    .replace_intent(txn, Bytes::from("delete"), IntentReplacement::Delete)
+                    .unwrap();
+                assert!(std::fs::read(&path).unwrap().starts_with(&prefix));
+                let records = FileWalEngine::inspect(path, encryption).unwrap();
+                let clears = records
+                    .iter()
+                    .filter(|record| {
+                        matches!(record, WalRecord::V1(WalRecordV1::ClearIntentV6 { .. }))
+                    })
+                    .count();
+                assert_eq!(clears, if v6 { 2 } else { 0 });
+                engine.flush().unwrap();
+            }
+            {
+                let engine = LsmKvEngine::with_wal(dir.path(), encryption).unwrap();
+                let keys: HashSet<_> = engine.pending_intent_keys(txn).into_iter().collect();
+                assert_eq!(
+                    keys,
+                    HashSet::from([Bytes::from("delete"), Bytes::from("updated")])
+                );
+                engine.commit(txn, 20).unwrap();
+                engine.commit(concurrent, 21).unwrap();
+            }
+            let engine = LsmKvEngine::with_wal(dir.path(), encryption).unwrap();
+            for (key, expected) in [
+                ("existing", Some("original")),
+                ("added", None),
+                ("updated", Some("kept")),
+                ("delete", None),
+                ("other", Some("other transaction")),
+            ] {
+                assert_eq!(
+                    engine.get(key.as_bytes(), 21).unwrap(),
+                    expected.map(Bytes::from),
+                    "{key}, v6={v6}"
+                );
+            }
+        }
     }
 
     #[test]

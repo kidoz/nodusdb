@@ -16,6 +16,7 @@ nodus_catalog = { path = "../nodus_catalog" }
 nodus_storage_api = { path = "../nodus_storage_api" }
 serde_json.workspace = true
 bytes.workspace = true
+uuid.workspace = true
 async-trait.workspace = true
 
 [lints]

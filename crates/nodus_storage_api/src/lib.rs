@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod recovery;
 pub mod snapshot;
 use anyhow::Result;
@@ -112,6 +113,37 @@ pub struct PendingIntents {
 }
 
 pub trait KvEngine: Send + Sync {
+    /// Read an unpublished value owned by this transaction, for catalog reassembly.
+    fn own_intent_value(&self, _txn: TxnId, _key: &[u8]) -> Result<Option<Bytes>> {
+        anyhow::bail!("reading a private intent is unsupported")
+    }
+
+    fn stage_sql_catalog(&self, txn: TxnId, image: Bytes, read_at: Option<u64>) -> KvResult<()> {
+        let key = Bytes::from_static(catalog::SQL_STATE_KEY);
+        if let Some(ts) = read_at {
+            self.write_intent_batch(
+                txn,
+                vec![
+                    IntentOperation::Delete {
+                        key: catalog::read_at_key(txn.0, ts).into(),
+                    },
+                    IntentOperation::Put { key, value: image },
+                ],
+            )
+        } else {
+            self.write_intent(txn, key, image)
+        }
+    }
+
+    fn discard_catalog_transfer(&self, _txn: TxnId) -> KvResult<()> {
+        Ok(())
+    }
+
+    /// Registers a pre-upgrade SQL writer before it can bypass catalog guards.
+    fn register_legacy_catalog_write(&self, _txn: TxnId) -> KvResult<()> {
+        Ok(())
+    }
+
     /// Removes an already-archived local WAL segment only when the durable
     /// checkpoint no longer needs it for crash recovery. The caller must first
     /// satisfy archive/backup retention policy. Unsupported engines retain it.
@@ -230,6 +262,18 @@ pub trait KvEngine: Send + Sync {
         key: Bytes,
         replacement: IntentReplacement,
     ) -> KvResult<()>;
+    /// Check that an entire storage-changing savepoint rollback is supported
+    /// before the executor changes any row, catalog, or session state.
+    fn check_savepoint_repair(&self) -> KvResult<()> {
+        Ok(())
+    }
+
+    /// Clear exactly this owner's intent durably. Cluster callers select the
+    /// level-six WAL writer only after all members can recover its record.
+    /// Implementations may use their legacy durable replacement mechanism.
+    fn clear_intent_v6(&self, txn_id: TxnId, key: Bytes) -> KvResult<()> {
+        self.replace_intent(txn_id, key, IntentReplacement::Clear)
+    }
     fn commit(&self, txn_id: TxnId, commit_ts: Timestamp) -> KvResult<()>;
     /// Commits transactions in sequence unless the engine provides an atomic
     /// batch implementation.
@@ -249,6 +293,14 @@ pub trait KvEngine: Send + Sync {
     /// Default: empty — an engine that doesn't track intents reports none.
     fn pending_intent_keys(&self, _txn_id: TxnId) -> Vec<Bytes> {
         Vec::new()
+    }
+
+    /// Whether this exact key has an outstanding intent.
+    fn key_has_intent(&self, key: &[u8]) -> Result<bool> {
+        Ok(self
+            .pending_intents(key)?
+            .iter()
+            .any(|txn| txn.keys.iter().any(|k| k.as_ref() == key)))
     }
 
     /// Whether any transaction has intents under `prefix`. Fence acquisition
@@ -287,6 +339,12 @@ pub trait KvEngine: Send + Sync {
     /// Raft routing engine performs a real cross-node (ReadIndex) barrier.
     fn read_barrier(&self, _key: &[u8]) -> KvResult<()> {
         Ok(())
+    }
+
+    /// Catch up catalog and data participants and bound a reader to the
+    /// pre-DDL snapshot while distributed catalog publication is in flight.
+    fn catalog_snapshot_bound(&self) -> Result<Timestamp> {
+        Ok(u64::MAX)
     }
 
     /// Establishes the read-barrier contract for a whole half-open range. Routed
@@ -373,6 +431,11 @@ impl NamespacedKvEngine {
 }
 
 impl KvEngine for NamespacedKvEngine {
+    fn own_intent_value(&self, txn: TxnId, key: &[u8]) -> Result<Option<Bytes>> {
+        self.inner
+            .own_intent_value(self.namespaced_txn(txn), &self.physical_key(key))
+    }
+
     fn scan_limited(
         &self,
         range: KeyRange,
@@ -547,6 +610,15 @@ impl KvEngine for NamespacedKvEngine {
             self.physical_key(&key),
             replacement,
         )
+    }
+
+    fn check_savepoint_repair(&self) -> KvResult<()> {
+        self.inner.check_savepoint_repair()
+    }
+
+    fn clear_intent_v6(&self, txn_id: TxnId, key: Bytes) -> KvResult<()> {
+        self.inner
+            .clear_intent_v6(self.namespaced_txn(txn_id), self.physical_key(&key))
     }
 
     fn commit(&self, txn_id: TxnId, commit_ts: Timestamp) -> KvResult<()> {

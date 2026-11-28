@@ -1454,6 +1454,7 @@ fn test_left_outer_join() {
 /// A `MemKvEngine` wrapper whose `commit` fails while `fail_commit` is set,
 /// modelling a Raft submit that never landed.
 struct FailCommitKv {
+    fail_catalog_read: std::sync::atomic::AtomicBool,
     inner: nodus_storage_mem::MemKvEngine,
     fail_commit: std::sync::atomic::AtomicBool,
 }
@@ -1463,12 +1464,20 @@ impl FailCommitKv {
         Self {
             inner: nodus_storage_mem::MemKvEngine::new(),
             fail_commit: std::sync::atomic::AtomicBool::new(false),
+            fail_catalog_read: Default::default(),
         }
     }
 }
 
 impl KvEngine for FailCommitKv {
     fn get(&self, key: &[u8], read_ts: Timestamp) -> Result<Option<Bytes>> {
+        if key == CATALOG_STATE_KEY
+            && self
+                .fail_catalog_read
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("injected catalog read failure");
+        }
         self.inner.get(key, read_ts)
     }
 
@@ -1522,6 +1531,71 @@ impl KvEngine for FailCommitKv {
     fn has_pending_intents(&self, prefix: &[u8]) -> Result<bool> {
         self.inner.has_pending_intents(prefix)
     }
+}
+
+#[test]
+fn kv_catalog_read_failure_does_not_bootstrap_an_empty_catalog() {
+    let kv = Arc::new(FailCommitKv::new());
+    kv.fail_catalog_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = MemoryCatalog::with_store(Arc::new(KvCatalogStore::new(kv)))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("injected catalog read failure"));
+}
+
+#[test]
+fn late_legacy_clock_does_not_hide_sql_catalog_and_reopen_preserves_user_intents() {
+    use nodus_catalog::CatalogStore;
+    use nodus_storage_api::catalog::{SQL_STATE_KEY, read_at};
+    let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
+    let store = Arc::new(KvCatalogStore::new(kv.clone()));
+    let stage = MemoryCatalog::new();
+    let tx = TxnId::new();
+    kv.write_intent(
+        tx,
+        Bytes::from_static(CATALOG_STATE_KEY),
+        stage.export_raft_catalog().unwrap().into(),
+    )
+    .unwrap();
+    kv.commit(tx, 50_000).unwrap();
+    stage
+        .create_database(nodus_catalog::CreateDatabaseRequest {
+            id: nodus_catalog::DatabaseId::new(),
+            name: "sql".into(),
+            owner_role_id: None,
+        })
+        .unwrap();
+    store
+        .save_at(&stage.export_raft_catalog().unwrap(), 100)
+        .unwrap();
+    assert!(
+        MemoryCatalog::from_raft_catalog(&read_at(kv.as_ref(), 100).unwrap().unwrap())
+            .unwrap()
+            .get_database("sql")
+            .is_ok()
+    );
+    let interrupted = KvCatalogStore::projection_txn(SQL_STATE_KEY, 100);
+    kv.write_intent(
+        interrupted,
+        Bytes::from_static(SQL_STATE_KEY),
+        Bytes::from_static(b"uncommitted projection"),
+    )
+    .unwrap();
+    let user = TxnId::new();
+    kv.write_intent(
+        user,
+        Bytes::from_static(b"test row"),
+        Bytes::from_static(b"private"),
+    )
+    .unwrap();
+    let reopened = MemoryCatalog::with_store(store).unwrap();
+    assert!(reopened.get_database("sql").is_ok());
+    assert!(kv.pending_intent_keys(interrupted).is_empty());
+    assert_eq!(
+        kv.pending_intent_keys(user),
+        vec![Bytes::from_static(b"test row")]
+    );
 }
 
 fn sql(exec: &MemExecutor, ctx: &ExecutionContext, sql: &str) -> Result<QueryOutput> {
