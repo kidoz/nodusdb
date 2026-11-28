@@ -225,7 +225,7 @@ async fn require_token(
         if !is_mutation {
             return;
         }
-        let _ = state.audit_sink.record_event(AuditEvent {
+        state.audit_sink.record_or_log(AuditEvent {
             id: AuditEventId::new(),
             time: chrono::Utc::now(),
             actor: principal_id,

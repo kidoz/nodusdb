@@ -24,6 +24,16 @@ pub struct AuditEvent {
 
 pub trait AuditSink: Send + Sync {
     fn record_event(&self, event: AuditEvent) -> anyhow::Result<()>;
+
+    /// Report sink failures without changing the outcome of an operation that
+    /// may already have completed.
+    fn record_or_log(&self, event: AuditEvent) {
+        let event_id = event.id;
+        let actor = event.actor;
+        if let Err(error) = self.record_event(event) {
+            tracing::error!(%event_id, %actor, %error, "audit event write failed");
+        }
+    }
 }
 
 pub struct LogAuditSink;
@@ -80,11 +90,11 @@ pub trait AuditQueryable: Send + Sync {
 
 use std::sync::RwLock;
 
-/// In-memory audit sink with query support. Suitable for tests and as a
-/// front for a durable sink.
+/// The process-local sink retains the most recent events in insertion order.
+const MEMORY_EVENT_LIMIT: usize = 10_000;
 #[derive(Default)]
 pub struct MemoryAuditSink {
-    events: RwLock<Vec<AuditEvent>>,
+    events: RwLock<std::collections::VecDeque<AuditEvent>>,
 }
 
 impl MemoryAuditSink {
@@ -95,14 +105,26 @@ impl MemoryAuditSink {
 
 impl AuditSink for MemoryAuditSink {
     fn record_event(&self, event: AuditEvent) -> anyhow::Result<()> {
-        self.events.write().unwrap().push(event);
+        let mut events = self.events.write().unwrap();
+        if events.len() == MEMORY_EVENT_LIMIT {
+            events.pop_front();
+        }
+        events.push_back(event);
         Ok(())
     }
 }
 
 impl AuditQueryable for MemoryAuditSink {
     fn query(&self, query: &AuditQuery) -> anyhow::Result<Vec<AuditEvent>> {
-        Ok(query.apply(self.events.read().unwrap().clone()))
+        Ok(self
+            .events
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|event| query.matches(event))
+            .take(query.limit.unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
     }
 }
 
@@ -281,6 +303,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(sink.query(&limited).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn memory_sink_keeps_the_latest_events_in_order() {
+        let sink = MemoryAuditSink::new();
+        let actor = PrincipalId::new();
+        for index in 0..=MEMORY_EVENT_LIMIT {
+            sink.record_event(event(actor, &index.to_string(), "Success"))
+                .unwrap();
+        }
+        let events = sink.query(&AuditQuery::default()).unwrap();
+        assert_eq!(events.len(), MEMORY_EVENT_LIMIT);
+        assert_eq!(events.first().unwrap().action, "1");
+        assert_eq!(
+            events.last().unwrap().action,
+            MEMORY_EVENT_LIMIT.to_string()
+        );
     }
 
     #[test]

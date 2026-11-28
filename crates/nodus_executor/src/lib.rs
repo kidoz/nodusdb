@@ -2164,7 +2164,7 @@ impl MemExecutor {
         decision: AuthzDecision,
     ) -> Result<()> {
         // Record every authorization decision to the audit trail.
-        let _ = self.audit.record_event(AuditEvent {
+        self.audit.record_or_log(AuditEvent {
             id: AuditEventId::new(),
             time: Utc::now(),
             actor: ctx.principal_id,

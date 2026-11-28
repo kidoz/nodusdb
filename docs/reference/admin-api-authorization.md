@@ -145,6 +145,12 @@ records an audit event carrying the actor, the action, the method and path, and
 the result. Denials are audited as `Denied` with the reason, so a rejected
 privileged request is as visible as a successful one.
 
+The default in-memory audit sink retains the most recent 10,000 events per
+process. Set `audit.file_path` for a persistent trail with file rotation. If an
+audit write fails, the server emits an error log with the event ID, actor and
+sink error. The operation keeps its own result so clients can distinguish a
+completed mutation from one that needs retrying.
+
 ## Cluster membership: join, remove, drain
 
 Membership mutations live under `/api/v1/cluster` (`ManageCluster`) and are
