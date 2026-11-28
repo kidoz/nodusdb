@@ -226,6 +226,55 @@ where
     Ok(())
 }
 
+/// libpq passes backend options as whitespace-delimited words, with a
+/// backslash protecting the next character (including a space in a GUC).
+fn startup_isolation(
+    parameters: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<String>, (&'static str, String)> {
+    let mut level = None;
+    let mut set = |name: &str, value: &str| {
+        if name.eq_ignore_ascii_case("default_transaction_isolation")
+            || name.eq_ignore_ascii_case("transaction_isolation")
+        {
+            nodus_executor::validate_transaction_isolation(value)?;
+            level = Some(value.to_ascii_lowercase());
+        }
+        Ok(())
+    };
+    for (name, value) in parameters {
+        set(name, value)?;
+    }
+    if let Some(options) = parameters.get("options") {
+        let mut words = Vec::new();
+        let mut word = String::new();
+        let mut chars = options.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                word.extend(chars.next());
+            } else if c.is_ascii_whitespace() {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            } else {
+                word.push(c);
+            }
+        }
+        words.push(word);
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            let assignment = if word == "-c" {
+                words.next().map(String::as_str)
+            } else {
+                word.strip_prefix("-c").or_else(|| word.strip_prefix("--"))
+            };
+            if let Some((name, value)) = assignment.and_then(|s| s.split_once('=')) {
+                set(&name.replace('-', "_"), value)?;
+            }
+        }
+    }
+    Ok(level)
+}
+
 #[async_trait]
 impl StartupHandler for NodusStartupHandler {
     async fn on_startup<C>(
@@ -245,6 +294,25 @@ impl StartupHandler for NodusStartupHandler {
                 // hook), then begin authentication.
                 self.register_session(client);
                 save_startup_parameters_to_metadata(client, startup);
+                match startup_isolation(&startup.parameters) {
+                    Ok(Some(level)) => {
+                        client.metadata_mut().retain(|name, _| {
+                            !name.eq_ignore_ascii_case("default_transaction_isolation")
+                                && !name.eq_ignore_ascii_case("transaction_isolation")
+                        });
+                        client
+                            .metadata_mut()
+                            .insert("default_transaction_isolation".into(), level);
+                    }
+                    Ok(None) => {}
+                    Err((code, message)) => {
+                        return reject_with(
+                            client,
+                            ErrorInfo::new("FATAL".into(), code.into(), message),
+                        )
+                        .await;
+                    }
+                }
                 client.set_state(PgWireConnectionState::AuthenticationInProgress);
                 client
                     .send(PgWireBackendMessage::Authentication(Authentication::SASL(

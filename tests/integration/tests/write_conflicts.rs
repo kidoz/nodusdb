@@ -49,7 +49,10 @@ async fn setup() -> (TestServer, Client, Client) {
     let server = TestServer::start().await.expect("server starts");
     let a = connect(&server.pgwire_addr).await;
     let b = connect(&server.pgwire_addr).await;
-    a.batch_execute("CREATE TABLE cc (id INT PRIMARY KEY, v INT); INSERT INTO cc VALUES (1, 10)")
+    a.batch_execute("CREATE TABLE cc (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    a.batch_execute("INSERT INTO cc VALUES (1, 10)")
         .await
         .unwrap();
     (server, a, b)
@@ -84,7 +87,9 @@ async fn write_to_a_row_with_a_pending_intent_is_rejected_not_lost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_conflict_releases_the_losers_intents() {
     let (_server, a, b) = setup().await;
-    a.batch_execute("BEGIN; SELECT v FROM cc").await.unwrap();
+    a.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT v FROM cc")
+        .await
+        .unwrap();
     b.batch_execute("UPDATE cc SET v = 5 WHERE id = 1")
         .await
         .unwrap();
@@ -103,6 +108,112 @@ async fn commit_conflict_releases_the_losers_intents() {
         .await
         .unwrap();
     assert_eq!(value(&a).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn statement_snapshots_advance_without_losing_own_writes() {
+    let (_server, a, b) = setup().await;
+    a.batch_execute("BEGIN; INSERT INTO cc VALUES (2, 20)")
+        .await
+        .unwrap();
+    let clock_sql = "SELECT transaction_timestamp()::text";
+    let started: String = a.query_one(clock_sql, &[]).await.unwrap().get(0);
+    assert_eq!(value(&a).await, Some(10));
+    b.batch_execute("UPDATE cc SET v = 11 WHERE id = 1; INSERT INTO cc VALUES (3, 30)")
+        .await
+        .unwrap();
+    assert_eq!(value(&a).await, Some(11));
+    let after: String = a.query_one(clock_sql, &[]).await.unwrap().get(0);
+    assert_eq!(after, started);
+    let count: i64 = a
+        .query_one("SELECT count(*) FROM cc", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 3);
+    a.batch_execute("UPDATE cc SET v = v + 1 WHERE id = 1; COMMIT")
+        .await
+        .unwrap();
+    assert_eq!(value(&b).await, Some(12));
+
+    a.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    b.batch_execute("UPDATE cc SET v = 13 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(value(&a).await, Some(13));
+    b.batch_execute("UPDATE cc SET v = 14 WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(value(&a).await, Some(13));
+    a.batch_execute("COMMIT").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_scans_use_statement_snapshots_and_fix_isolation() {
+    let (_server, a, b) = setup().await;
+    a.batch_execute("BEGIN").await.unwrap();
+    let scan = "SELECT v FROM cc";
+    assert_eq!(a.query(scan, &[]).await.unwrap().len(), 1);
+    b.batch_execute("INSERT INTO cc VALUES (2, 20)")
+        .await
+        .unwrap();
+    assert_eq!(a.query(scan, &[]).await.unwrap().len(), 2);
+    let error = a
+        .batch_execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap_err();
+    assert_eq!(error.code().map(|code| code.code()), Some("25001"));
+    a.batch_execute("ROLLBACK").await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsupported_isolation_and_locks_report_feature_not_supported() {
+    let (server, a, _) = setup().await;
+    let statements = [
+        "BEGIN ISOLATION LEVEL SERIALIZABLE",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "SET default_transaction_isolation = 'serializable'",
+        "ALTER ROLE nodus SET default_transaction_isolation = 'serializable'",
+        "SELECT set_config('transaction_isolation', 'serializable', false)",
+        "BEGIN; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+        "BEGIN; LOCK TABLE cc IN ACCESS EXCLUSIVE MODE",
+        "BEGIN; LOCK TABLE cc IN SHARE MODE NOWAIT",
+        "SELECT 1; LOCK TABLE cc IN SHARE MODE NOWAIT",
+    ];
+    for sql in statements {
+        let err = a.batch_execute(sql).await.expect_err(sql);
+        assert_eq!(
+            err.code(),
+            Some(&SqlState::FEATURE_NOT_SUPPORTED),
+            "{sql}: {err}"
+        );
+        a.batch_execute("ROLLBACK").await.unwrap();
+    }
+
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(server.pgwire_addr.ip().to_string())
+        .port(server.pgwire_addr.port())
+        .user("nodus")
+        .password("nodus")
+        .dbname("default")
+        .options("-c default_transaction_isolation=serializable");
+    let err = config
+        .connect(NoTls)
+        .await
+        .err()
+        .expect("unsupported startup default");
+    assert_eq!(err.code(), Some(&SqlState::FEATURE_NOT_SUPPORTED));
+    config.options(r"-c default_transaction_isolation=repeatable\ read");
+    let (b, connection) = config.connect(NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let row = b
+        .query_one("SHOW transaction_isolation", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "repeatable read");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

@@ -81,12 +81,14 @@ async fn test_pg18_transactions() {
     let rows = rows_of(&msgs);
     assert_eq!(rows[0].get("balance"), Some("90")); // Still 90
 
-    // Isolation level syntax
-    client
+    let error = client
         .simple_query("BEGIN ISOLATION LEVEL SERIALIZABLE;")
         .await
-        .unwrap();
-    client.simple_query("COMMIT;").await.unwrap();
+        .expect_err("the server must reject unsupported isolation");
+    assert_eq!(
+        error.code(),
+        Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

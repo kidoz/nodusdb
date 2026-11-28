@@ -3715,6 +3715,17 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
             let name = text(arg(0));
             let action = crate::session_vars::set_action(&name, &text(arg(1)));
             match action {
+                Ok(action) if name.trim().eq_ignore_ascii_case("transaction_isolation") => {
+                    let requested = match action {
+                        crate::session_vars::SetAction::Set(value) => value,
+                        crate::session_vars::SetAction::Reset => session_env::setting("default_transaction_isolation").unwrap_or_else(|| "read committed".into()),
+                    };
+                    if session_env::setting(&name).as_ref() == Some(&requested) {
+                        Value::Text(requested)
+                    } else {
+                        raise(crate::error_fields::DbError::new("SET TRANSACTION ISOLATION LEVEL must be called before any query").code("25001").into_text())
+                    }
+                }
                 Ok(crate::session_vars::SetAction::Set(value)) => {
                     session_env::stage_setting(
                         &name,

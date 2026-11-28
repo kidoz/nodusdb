@@ -70,6 +70,7 @@ mod sequences;
 mod session_env;
 mod session_functions;
 mod session_vars;
+pub use session_vars::validate_transaction_isolation;
 mod set_ops;
 mod sqljson;
 mod stat_views;
@@ -204,6 +205,7 @@ pub(crate) struct SavepointState {
 pub(crate) struct ActiveTxn {
     pub(crate) txn_id: TxnId,
     pub(crate) read_ts: Timestamp,
+    pub(crate) started_micros: i64,
     pub(crate) write_log: Vec<String>,
     /// The transaction's own writes by key (`None`: deleted), ordered so a
     /// table's or an index value's range reads without visiting the rest.
@@ -260,6 +262,7 @@ impl ActiveTxn {
         Self {
             txn_id,
             read_ts,
+            started_micros: chrono::Utc::now().timestamp_micros(),
             write_log: Vec::new(),
             overlay: std::collections::BTreeMap::new(),
             savepoints: Vec::new(),
@@ -312,7 +315,9 @@ pub trait Executor: Send + Sync {
 
     /// Starts a session with the settings its client asked for when it
     /// connected (`application_name`, `TimeZone`), which `RESET` returns to.
-    fn start_session(&self, _session_id: &str, _settings: &[(String, String)]) {}
+    fn start_session(&self, _session_id: &str, _settings: &[(String, String)]) -> Result<()> {
+        Ok(())
+    }
 
     /// Takes the reported settings (`TimeZone`, `application_name`) the
     /// session's statements changed since the last call, with their new
@@ -446,6 +451,9 @@ pub struct MemExecutor {
     /// Set while a restore is replacing the engine's data: new statements are
     /// rejected so no query observes a partially restored state.
     pub(crate) restoring: Arc<std::sync::atomic::AtomicBool>,
+    /// Writers hold this fence until KV commit acknowledgement. A statement
+    /// takes its snapshot between completed publications.
+    snapshot_publication: parking_lot::RwLock<()>,
     /// Drain/exclusion gate for restores. Each statement holds a read guard for
     /// its duration; a restore takes the write guard, which blocks until every
     /// in-flight statement has drained and then runs with exclusive access.
@@ -545,6 +553,7 @@ impl MemExecutor {
             session_vars: parking_lot::RwLock::new(HashMap::new()),
             session_roles: parking_lot::RwLock::new(HashMap::new()),
             restoring: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            snapshot_publication: parking_lot::RwLock::new(()),
             restore_gate: Arc::new(parking_lot::RwLock::new(())),
             notices: parking_lot::Mutex::new(HashMap::new()),
             session_resets: parking_lot::RwLock::new(HashMap::new()),
@@ -740,8 +749,7 @@ impl MemExecutor {
     /// Runs one MVCC garbage-collection pass at the transaction manager's safe
     /// watermark. Returns the number of versions reclaimed.
     pub fn run_gc(&self) -> Result<usize> {
-        let watermark = self.txn.gc_watermark();
-        self.kv.garbage_collect(watermark)
+        self.run_gc_with_protected_watermark(None)
     }
 
     /// Runs MVCC garbage collection while honoring an external protected
@@ -749,6 +757,9 @@ impl MemExecutor {
     /// watermark is the lower of the transaction-safe watermark and the
     /// protected timestamp.
     pub fn run_gc_with_protected_watermark(&self, protected: Option<Timestamp>) -> Result<usize> {
+        // Pinning an older, pre-DDL snapshot and reclaiming versions must
+        // exclude one another until the chosen timestamp is registered.
+        let _publication = self.snapshot_publication.write();
         let txn_watermark = self.txn.gc_watermark();
         let watermark = protected.map_or(txn_watermark, |ts| txn_watermark.min(ts));
         self.kv.garbage_collect(watermark)
@@ -768,7 +779,7 @@ impl MemExecutor {
             .active_txns
             .read()
             .get(&ctx.session_id)
-            .map_or(statement_micros, |txn| txn.read_ts as i64);
+            .map_or(statement_micros, |txn| txn.started_micros);
         let backend_pid = temp_tables::backend_pid(&ctx.session_id);
         let authenticated = self
             .catalog_reader
@@ -2214,7 +2225,7 @@ impl MemExecutor {
         let mut implicit_txn = None;
 
         if !is_txn_control && self.active_txns.read().get(&ctx.session_id).is_none() {
-            let txn_record = self.txn.begin_txn()?;
+            let txn_record = self.begin_sql_txn()?;
             let txn = self.new_active_txn(
                 &ctx.session_id,
                 txn_record.txn_id,
@@ -2225,6 +2236,9 @@ impl MemExecutor {
             implicit_txn = Some(txn_record.txn_id);
         }
 
+        if implicit_txn.is_none() && !is_txn_control && !is_session_statement(&plan) {
+            self.begin_statement_snapshot(&ctx.session_id)?;
+        }
         // A runtime evaluation error anywhere in the statement fails it before
         // the implicit transaction can commit.
         let _env = session_env::install(self.session_env(ctx));
@@ -2400,9 +2414,19 @@ impl Executor for MemExecutor {
         self.notices.lock().remove(session_id).unwrap_or_default()
     }
 
-    fn start_session(&self, session_id: &str, settings: &[(String, String)]) {
+    fn start_session(&self, session_id: &str, settings: &[(String, String)]) -> Result<()> {
         let mut resets = HashMap::new();
         for (name, value) in settings {
+            if name.eq_ignore_ascii_case("default_transaction_isolation")
+                || name.eq_ignore_ascii_case("transaction_isolation")
+            {
+                session_vars::check_isolation(value).map_err(|e| anyhow::anyhow!(e))?;
+                resets.insert(
+                    "default_transaction_isolation".into(),
+                    value.to_ascii_lowercase(),
+                );
+                continue;
+            }
             if let Ok(session_vars::SetAction::Set(value)) = session_vars::set_action(name, value) {
                 resets.insert(name.to_ascii_lowercase(), value);
             }
@@ -2415,6 +2439,7 @@ impl Executor for MemExecutor {
         self.session_resets
             .write()
             .insert(session_id.to_string(), resets);
+        Ok(())
     }
 
     fn take_parameter_changes(&self, session_id: &str) -> Vec<(String, String)> {

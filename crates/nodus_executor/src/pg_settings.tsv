@@ -77,7 +77,7 @@ default_tablespace			user	string	Client Connection Defaults / Statement Behavior
 default_text_search_config	pg_catalog.english	pg_catalog.english	user	string	Client Connection Defaults / Locale and Formatting	Sets default text search configuration.					pg_catalog.simple
 default_toast_compression	pglz	pglz	user	enum	Client Connection Defaults / Statement Behavior	Sets the default compression method for compressible values.				{pglz,lz4}	pglz
 default_transaction_deferrable	off	off	user	bool	Client Connection Defaults / Statement Behavior	Sets the default deferrable status of new transactions.					off
-default_transaction_isolation	read committed	read committed	user	enum	Client Connection Defaults / Statement Behavior	Sets the transaction isolation level of each new transaction.				{serializable,"repeatable read","read committed","read uncommitted"}	read committed
+default_transaction_isolation	read committed	read committed	user	enum	Client Connection Defaults / Statement Behavior	Sets the transaction isolation level of each new transaction.				{"repeatable read","read committed","read uncommitted"}	read committed
 default_transaction_read_only	off	off	user	bool	Client Connection Defaults / Statement Behavior	Sets the default read-only status of new transactions.					off
 dynamic_library_path	$libdir	$libdir	superuser	string	Client Connection Defaults / Other Defaults	Sets the path for dynamically loadable modules.					$libdir
 dynamic_shared_memory_type	posix	posix	postmaster	enum	Resource Usage / Memory	Selects the dynamic shared memory implementation used.				{posix,sysv,mmap}	posix
@@ -349,7 +349,7 @@ track_io_timing	off	off	superuser	bool	Statistics / Cumulative Query and Index S
 track_wal_io_timing	off	off	superuser	bool	Statistics / Cumulative Query and Index Statistics	Collects timing statistics for WAL I/O activity.					off
 transaction_buffers	256kB	32	postmaster	integer	Resource Usage / Memory	Sets the size of the dedicated buffer pool used for the transaction status cache.	8kB	0	131072		0
 transaction_deferrable	off	off	user	bool	Client Connection Defaults / Statement Behavior	Whether to defer a read-only serializable transaction until it can be executed with no possible serialization failures.					off
-transaction_isolation	read committed	read committed	user	enum	Client Connection Defaults / Statement Behavior	Sets the current transaction's isolation level.				{serializable,"repeatable read","read committed","read uncommitted"}	read committed
+transaction_isolation	read committed	read committed	user	enum	Client Connection Defaults / Statement Behavior	Sets the current transaction's isolation level.				{"repeatable read","read committed","read uncommitted"}	read committed
 transaction_read_only	off	off	user	bool	Client Connection Defaults / Statement Behavior	Sets the current transaction's read-only status.					off
 transaction_timeout	0	0	user	integer	Client Connection Defaults / Statement Behavior	Sets the maximum allowed duration of any transaction within a session (not a prepared transaction).	ms	0	2147483647		0
 transform_null_equals	off	off	user	bool	Version and Platform Compatibility / Other Platforms and Clients	Treats "expr=NULL" as "expr IS NULL".					off

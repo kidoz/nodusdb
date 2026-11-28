@@ -125,7 +125,14 @@ const RESERVATION_WINDOW: Timestamp = 1_000_000;
 pub const MAX_OBSERVED_CLOCK_SKEW_US: Timestamp = 500_000;
 
 pub trait TxnManager: Send + Sync {
-    fn begin_txn(&self) -> Result<TxnRecord>;
+    fn begin_txn(&self) -> Result<TxnRecord> {
+        self.begin_txn_at(u64::MAX)
+    }
+    /// Issue the initial snapshot and register its GC and conflict-check pin
+    /// before releasing the records lock. A storage publication may bound it.
+    fn begin_txn_at(&self, upper_bound: Timestamp) -> Result<TxnRecord>;
+    /// Move the snapshot, GC pin and conflict-check boundary together.
+    fn refresh_snapshot(&self, txn_id: TxnId, upper_bound: Timestamp) -> Result<Timestamp>;
     /// Tracks a write intent to enable OCC (Optimistic Concurrency Control) conflict detection.
     fn track_write(&self, txn_id: TxnId, key: Vec<u8>) -> Result<()>;
     /// Commits the transaction if no concurrent writes conflict.
@@ -204,8 +211,14 @@ impl ClockState {
     }
 }
 
+struct ManagedTxn {
+    record: TxnRecord,
+    /// Snapshot used for each write in record.write_set, in the same order.
+    write_snapshots: Vec<Timestamp>,
+}
+
 pub struct MemTxnManager {
-    records: RwLock<HashMap<TxnId, TxnRecord>>,
+    records: RwLock<HashMap<TxnId, ManagedTxn>>,
     clock: RwLock<ClockState>,
     persistence: Option<std::sync::Arc<dyn TimestampStore>>,
 }
@@ -249,7 +262,7 @@ impl MemTxnManager {
     /// the oldest still-open `read_ts` (and ≤ every future `read_ts`, since the
     /// clock only advances), it can never conflict again. Aborted records never
     /// participate in the check at all.
-    fn reap_finished(records: &mut HashMap<TxnId, TxnRecord>) {
+    fn reap_finished(records: &mut HashMap<TxnId, ManagedTxn>) {
         let is_open = |s: TxnState| {
             matches!(
                 s,
@@ -258,15 +271,20 @@ impl MemTxnManager {
         };
         let watermark = records
             .values()
-            .filter(|r| is_open(r.state))
-            .map(|r| r.read_ts)
+            .filter(|r| is_open(r.record.state))
+            .map(|r| {
+                r.write_snapshots
+                    .first()
+                    .copied()
+                    .unwrap_or(r.record.read_ts)
+            })
             .min();
-        records.retain(|_, r| match r.state {
+        records.retain(|_, r| match r.record.state {
             s if is_open(s) => true,
             TxnState::Aborted => false,
             // With no open readers, no future committer can have a read_ts below
             // any existing commit_ts, so every committed record is reapable.
-            TxnState::Committed => match (watermark, r.commit_ts) {
+            TxnState::Committed => match (watermark, r.record.commit_ts) {
                 (Some(w), Some(c)) => c >= w,
                 _ => false,
             },
@@ -297,12 +315,13 @@ impl Default for MemTxnManager {
 }
 
 impl TxnManager for MemTxnManager {
-    fn begin_txn(&self) -> Result<TxnRecord> {
+    fn begin_txn_at(&self, upper_bound: Timestamp) -> Result<TxnRecord> {
         // A read timestamp is a snapshot, never written as a durable version, so
         // it needs no reservation — only commit timestamps must survive restart.
+        let mut guard = self.records.write().unwrap();
         let read_ts = {
             let mut clock = self.clock.write().unwrap();
-            clock.hlc.tick()
+            clock.hlc.tick().min(upper_bound)
         };
 
         let txn_id = TxnId::new();
@@ -313,16 +332,31 @@ impl TxnManager for MemTxnManager {
             commit_ts: None,
             write_set: Vec::new(),
         };
-
-        let mut guard = self.records.write().unwrap();
-        guard.insert(txn_id, record.clone());
+        guard.insert(
+            txn_id,
+            ManagedTxn {
+                record: record.clone(),
+                write_snapshots: Vec::new(),
+            },
+        );
         Ok(record)
+    }
+
+    fn refresh_snapshot(&self, txn_id: TxnId, upper_bound: Timestamp) -> Result<Timestamp> {
+        let mut records = self.records.write().unwrap();
+        let record = records
+            .get_mut(&txn_id)
+            .filter(|r| matches!(r.record.state, TxnState::Pending | TxnState::Writing))
+            .ok_or_else(|| anyhow::anyhow!("Transaction {} is not active", txn_id.0))?;
+        record.record.read_ts = self.clock.write().unwrap().hlc.tick().min(upper_bound);
+        Ok(record.record.read_ts)
     }
 
     fn track_write(&self, txn_id: TxnId, key: Vec<u8>) -> Result<()> {
         let mut guard = self.records.write().unwrap();
         if let Some(record) = guard.get_mut(&txn_id) {
-            record.write_set.push(key);
+            record.record.write_set.push(key);
+            record.write_snapshots.push(record.record.read_ts);
             Ok(())
         } else {
             anyhow::bail!("Transaction {} not found", txn_id.0);
@@ -335,30 +369,31 @@ impl TxnManager for MemTxnManager {
         let record = guard
             .get(&txn_id)
             .ok_or_else(|| anyhow::anyhow!("Transaction {} not found", txn_id.0))?;
-        if record.state != TxnState::Pending && record.state != TxnState::Writing {
-            anyhow::bail!("Cannot commit transaction in state {:?}", record.state);
+        if record.record.state != TxnState::Pending && record.record.state != TxnState::Writing {
+            anyhow::bail!(
+                "Cannot commit transaction in state {:?}",
+                record.record.state
+            );
         }
-        let read_ts = record.read_ts;
-        let write_set = record.write_set.clone();
-
-        // Snapshot Isolation (OCC) Conflict Check:
-        // Has any transaction committed since `read_ts` written to keys in our `write_set`?
-        for other in guard.values() {
-            if other.txn_id == txn_id || other.state != TxnState::Committed {
-                continue;
-            }
-            if let Some(other_commit_ts) = other.commit_ts
-                && other_commit_ts > read_ts
-            {
-                // Check intersection
-                for key in &write_set {
-                    if other.write_set.contains(key) {
-                        // Conflict detected — the txn is aborted; drop its record.
-                        guard.remove(&txn_id);
-                        anyhow::bail!("Write-write conflict detected on key. Transaction aborted.");
-                    }
-                }
-            }
+        // Each write must still be based on the version its statement saw.
+        // Later READ COMMITTED statements may advance the reader's GC pin, but
+        // cannot erase an earlier write's conflict with a concurrent commit.
+        let conflict = guard.values().any(|other| {
+            other.record.state == TxnState::Committed
+                && other.record.commit_ts.is_some_and(|committed| {
+                    record
+                        .record
+                        .write_set
+                        .iter()
+                        .zip(&record.write_snapshots)
+                        .any(|(key, snapshot)| {
+                            committed > *snapshot && other.record.write_set.contains(key)
+                        })
+                })
+        });
+        if conflict {
+            guard.remove(&txn_id);
+            anyhow::bail!("Write-write conflict detected on key. Transaction aborted.");
         }
 
         // Issue the commit timestamp and ensure it is durably reserved before it
@@ -373,8 +408,8 @@ impl TxnManager for MemTxnManager {
         };
 
         let record_mut = guard.get_mut(&txn_id).unwrap();
-        record_mut.state = TxnState::Committed;
-        record_mut.commit_ts = Some(commit_ts);
+        record_mut.record.state = TxnState::Committed;
+        record_mut.record.commit_ts = Some(commit_ts);
         // Bound the records map: reclaim finished transactions that can no longer
         // be a conflict source now that this commit advanced the timeline.
         Self::reap_finished(&mut guard);
@@ -384,7 +419,7 @@ impl TxnManager for MemTxnManager {
     fn abort_txn(&self, txn_id: TxnId) -> Result<()> {
         let mut guard = self.records.write().unwrap();
         match guard.get(&txn_id) {
-            Some(record) if record.state == TxnState::Committed => {
+            Some(record) if record.record.state == TxnState::Committed => {
                 anyhow::bail!("Cannot abort already committed transaction");
             }
             Some(_) => {
@@ -403,11 +438,11 @@ impl TxnManager for MemTxnManager {
             .values()
             .filter(|r| {
                 matches!(
-                    r.state,
+                    r.record.state,
                     TxnState::Pending | TxnState::Writing | TxnState::Prepared
                 )
             })
-            .map(|r| r.read_ts)
+            .map(|r| r.record.read_ts)
             .min();
         // Keep everything an active reader could still see; with no active txns,
         // the current clock lets GC reclaim all superseded versions.
@@ -454,6 +489,24 @@ mod tests {
 
         // Aborting already committed should fail
         assert!(manager.abort_txn(txn.txn_id).is_err());
+    }
+
+    #[test]
+    fn refresh_moves_gc_pin_and_preserves_earlier_write_conflicts() {
+        let manager = MemTxnManager::new();
+        let tx = manager.begin_txn().unwrap();
+        let rival = manager.begin_txn().unwrap();
+        manager.track_write(rival.txn_id, vec![1]).unwrap();
+        let rival_commit = manager.commit_txn(rival.txn_id).unwrap();
+        manager.track_write(tx.txn_id, vec![1]).unwrap();
+        assert_eq!(manager.gc_watermark(), tx.read_ts);
+        let refreshed = manager.refresh_snapshot(tx.txn_id, u64::MAX).unwrap();
+        assert!(refreshed > rival_commit);
+        assert_eq!(manager.gc_watermark(), refreshed);
+        // A further commit runs record reclamation after the reader advanced.
+        let other = manager.begin_txn().unwrap();
+        manager.commit_txn(other.txn_id).unwrap();
+        assert!(manager.commit_txn(tx.txn_id).is_err());
     }
 
     #[test]

@@ -187,7 +187,10 @@ async fn sql_scans_cover_three_shards_and_fail_when_one_is_unavailable() {
 
     // One read timestamp survives an intervening committed cross-shard update.
     let writer = connect(&server).await;
-    client.batch_execute("BEGIN").await.unwrap();
+    client
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
     assert_eq!(
         ids(&client, "SELECT id FROM scan_rows WHERE n < 10 ORDER BY id")
             .await

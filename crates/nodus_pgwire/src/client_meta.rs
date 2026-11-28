@@ -97,9 +97,9 @@ pub(crate) fn mark_execution_failed<C: ClientInfo>(
 pub(crate) fn ensure_session_started<C: ClientInfo>(
     client: &mut C,
     executor: &dyn nodus_executor::Executor,
-) {
+) -> pgwire::error::PgWireResult<()> {
     if client.metadata().contains_key(METADATA_SESSION_STARTED) {
-        return;
+        return Ok(());
     }
     let settings: Vec<(String, String)> = client
         .metadata()
@@ -113,10 +113,13 @@ pub(crate) fn ensure_session_started<C: ClientInfo>(
         })
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    executor.start_session(&session_id_from_client(client), &settings);
+    executor
+        .start_session(&session_id_from_client(client), &settings)
+        .map_err(|error| crate::wire_format::user_error("ERROR", "22023", error.to_string()))?;
     client
         .metadata_mut()
         .insert(METADATA_SESSION_STARTED.to_owned(), "1".to_owned());
+    Ok(())
 }
 
 pub(crate) fn described_statement_key(statement: &str) -> String {

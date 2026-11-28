@@ -68,16 +68,14 @@ SELECT count(*) FROM tm;
 ----
 2
 
-statement ok
+statement error SERIALIZABLE isolation is not supported
 BEGIN ISOLATION LEVEL SERIALIZABLE;
 
-query T
-SHOW transaction_isolation;
-----
-serializable
+statement error SERIALIZABLE isolation is not supported
+SET default_transaction_isolation = 'serializable';
 
-statement ok
-COMMIT;
+statement error SERIALIZABLE isolation is not supported
+SELECT set_config('default_transaction_isolation', 'serializable', false);
 
 statement ok
 BEGIN;
@@ -154,13 +152,16 @@ INSERT INTO tm VALUES (3, 'c');
 statement ok
 SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;
 
-statement ok
+statement error SERIALIZABLE isolation is not supported
 SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+
+statement ok
+SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ;
 
 query T
 SHOW default_transaction_isolation;
 ----
-serializable
+repeatable read
 
 statement ok
 BEGIN;
@@ -168,7 +169,7 @@ BEGIN;
 query T
 SHOW transaction_isolation;
 ----
-serializable
+repeatable read
 
 statement ok
 COMMIT;

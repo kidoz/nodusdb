@@ -50,22 +50,34 @@ LOCK TABLE sf;
 statement ok
 BEGIN;
 
-statement ok
+statement error LOCK TABLE is not supported
 LOCK TABLE sf IN ACCESS EXCLUSIVE MODE;
 
 statement ok
-LOCK sf IN SHARE MODE;
-
-statement ok
-LOCK TABLE sf, sf IN ROW EXCLUSIVE MODE NOWAIT;
-
-statement ok
-COMMIT;
+ROLLBACK;
 
 statement ok
 BEGIN;
 
-statement error
+statement error LOCK TABLE is not supported
+LOCK sf IN SHARE MODE;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement error LOCK TABLE is not supported
+LOCK TABLE sf, sf IN ROW EXCLUSIVE MODE NOWAIT;
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement error LOCK TABLE is not supported
 LOCK TABLE nosuch;
 
 statement ok

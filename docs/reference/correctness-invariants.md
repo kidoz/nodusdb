@@ -13,6 +13,10 @@ them by name; the reasoning behind several of them lives in the
 | Versions outlive their readers | MVCC versions are reclaimed only below the garbage-collection watermark. |
 | Reads fail rather than lie | An unreadable source — a missing SSTable, an unavailable shard replica — fails the read instead of silently returning a shorter result. |
 
+SQL transactions default to `READ COMMITTED`. Each statement reads one MVCC snapshot and sees its own transaction’s pending writes. `READ UNCOMMITTED` uses the same snapshots. `REPEATABLE READ` keeps the snapshot taken by the first query or data-changing statement through the end of the transaction. A write conflict can return SQLSTATE `40001` at the write or at commit.
+
+Requesting `SERIALIZABLE` isolation or issuing `LOCK TABLE` inside a transaction returns SQLSTATE `0A000`. Applications can use that code to detect these unsupported operations.
+
 ## Backup and recovery
 
 | Invariant | Meaning |

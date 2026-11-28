@@ -82,7 +82,18 @@ fn read_only_transactions_refuse_writes() {
 #[test]
 fn settings_follow_their_transaction() {
     let (exec, sql) = sessions();
-    exec.start_session("a", &[("application_name".into(), "psql".into())]);
+    assert!(
+        exec.start_session(
+            "a",
+            &[(
+                "default_transaction_isolation".into(),
+                "serializable".into()
+            )]
+        )
+        .is_err()
+    );
+    exec.start_session("a", &[("application_name".into(), "psql".into())])
+        .unwrap();
     let show = |name: &str| rows(&sql("a", &format!("SHOW {name}")).unwrap());
     sql("a", "BEGIN").unwrap();
     sql("a", "SET work_mem = '2MB'").unwrap();

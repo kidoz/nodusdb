@@ -144,6 +144,26 @@ pub(crate) enum SetAction {
     Reset,
 }
 
+/// SQLSTATE and diagnostic for an unsupported or unknown isolation level.
+pub fn validate_transaction_isolation(level: &str) -> Result<(), (&'static str, String)> {
+    match level.to_ascii_lowercase().as_str() {
+        "read uncommitted" | "read committed" | "repeatable read" => Ok(()),
+        "serializable" => Err(("0A000", "SERIALIZABLE isolation is not supported".into())),
+        _ => Err((
+            "22023",
+            format!("invalid transaction isolation level: {level}"),
+        )),
+    }
+}
+
+pub(crate) fn check_isolation(level: &str) -> Result<(), String> {
+    validate_transaction_isolation(level).map_err(|(code, message)| {
+        crate::error_fields::DbError::new(message)
+            .code(code)
+            .into_text()
+    })
+}
+
 /// Checks `SET name = raw` as PostgreSQL does and gives the value the
 /// setting keeps: an unknown name, a setting that cannot change in a
 /// session, and a value of the wrong kind are errors. A name with a dot is
@@ -155,6 +175,13 @@ pub(crate) fn set_action(name: &str, raw: &str) -> Result<SetAction, String> {
         || (key == "timezone" && value.eq_ignore_ascii_case("local"))
     {
         return Ok(SetAction::Reset);
+    }
+    if matches!(
+        key.as_str(),
+        "default_transaction_isolation" | "transaction_isolation"
+    ) {
+        check_isolation(&value)?;
+        return Ok(SetAction::Set(value.to_ascii_lowercase()));
     }
     if key.contains('.') {
         return Ok(SetAction::Set(value));

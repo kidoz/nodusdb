@@ -211,7 +211,7 @@ impl SimpleQueryHandler for NodusQueryHandler {
         let ctx = self.execution_context(client, session_id.clone(), principal_id);
 
         let query_str = query;
-        ensure_session_started(client, self.executor.as_ref());
+        ensure_session_started(client, self.executor.as_ref())?;
         // Parse SQL and translate every statement in a simple-query batch.
         // Drivers such as Npgsql issue startup metadata batches and expect one
         // protocol result for each statement before ReadyForQuery.
@@ -423,7 +423,7 @@ impl NodusQueryHandler {
             slow_log: &self.slow_log,
         };
 
-        ensure_session_started(client, self.executor.as_ref());
+        ensure_session_started(client, self.executor.as_ref())?;
 
         let principal_id = principal_id_from_client(client);
         let ctx = self.execution_context(client, session_id.clone(), principal_id);

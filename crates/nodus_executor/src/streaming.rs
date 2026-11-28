@@ -156,6 +156,28 @@ impl MemExecutor {
             return Ok(None);
         }
 
+        // Establish a consistent read snapshot. An autocommit scan has no active
+        // transaction, so `read_ts` would be `u64::MAX` ("read the latest version
+        // of each key as the scan progresses") — not a snapshot. Open a short
+        // implicit read transaction for the scan's duration so it sees one fixed
+        // snapshot, exactly as `execute_logical` does for the buffered path. (It
+        // also registers the read with the GC watermark for its lifetime.)
+        let has_active_txn = self.active_txns.read().contains_key(&ctx.session_id);
+        let implicit = if has_active_txn {
+            self.begin_statement_snapshot(&ctx.session_id)?;
+            None
+        } else {
+            Some(self.begin_sql_txn()?)
+        };
+        let _read_txn = ImplicitReadTxn {
+            txn: &self.txn,
+            id: implicit.as_ref().map(|rec| rec.txn_id),
+        };
+        let read_ts = match &implicit {
+            Some(rec) => rec.read_ts,
+            None => self.read_ts(&ctx.session_id),
+        };
+
         let tbl = self
             .catalog_reader
             .get_table(db_name, schema_name, table_only)?;
@@ -263,27 +285,6 @@ impl MemExecutor {
                 idx.push(i);
             }
             (cols, types, idx)
-        };
-
-        // Establish a consistent read snapshot. An autocommit scan has no active
-        // transaction, so `read_ts` would be `u64::MAX` ("read the latest version
-        // of each key as the scan progresses") — not a snapshot. Open a short
-        // implicit read transaction for the scan's duration so it sees one fixed
-        // snapshot, exactly as `execute_logical` does for the buffered path. (It
-        // also registers the read with the GC watermark for its lifetime.)
-        let has_active_txn = self.active_txns.read().contains_key(&ctx.session_id);
-        let implicit = if has_active_txn {
-            None
-        } else {
-            Some(self.txn.begin_txn()?)
-        };
-        let _read_txn = ImplicitReadTxn {
-            txn: &self.txn,
-            id: implicit.as_ref().map(|rec| rec.txn_id),
-        };
-        let read_ts = match &implicit {
-            Some(rec) => rec.read_ts,
-            None => self.read_ts(&ctx.session_id),
         };
 
         // Barrier before committing to the stream, so a failed linearizable read

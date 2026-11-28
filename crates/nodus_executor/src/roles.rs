@@ -248,6 +248,11 @@ impl MemExecutor {
             }
             AlterRoleAction::Rename { .. } => {}
             AlterRoleAction::SetSetting { name, value } => {
+                if name.eq_ignore_ascii_case("transaction_isolation")
+                    || name.eq_ignore_ascii_case("default_transaction_isolation")
+                {
+                    crate::session_vars::check_isolation(value).map_err(|e| anyhow::anyhow!(e))?;
+                }
                 match attributes
                     .settings
                     .iter_mut()

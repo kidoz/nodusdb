@@ -33,12 +33,52 @@ impl MemExecutor {
         txn
     }
 
+    pub(crate) fn begin_sql_txn(&self) -> Result<nodus_txn::TxnRecord> {
+        let _publication = self.snapshot_publication.write();
+        self.txn.begin_txn_at(self.catalog_snapshot_bound()?)
+    }
+
+    fn catalog_snapshot_bound(&self) -> Result<u64> {
+        Ok(u64::MAX)
+    }
+
+    /// A block takes its first snapshot at its first query. READ COMMITTED
+    /// (and its READ UNCOMMITTED alias) then advances it at each statement.
+    pub(crate) fn begin_statement_snapshot(&self, session_id: &str) -> Result<()> {
+        let _publication = self.snapshot_publication.write();
+        let refresh = self
+            .active_txns
+            .read()
+            .get(session_id)
+            .filter(|txn| !txn.queried || txn.isolation != "repeatable read")
+            .map(|txn| (txn.txn_id, txn.queried.then_some(txn.read_ts)));
+        if let Some((txn_id, previous)) = refresh {
+            let bound = self.catalog_snapshot_bound()?;
+            if previous.is_some_and(|ts| ts > bound) {
+                return Err(crate::error_fields::DbError::new(
+                    "concurrent schema change requires retrying the transaction",
+                )
+                .code("40001")
+                .into());
+            }
+            let ts = self.txn.refresh_snapshot(txn_id, bound)?;
+            if let Some(txn) = self.active_txns.write().get_mut(session_id) {
+                txn.read_ts = ts;
+                txn.queried = true;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn exec_begin(
         &self,
         ctx: &ExecutionContext,
         read_only: Option<bool>,
         isolation: Option<String>,
     ) -> Result<QueryOutput> {
+        if let Some(level) = &isolation {
+            crate::session_vars::check_isolation(level).map_err(|e| anyhow::anyhow!(e))?;
+        }
         if self
             .active_txns
             .read()
@@ -65,7 +105,7 @@ impl MemExecutor {
             }
             return Ok(QueryOutput::tag("BEGIN"));
         }
-        let txn_record = self.txn.begin_txn()?;
+        let txn_record = self.begin_sql_txn()?;
         let mut txn =
             self.new_active_txn(&ctx.session_id, txn_record.txn_id, txn_record.read_ts, true);
         txn.read_only = read_only.unwrap_or(txn.read_only);
@@ -94,7 +134,7 @@ impl MemExecutor {
         if self.active_txns.read().contains_key(&ctx.session_id) {
             return Ok(QueryOutput::tag("BEGIN"));
         }
-        let txn_record = self.txn.begin_txn()?;
+        let txn_record = self.begin_sql_txn()?;
         let mut txn = self.new_active_txn(
             &ctx.session_id,
             txn_record.txn_id,
@@ -443,8 +483,7 @@ impl MemExecutor {
         // transaction.
         self.restore_settings(ctx, txn.local_settings.clone());
         self.advisory.end_transaction(&ctx.session_id);
-        let commit_ts = self.commit_or_release(txn.txn_id)?;
-        self.commit_released_txn(txn.txn_id, commit_ts)?;
+        self.commit_sql_transaction(txn.txn_id, true)?;
         self.end_transaction_cursors(&ctx.session_id, txn.txn_id, true);
         self.end_transaction_large_objects(&ctx.session_id);
         self.deliver_notifications(&ctx.session_id, txn.pending_notifications.clone());
@@ -545,6 +584,17 @@ impl MemExecutor {
             .is_some_and(|t| t.explicit)
     }
 
+    /// A snapshot taken after a writer receives its commit timestamp must see
+    /// the published writes. Writers share the fence so storage can group them.
+    pub(crate) fn commit_sql_transaction(&self, txn_id: TxnId, writes: bool) -> Result<()> {
+        let _publication = self.snapshot_publication.read();
+        let commit_ts = self.commit_or_release(txn_id)?;
+        if writes {
+            self.commit_released_txn(txn_id, commit_ts)?;
+        }
+        Ok(())
+    }
+
     /// Runs the commit-time conflict check. A losing transaction is dropped by
     /// the manager, so its storage intents must be released here: left behind,
     /// they would block every later write to those keys.
@@ -620,6 +670,9 @@ impl MemExecutor {
         isolation: Option<String>,
         session: bool,
     ) -> Result<QueryOutput> {
+        if let Some(level) = &isolation {
+            crate::session_vars::check_isolation(level).map_err(|e| anyhow::anyhow!(e))?;
+        }
         if session {
             if let Some(read_only) = read_only {
                 let value = if read_only { "on" } else { "off" };
@@ -800,23 +853,19 @@ impl MemExecutor {
         Ok(QueryOutput::tag("RELEASE"))
     }
 
-    /// `LOCK TABLE`: NodusDB's transactions need no table locks, so it only
-    /// checks that it runs in a transaction block and the tables exist.
     pub(crate) fn exec_lock_table(
         &self,
         ctx: &ExecutionContext,
-        tables: Vec<String>,
+        _tables: Vec<String>,
     ) -> Result<QueryOutput> {
-        if !self.in_explicit_txn(&ctx.session_id) {
+        if !self.in_transaction_block(ctx) {
             anyhow::bail!("LOCK TABLE can only be used in transaction blocks");
         }
-        for table in &tables {
-            let (db, schema, name) = crate::planner::parse_object_name(table)?;
-            if self.catalog_reader.get_table(db, schema, name).is_err() {
-                anyhow::bail!("relation \"{name}\" does not exist");
-            }
-        }
-        Ok(QueryOutput::tag("LOCK TABLE"))
+        Err(
+            crate::error_fields::DbError::new("LOCK TABLE is not supported")
+                .code("0A000")
+                .into(),
+        )
     }
 
     /// `LISTEN channel`.
@@ -1039,7 +1088,18 @@ impl MemExecutor {
         // The transaction's own characteristics.
         match key.as_str() {
             "transaction_isolation" => {
-                let level = crate::session_vars::normalize_var_value(&value).to_ascii_lowercase();
+                let level = match crate::session_vars::set_action(&key, &value)
+                    .map_err(|e| anyhow::anyhow!(e))?
+                {
+                    crate::session_vars::SetAction::Set(level) => level,
+                    crate::session_vars::SetAction::Reset => self
+                        .session_vars
+                        .read()
+                        .get(&ctx.session_id)
+                        .and_then(|v| v.get("default_transaction_isolation"))
+                        .cloned()
+                        .unwrap_or_else(|| "read committed".into()),
+                };
                 return self.exec_set_transaction(ctx, None, Some(level), false);
             }
             "transaction_read_only" => {

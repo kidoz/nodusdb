@@ -1073,7 +1073,7 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
         }
 
         let query_str = raw_sql;
-        ensure_session_started(client, self.executor.as_ref());
+        ensure_session_started(client, self.executor.as_ref())?;
         let stmt = match nodus_sql::parse_sql(query_str) {
             Ok(mut stmts) if !stmts.is_empty() => stmts.remove(0),
             Ok(_) => return Ok(Response::Execution(Tag::new("OK"))),
