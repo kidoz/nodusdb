@@ -53,10 +53,11 @@ async fn sql_scans_cover_three_shards_and_fail_when_one_is_unavailable() {
     let server = TestServer::start().await.unwrap();
     let client = connect(&server).await;
     client
-        .batch_execute(
-            "CREATE TABLE scan_rows (id TEXT PRIMARY KEY, n INT, bucket TEXT); \
-        CREATE INDEX scan_bucket ON scan_rows (bucket)",
-        )
+        .batch_execute("CREATE TABLE scan_rows (id TEXT PRIMARY KEY, n INT, bucket TEXT)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("CREATE INDEX scan_bucket ON scan_rows (bucket)")
         .await
         .unwrap();
     let http = reqwest::Client::new();

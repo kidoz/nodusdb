@@ -41,6 +41,8 @@ impl RaftUpgradeCoordinator {
             || record.cluster_version >= upgrade::MAX_CLUSTER_VERSION
         {
             serde_json::Value::Null
+        } else if record.cluster_version >= upgrade::TXN_AUTHORITY_LEVEL {
+            upgrade::TRANSACTIONAL_DDL_TARGET.into()
         } else if record.cluster_version >= 4 {
             upgrade::TXN_AUTHORITY_TARGET.into()
         } else if record.cluster_version >= 3 {
@@ -54,6 +56,7 @@ impl RaftUpgradeCoordinator {
             "mvcc_snapshots": record.cluster_version >= 2,
             "migration_v3": record.cluster_version >= 3,
             "write_batching": record.cluster_version >= 4,
+            "transactional_ddl": record.cluster_version >= upgrade::TRANSACTIONAL_DDL_LEVEL,
             "transaction_authority": record.cluster_version >= upgrade::TXN_AUTHORITY_LEVEL,
         });
         value["member_admission"] =
@@ -74,6 +77,7 @@ impl RaftUpgradeCoordinator {
             2 => upgrade::MIGRATION_TARGET,
             3 => upgrade::WRITE_BATCH_TARGET,
             4 => upgrade::TXN_AUTHORITY_TARGET,
+            5 => upgrade::TRANSACTIONAL_DDL_TARGET,
             _ => "",
         };
         ensure!(
@@ -131,13 +135,22 @@ impl RaftUpgradeCoordinator {
                     if self.transport.scheme() != "https" {
                         report.txn_authority_version = None;
                     }
+                    self.manager.check_ddl_preflight(&mut report);
                     let kv = self.kv.clone();
                     report.ready_for_finalize =
                         tokio::task::spawn_blocking(move || upgrade::preflight(kv.as_ref()))
                             .await??;
                     report
                 } else {
-                    self.transport.probe(*id, addr, session, true).await?
+                    self.transport
+                        .probe_with_catalog_barrier(
+                            *id,
+                            addr,
+                            session,
+                            true,
+                            old.cluster_version == upgrade::TXN_AUTHORITY_LEVEL,
+                        )
+                        .await?
                 };
                 // Preserve the established authority command representation.
                 let mut report = report;

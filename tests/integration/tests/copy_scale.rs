@@ -27,6 +27,28 @@ async fn enable_write_batching(http_addr: std::net::SocketAddr) {
     assert_eq!(state["feature_gates"]["write_batching"], true);
 }
 
+/// This fixture has one writer. Only successful row/index intent proposals
+/// from the active COPY advance this counter.
+async fn applied_puts(server: &TestServer) -> u64 {
+    let metrics = reqwest::Client::new()
+        .get(format!("http://{}/metrics", server.http_addr))
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let sample = r#"nodus_raft_commands_total_total{command="put_intent",result="success"} "#;
+    metrics
+        .lines()
+        .find_map(|line| line.strip_prefix(sample))
+        .map(|value| value.parse().unwrap())
+        .unwrap_or(0)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn copy_in_loads_ten_thousand_rows() {
     let dir = tempfile::tempdir().unwrap();
@@ -65,11 +87,22 @@ async fn copy_in_loads_ten_thousand_rows() {
                 .unwrap(),
         );
         sink.as_mut().send(bytes::Bytes::from(rows)).await.unwrap();
-        let copied =
-            tokio::time::timeout(std::time::Duration::from_secs(60), sink.as_mut().finish())
-                .await
-                .expect("copy_in finish hangs")
-                .unwrap();
+        let mut applied = applied_puts(&server).await;
+        let pinned_sink = sink.as_mut();
+        let mut finish = std::pin::pin!(pinned_sink.finish());
+        let copied = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(60), &mut finish).await {
+                Ok(result) => break result.unwrap(),
+                Err(_) => {
+                    let next = applied_puts(&server).await;
+                    assert!(
+                        next > applied,
+                        "COPY round {round} stalled at {applied} applied intents"
+                    );
+                    applied = next;
+                }
+            }
+        };
         assert_eq!(copied, 2000);
     }
 

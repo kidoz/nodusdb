@@ -31,6 +31,7 @@ use openraft::{
 use serde::{Deserialize, Serialize};
 
 pub mod backup;
+mod catalog_apply;
 mod control_recovery;
 pub mod migration;
 pub mod network;
@@ -337,9 +338,33 @@ pub enum ShardCommand {
     TxnParticipantV1(txn_participant::CommandV1),
     /// Durable terminal replay progress; meta group only, finalized level 5.
     TxnResolutionV1(txn_resolution::CommandV1),
+    /// Legacy catalog operation carrying its proposal time. Only finalized
+    /// level-six clusters can emit it. A lagging replica must never timestamp
+    /// a historical admin mutation using the wall clock at replay.
+    CatalogMutationV6 {
+        timestamp: u64,
+        mutation: Box<ShardCommand>,
+    },
 }
 
 impl ShardCommand {
+    /// Commands that a level 5 reader cannot safely apply.
+    pub fn requires_catalog_reader(&self) -> bool {
+        matches!(
+            self,
+            Self::CatalogMutationV6 { .. }
+                | Self::TxnParticipantV1(txn_participant::CommandV1 {
+                    operation: txn_participant::OperationV1::CatalogTransfer(_)
+                        | txn_participant::OperationV1::ClearIntentV6 { .. },
+                    ..
+                })
+                | Self::TxnAuthorityV1(txn_authority::CommandV1 {
+                    operation: txn_authority::OperationV1::BeginCatalogAware { .. },
+                    ..
+                })
+        )
+    }
+
     /// Transaction protocol requiring finalized level 5 and peer mTLS.
     pub fn requires_txn_authority_protocol(&self) -> bool {
         matches!(
@@ -473,19 +498,6 @@ fn apply_kv_result(
             )))
             .into())
         }
-    }
-}
-
-/// Logs a catalog-apply failure. State-machine apply must be idempotent: log
-/// replay on restart and the non-idempotent bootstrap both re-issue create
-/// commands. A replay is expected only when the catalog already has the
-/// descriptor ID carried by the Raft command; duplicate names with different
-/// IDs remain real apply failures.
-fn log_create_apply_error(command: &str, err: &anyhow::Error, already_applied: bool) {
-    if already_applied {
-        tracing::debug!("{} already applied: {}", command, err);
-    } else {
-        tracing::error!("{} apply failed: {}", command, err);
     }
 }
 
@@ -1125,13 +1137,348 @@ impl NodusRaftStore {
         self
     }
 
+    #[allow(clippy::result_large_err)]
+    fn apply_with_catalog_projection(
+        &self,
+        sm: &StateMachine,
+        cmd: &ShardCommand,
+        log_id: LogId<u64>,
+    ) -> Result<ShardResponse, StorageError<u64>> {
+        let (Some(writer), Some(kv)) = (&sm.catalog_writer, &sm.kv) else {
+            return self.apply_command(sm, cmd, log_id);
+        };
+        let ShardCommand::TxnParticipantV1(txn_participant::CommandV1 {
+            txn_id,
+            operation: txn_participant::OperationV1::Resolve { decision },
+            ..
+        }) = cmd
+        else {
+            return self.apply_command(sm, cmd, log_id);
+        };
+        if !matches!(decision.phase, txn_authority::PhaseV1::Committed { .. })
+            || !kv
+                .pending_intent_keys(TxnId(*txn_id))
+                .iter()
+                .any(|key| key.as_ref() == nodus_storage_api::catalog::SQL_STATE_KEY)
+        {
+            return self.apply_command(sm, cmd, log_id);
+        }
+        let mut response = None;
+        writer
+            .publish_catalog_commit(&mut || {
+                let result = self.apply_command(sm, cmd, log_id)?;
+                let committed = result.success;
+                response = Some(result);
+                if !committed {
+                    return Ok(None);
+                }
+                let after = kv.get(nodus_storage_api::catalog::SQL_STATE_KEY, u64::MAX)?;
+                let bytes =
+                    after.ok_or_else(|| anyhow::anyhow!("committed catalog was deleted"))?;
+                Ok(Some(bytes.to_vec()))
+            })
+            .map_err(|e| {
+                StorageIOError::write_state_machine(AnyError::error(format!(
+                    "commit catalog projection: {e:#}"
+                )))
+            })?;
+        response.ok_or_else(|| {
+            StorageIOError::write_state_machine(AnyError::error(
+                "catalog commit callback did not run",
+            ))
+            .into()
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn apply_command(
+        &self,
+        sm: &StateMachine,
+        cmd: &ShardCommand,
+        log_id: LogId<u64>,
+    ) -> Result<ShardResponse, StorageError<u64>> {
+        tracing::debug!(command = cmd.metrics_kind(), "Raft applying command");
+        if catalog_apply::reject_untracked(sm, cmd).map_err(|e| {
+            StorageIOError::write_state_machine(AnyError::error(format!(
+                "catalog authority: {e:#}"
+            )))
+        })? {
+            return Ok(ShardResponse {
+                success: false,
+                error: Some("catalog intents require a tracked transaction".into()),
+            });
+        }
+        if let ShardCommand::TxnResolutionV1(command) = cmd {
+            let response = if self.snapshot_group != "shard-meta" {
+                ShardResponse {
+                    success: false,
+                    error: Some("resolution journal belongs to shard-meta".into()),
+                }
+            } else {
+                let kv = sm.kv.as_ref().ok_or_else(|| {
+                    StorageIOError::write_state_machine(AnyError::error(
+                        "resolution journal requires storage",
+                    ))
+                })?;
+                txn_resolution::apply(kv.as_ref(), command, log_id.index).map_err(|e| {
+                    StorageIOError::write_state_machine(AnyError::error(format!(
+                        "resolution journal apply: {e}"
+                    )))
+                })?
+            };
+
+            return Ok(response);
+        }
+        if let ShardCommand::TxnParticipantV1(command) = cmd {
+            // Set before any publication, including partial apply
+            // followed by a crash. False positives only cost reads.
+            self.tracked_participants.store(true, Ordering::Release);
+            let kv = sm.kv.as_ref().ok_or_else(|| {
+                StorageIOError::write_state_machine(AnyError::error(
+                    "participant protocol requires storage",
+                ))
+            })?;
+            let response =
+                txn_participant::apply(kv.as_ref(), &self.snapshot_group, command, log_id.index)
+                    .map_err(|e| {
+                        StorageIOError::write_state_machine(AnyError::error(format!(
+                            "participant protocol apply: {e}"
+                        )))
+                    })?;
+
+            return Ok(response);
+        }
+        if let ShardCommand::TxnAuthorityV1(command) = cmd {
+            let response = if self.snapshot_group != "shard-meta" {
+                ShardResponse {
+                    success: false,
+                    error: Some("transaction authority belongs to shard-meta".into()),
+                }
+            } else {
+                let kv = sm.kv.as_ref().ok_or_else(|| {
+                    StorageIOError::write_state_machine(AnyError::error(
+                        "transaction authority requires storage",
+                    ))
+                })?;
+                txn_authority::apply(kv.as_ref(), command, log_id.index).map_err(|e| {
+                    StorageIOError::write_state_machine(AnyError::error(format!(
+                        "transaction authority apply: {e}"
+                    )))
+                })?
+            };
+
+            return Ok(response);
+        }
+        if cmd.is_upgrade_command() {
+            let response = if let ShardCommand::UpgradeControlV1(command) = cmd {
+                let kv = sm.kv.as_ref().ok_or_else(|| {
+                    StorageIOError::write_state_machine(AnyError::error("upgrade requires storage"))
+                })?;
+                upgrade::apply(kv.as_ref(), sm, command, log_id.index).map_err(|e| {
+                    StorageIOError::write_state_machine(AnyError::error(format!(
+                        "upgrade apply: {e}"
+                    )))
+                })?
+            } else if let ShardCommand::UpgradeAdmissionV1(command) = cmd {
+                let kv = sm.kv.as_ref().ok_or_else(|| {
+                    StorageIOError::write_state_machine(AnyError::error(
+                        "admission requires storage",
+                    ))
+                })?;
+                upgrade::admission::apply(kv.as_ref(), sm, command, log_id.index).map_err(|e| {
+                    StorageIOError::write_state_machine(AnyError::error(format!(
+                        "admission apply: {e}"
+                    )))
+                })?
+            } else {
+                ShardResponse { success: false, error: Some("legacy upgrade reports are not capability evidence; use the verified upgrade service".into()) }
+            };
+
+            return Ok(response);
+        }
+        let reserved_upgrade_write = match cmd {
+            ShardCommand::PutIntent { key, .. }
+            | ShardCommand::DeleteIntent { key, .. }
+            | ShardCommand::IndexPutIntent { key, .. }
+            | ShardCommand::IndexDeleteIntent { key, .. } => key.starts_with(b"\x01upgrade/"),
+            _ => false,
+        };
+        if reserved_upgrade_write {
+            return Ok(ShardResponse {
+                success: false,
+                error: Some("reserved upgrade authority key".into()),
+            });
+        }
+        if let Some(kv) = &sm.kv {
+            if let Some(response) = txn_participant::reject_legacy(
+                kv.as_ref(),
+                cmd,
+                self.tracked_participants.load(Ordering::Acquire),
+            )
+            .map_err(|e| {
+                StorageIOError::write_state_machine(AnyError::error(format!(
+                    "participant legacy guard: {e}"
+                )))
+            })? {
+                return Ok(response);
+            }
+            if let Some(response) =
+                migration::apply(kv.as_ref(), cmd, log_id.index, sm.meta_store.as_ref()).map_err(
+                    |e| {
+                        StorageIOError::write_state_machine(AnyError::error(format!(
+                            "migration apply: {e}"
+                        )))
+                    },
+                )?
+            {
+                return Ok(response);
+            }
+        } else if cmd.requires_migration_protocol() {
+            return Err(StorageIOError::write_state_machine(AnyError::error(
+                "migration requires a storage engine",
+            ))
+            .into());
+        }
+        // Entry outcome: a `PrepareTxn` NO vote or a rejected intent write clears it.
+        let mut success = true;
+        let mut error = None;
+        if let Some(kv) = &sm.kv {
+            use bytes::Bytes;
+            use nodus_storage_api::TxnId;
+            use std::str::FromStr;
+
+            match cmd {
+                ShardCommand::PutIntent {
+                    txn_id, key, value, ..
+                } => {
+                    if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
+                        error = apply_kv_result(
+                            "PutIntent",
+                            txn_id,
+                            kv.write_intent(
+                                TxnId(tid),
+                                Bytes::from(key.clone()),
+                                Bytes::from(value.clone()),
+                            ),
+                        )?;
+                    }
+                }
+                ShardCommand::DeleteIntent { txn_id, key, .. } => {
+                    if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
+                        error = apply_kv_result(
+                            "DeleteIntent",
+                            txn_id,
+                            kv.delete_intent(TxnId(tid), Bytes::from(key.clone())),
+                        )?;
+                    }
+                }
+                ShardCommand::CommitTxn {
+                    txn_id, commit_ts, ..
+                } => {
+                    if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
+                        error = apply_kv_result(
+                            "CommitTxn",
+                            txn_id,
+                            kv.commit(TxnId(tid), *commit_ts),
+                        )?;
+                    }
+                }
+                ShardCommand::AbortTxn { txn_id, .. } => {
+                    if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
+                        // Recorded-ID cleanup was rejected above;
+                        // explicit owner rollback uses namespace mapping.
+                        error = apply_kv_result("AbortTxn", txn_id, kv.abort(TxnId(tid)))?;
+                    }
+                }
+                ShardCommand::PrepareTxn { txn_id, .. } => {
+                    // Real 2PC vote: this participant can commit only if
+                    // it still holds the transaction's intents. A
+                    // vanished intent (lost, aborted, or never
+                    // replicated here) is a NO vote, so the coordinator
+                    // aborts instead of driving a torn commit. Prepare
+                    // changes no state, so re-applying a retried prepare
+                    // re-checks and yields the same vote.
+                    if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
+                        if kv.pending_intent_keys(TxnId(tid)).is_empty() {
+                            success = false;
+                            tracing::warn!(
+                                "Raft prepare voted NO for txn {txn_id}: no live intents on this participant"
+                            );
+                        } else {
+                            tracing::debug!("Raft prepared txn {txn_id} for commit");
+                        }
+                    }
+                }
+                ShardCommand::IndexPutIntent {
+                    txn_id, key, value, ..
+                } => {
+                    if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
+                        error = apply_kv_result(
+                            "IndexPutIntent",
+                            txn_id,
+                            kv.write_intent(
+                                TxnId(tid),
+                                Bytes::from(key.clone()),
+                                Bytes::from(value.clone()),
+                            ),
+                        )?;
+                    }
+                }
+                ShardCommand::IndexDeleteIntent { txn_id, key, .. } => {
+                    if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
+                        error = apply_kv_result(
+                            "IndexDeleteIntent",
+                            txn_id,
+                            kv.delete_intent(TxnId(tid), Bytes::from(key.clone())),
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let meta_update = match cmd {
+            ShardCommand::UpdateShardMap(map) => Some(
+                sm.meta_store
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("shard map requires metadata storage"))
+                    .and_then(|store| store.update_shard_map(map.clone())),
+            ),
+            ShardCommand::UpdateShardPlacements(placements) => Some(
+                sm.meta_store
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("placements require metadata storage"))
+                    .and_then(|store| store.update_shard_placements(placements)),
+            ),
+            _ => None,
+        };
+        if let Some(result) = meta_update {
+            result.map_err(|e| {
+                StorageIOError::write_state_machine(AnyError::error(format!(
+                    "metadata apply: {e:#}"
+                )))
+            })?;
+        }
+        Ok(ShardResponse {
+            success: success && error.is_none(),
+            error,
+        })
+    }
+
     /// Persists the current applied-state pointer (durable when backed by a
     /// `KvEngine`; a no-op for the in-memory store). A durable-write failure is
     /// reported so the apply is not acknowledged against state a crash would lose.
     fn persist_applied(&self, sm: &StateMachine) -> Result<(), StorageError<u64>> {
+        self.persist_applied_at(sm, sm.last_applied_log)
+    }
+
+    fn persist_applied_at(
+        &self,
+        sm: &StateMachine,
+        last_applied: Option<LogId<u64>>,
+    ) -> Result<(), StorageError<u64>> {
         if let Some(meta) = &self.meta {
             meta.save_applied(&AppliedState {
-                last_applied: sm.last_applied_log,
+                last_applied,
                 last_membership: sm.last_membership.clone(),
                 last_purged: sm.last_purged,
             })
@@ -1555,377 +1902,25 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
         let entry_count = entries.len();
         let mut sm = self.state_machine.write().await;
         let mut res = Vec::with_capacity(entries.len());
+        let mut catalog_checkpoint = None;
         for entry in entries {
             match &entry.payload {
                 EntryPayload::Normal(cmd) => {
-                    tracing::debug!(command = cmd.metrics_kind(), "Raft applying command");
-                    if let ShardCommand::TxnResolutionV1(command) = cmd {
-                        let response = if self.snapshot_group != "shard-meta" {
-                            ShardResponse {
-                                success: false,
-                                error: Some("resolution journal belongs to shard-meta".into()),
-                            }
-                        } else {
-                            let kv = sm.kv.as_ref().ok_or_else(|| {
-                                StorageIOError::write_state_machine(AnyError::error(
-                                    "resolution journal requires storage",
-                                ))
-                            })?;
-                            txn_resolution::apply(kv.as_ref(), command, entry.log_id.index)
-                                .map_err(|e| {
-                                    StorageIOError::write_state_machine(AnyError::error(format!(
-                                        "resolution journal apply: {e}"
-                                    )))
-                                })?
-                        };
-                        sm.last_applied_log = Some(entry.log_id);
-                        res.push(response);
-                        continue;
-                    }
-                    if let ShardCommand::TxnParticipantV1(command) = cmd {
-                        // Set before any publication, including partial apply
-                        // followed by a crash. False positives only cost reads.
-                        self.tracked_participants.store(true, Ordering::Release);
-                        let kv = sm.kv.as_ref().ok_or_else(|| {
-                            StorageIOError::write_state_machine(AnyError::error(
-                                "participant protocol requires storage",
-                            ))
-                        })?;
-                        let response = txn_participant::apply(
-                            kv.as_ref(),
-                            &self.snapshot_group,
-                            command,
-                            entry.log_id.index,
-                        )
+                    if let Some(response) = catalog_apply::apply_classic(&sm, cmd, entry.log_id)
                         .map_err(|e| {
                             StorageIOError::write_state_machine(AnyError::error(format!(
-                                "participant protocol apply: {e}"
+                                "catalog apply: {e:#}"
                             )))
-                        })?;
-                        sm.last_applied_log = Some(entry.log_id);
+                        })?
+                    {
+                        // The catalog carries the identity of the most recent mutation.
+                        // Checkpoint it before another mutation can replace that identity.
+                        self.persist_applied_at(&sm, Some(entry.log_id))?;
+                        catalog_checkpoint = Some(entry.log_id);
                         res.push(response);
-                        continue;
+                    } else {
+                        res.push(self.apply_with_catalog_projection(&sm, cmd, entry.log_id)?);
                     }
-                    if let ShardCommand::TxnAuthorityV1(command) = cmd {
-                        let response = if self.snapshot_group != "shard-meta" {
-                            ShardResponse {
-                                success: false,
-                                error: Some("transaction authority belongs to shard-meta".into()),
-                            }
-                        } else {
-                            let kv = sm.kv.as_ref().ok_or_else(|| {
-                                StorageIOError::write_state_machine(AnyError::error(
-                                    "transaction authority requires storage",
-                                ))
-                            })?;
-                            txn_authority::apply(kv.as_ref(), command, entry.log_id.index).map_err(
-                                |e| {
-                                    StorageIOError::write_state_machine(AnyError::error(format!(
-                                        "transaction authority apply: {e}"
-                                    )))
-                                },
-                            )?
-                        };
-                        sm.last_applied_log = Some(entry.log_id);
-                        res.push(response);
-                        continue;
-                    }
-                    if cmd.is_upgrade_command() {
-                        let response = if let ShardCommand::UpgradeControlV1(command) = cmd {
-                            let kv = sm.kv.as_ref().ok_or_else(|| {
-                                StorageIOError::write_state_machine(AnyError::error(
-                                    "upgrade requires storage",
-                                ))
-                            })?;
-                            upgrade::apply(kv.as_ref(), &sm, command, entry.log_id.index).map_err(
-                                |e| {
-                                    StorageIOError::write_state_machine(AnyError::error(format!(
-                                        "upgrade apply: {e}"
-                                    )))
-                                },
-                            )?
-                        } else if let ShardCommand::UpgradeAdmissionV1(command) = cmd {
-                            let kv = sm.kv.as_ref().ok_or_else(|| {
-                                StorageIOError::write_state_machine(AnyError::error(
-                                    "admission requires storage",
-                                ))
-                            })?;
-                            upgrade::admission::apply(kv.as_ref(), &sm, command, entry.log_id.index)
-                                .map_err(|e| {
-                                    StorageIOError::write_state_machine(AnyError::error(format!(
-                                        "admission apply: {e}"
-                                    )))
-                                })?
-                        } else {
-                            ShardResponse { success: false, error: Some("legacy upgrade reports are not capability evidence; use the verified upgrade service".into()) }
-                        };
-                        sm.last_applied_log = Some(entry.log_id);
-                        res.push(response);
-                        continue;
-                    }
-                    let reserved_upgrade_write = match cmd {
-                        ShardCommand::PutIntent { key, .. }
-                        | ShardCommand::DeleteIntent { key, .. }
-                        | ShardCommand::IndexPutIntent { key, .. }
-                        | ShardCommand::IndexDeleteIntent { key, .. } => {
-                            key.starts_with(b"\x01upgrade/")
-                        }
-                        _ => false,
-                    };
-                    if reserved_upgrade_write {
-                        sm.last_applied_log = Some(entry.log_id);
-                        res.push(ShardResponse {
-                            success: false,
-                            error: Some("reserved upgrade authority key".into()),
-                        });
-                        continue;
-                    }
-                    if let Some(kv) = &sm.kv {
-                        if let Some(response) = txn_participant::reject_legacy(
-                            kv.as_ref(),
-                            cmd,
-                            self.tracked_participants.load(Ordering::Acquire),
-                        )
-                        .map_err(|e| {
-                            StorageIOError::write_state_machine(AnyError::error(format!(
-                                "participant legacy guard: {e}"
-                            )))
-                        })? {
-                            sm.last_applied_log = Some(entry.log_id);
-                            res.push(response);
-                            continue;
-                        }
-                        if let Some(response) = migration::apply(
-                            kv.as_ref(),
-                            cmd,
-                            entry.log_id.index,
-                            sm.meta_store.as_ref(),
-                        )
-                        .map_err(|e| {
-                            StorageIOError::write_state_machine(AnyError::error(format!(
-                                "migration apply: {e}"
-                            )))
-                        })? {
-                            sm.last_applied_log = Some(entry.log_id);
-                            res.push(response);
-                            continue;
-                        }
-                    } else if cmd.requires_migration_protocol() {
-                        return Err(StorageIOError::write_state_machine(AnyError::error(
-                            "migration requires a storage engine",
-                        ))
-                        .into());
-                    }
-                    // Entry outcome: a `PrepareTxn` NO vote or a rejected intent write clears it.
-                    let mut success = true;
-                    let mut error = None;
-                    if let Some(kv) = &sm.kv {
-                        use bytes::Bytes;
-                        use nodus_storage_api::TxnId;
-                        use std::str::FromStr;
-
-                        match cmd {
-                            ShardCommand::PutIntent {
-                                txn_id, key, value, ..
-                            } => {
-                                if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
-                                    error = apply_kv_result(
-                                        "PutIntent",
-                                        txn_id,
-                                        kv.write_intent(
-                                            TxnId(tid),
-                                            Bytes::from(key.clone()),
-                                            Bytes::from(value.clone()),
-                                        ),
-                                    )?;
-                                }
-                            }
-                            ShardCommand::DeleteIntent { txn_id, key, .. } => {
-                                if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
-                                    error = apply_kv_result(
-                                        "DeleteIntent",
-                                        txn_id,
-                                        kv.delete_intent(TxnId(tid), Bytes::from(key.clone())),
-                                    )?;
-                                }
-                            }
-                            ShardCommand::CommitTxn {
-                                txn_id, commit_ts, ..
-                            } => {
-                                if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
-                                    error = apply_kv_result(
-                                        "CommitTxn",
-                                        txn_id,
-                                        kv.commit(TxnId(tid), *commit_ts),
-                                    )?;
-                                }
-                            }
-                            ShardCommand::AbortTxn { txn_id, .. } => {
-                                if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
-                                    // Recorded-ID cleanup was rejected above;
-                                    // explicit owner rollback uses namespace mapping.
-                                    error =
-                                        apply_kv_result("AbortTxn", txn_id, kv.abort(TxnId(tid)))?;
-                                }
-                            }
-                            ShardCommand::PrepareTxn { txn_id, .. } => {
-                                // Real 2PC vote: this participant can commit only if
-                                // it still holds the transaction's intents. A
-                                // vanished intent (lost, aborted, or never
-                                // replicated here) is a NO vote, so the coordinator
-                                // aborts instead of driving a torn commit. Prepare
-                                // changes no state, so re-applying a retried prepare
-                                // re-checks and yields the same vote.
-                                if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
-                                    if kv.pending_intent_keys(TxnId(tid)).is_empty() {
-                                        success = false;
-                                        tracing::warn!(
-                                            "Raft prepare voted NO for txn {txn_id}: no live intents on this participant"
-                                        );
-                                    } else {
-                                        tracing::debug!("Raft prepared txn {txn_id} for commit");
-                                    }
-                                }
-                            }
-                            ShardCommand::IndexPutIntent {
-                                txn_id, key, value, ..
-                            } => {
-                                if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
-                                    error = apply_kv_result(
-                                        "IndexPutIntent",
-                                        txn_id,
-                                        kv.write_intent(
-                                            TxnId(tid),
-                                            Bytes::from(key.clone()),
-                                            Bytes::from(value.clone()),
-                                        ),
-                                    )?;
-                                }
-                            }
-                            ShardCommand::IndexDeleteIntent { txn_id, key, .. } => {
-                                if let Ok(tid) = uuid::Uuid::from_str(txn_id) {
-                                    error = apply_kv_result(
-                                        "IndexDeleteIntent",
-                                        txn_id,
-                                        kv.delete_intent(TxnId(tid), Bytes::from(key.clone())),
-                                    )?;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(catalog) = &sm.catalog_writer {
-                        let catalog_reader = sm.catalog_reader.as_ref();
-                        match cmd {
-                            ShardCommand::CreateDatabase(req) => {
-                                if let Err(e) = catalog.create_database(req.clone()) {
-                                    log_create_apply_error(
-                                        "CreateDatabase",
-                                        &e,
-                                        database_create_already_applied(catalog_reader, req),
-                                    );
-                                }
-                            }
-                            ShardCommand::CreateSchema(req) => {
-                                if let Err(e) = catalog.create_schema(req.clone()) {
-                                    log_create_apply_error(
-                                        "CreateSchema",
-                                        &e,
-                                        schema_create_already_applied(catalog_reader, req),
-                                    );
-                                }
-                            }
-                            ShardCommand::CreateTable(req) => {
-                                if let Err(e) = catalog.create_table(req.clone()) {
-                                    log_create_apply_error(
-                                        "CreateTable",
-                                        &e,
-                                        table_create_already_applied(catalog_reader, req),
-                                    );
-                                }
-                            }
-                            ShardCommand::DropTable(id) => {
-                                if let Err(e) = catalog.drop_table(*id) {
-                                    tracing::debug!("DropTable error: {}", e);
-                                }
-                            }
-                            ShardCommand::DropSchema(id) => {
-                                if let Err(e) = catalog.drop_schema(*id) {
-                                    tracing::debug!("DropSchema error: {}", e);
-                                }
-                            }
-                            ShardCommand::SetSchemaOwner { id, owner_role_id } => {
-                                if let Err(e) = catalog.set_schema_owner(*id, *owner_role_id) {
-                                    tracing::debug!("SetSchemaOwner error: {}", e);
-                                }
-                            }
-                            ShardCommand::GrantPrivileges(req) => {
-                                let _ = catalog.grant_privileges(req.clone());
-                            }
-                            ShardCommand::RevokePrivileges(req) => {
-                                let _ = catalog.revoke_privileges(req.clone());
-                            }
-                            ShardCommand::UpdateTableDescriptor(req) => {
-                                let _ = catalog.update_table_descriptor(req.clone());
-                            }
-                            ShardCommand::CreateRole(req) => {
-                                if let Err(e) = catalog.create_role(req.clone()) {
-                                    tracing::debug!("CreateRole error: {}", e);
-                                }
-                            }
-                            ShardCommand::GrantPrivilege(req) => {
-                                let _ = catalog.grant_privilege(req.clone());
-                            }
-                            ShardCommand::RevokePrivilege(req) => {
-                                let _ = catalog.revoke_privilege(req.clone());
-                            }
-                            ShardCommand::AddRoleMember(req) => {
-                                let _ = catalog.add_role_member(req.clone());
-                            }
-                            ShardCommand::RemoveRoleMember(req) => {
-                                let _ = catalog.remove_role_member(req.clone());
-                            }
-                            ShardCommand::UpdatePrincipal(req) => {
-                                let _ = catalog.update_principal(req.clone());
-                            }
-                            ShardCommand::DropPrincipal(id) => {
-                                let _ = catalog.drop_principal(*id);
-                            }
-                            ShardCommand::UpdateIndexState {
-                                table_id,
-                                index_id,
-                                state,
-                            } => {
-                                let _ =
-                                    catalog.update_index_state(*table_id, *index_id, state.clone());
-                            }
-                            ShardCommand::ImportCatalogSnapshot(snapshot) => {
-                                if let Err(e) = catalog.import_snapshot(snapshot.clone()) {
-                                    tracing::error!("ImportCatalogSnapshot apply failed: {e}");
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(meta_store) = &sm.meta_store {
-                        match cmd {
-                            ShardCommand::UpdateShardMap(map) => {
-                                if let Err(e) = meta_store.update_shard_map(map.clone()) {
-                                    tracing::error!("UpdateShardMap apply failed: {e}");
-                                }
-                            }
-                            ShardCommand::UpdateShardPlacements(placements) => {
-                                if let Err(e) = meta_store.update_shard_placements(placements) {
-                                    tracing::error!("UpdateShardPlacements apply failed: {e}");
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    res.push(ShardResponse {
-                        success: success && error.is_none(),
-                        error,
-                    });
                 }
                 EntryPayload::Membership(mem) => {
                     sm.last_membership = StoredMembership::new(Some(entry.log_id), mem.clone());
@@ -1945,7 +1940,9 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
         // restart resumes from here instead of re-applying the whole log. A
         // durable-write failure aborts the apply: openraft must not treat these
         // entries as applied when a crash would forget them.
-        self.persist_applied(&sm)?;
+        if catalog_checkpoint != sm.last_applied_log {
+            self.persist_applied(&sm)?;
+        }
         tracing::debug!(
             entries = entry_count,
             elapsed = ?started.elapsed(),
@@ -2239,6 +2236,145 @@ mod tests {
         let engine = Arc::new(FailingKv::default());
         let store = NodusRaftStore::with_kv(engine.clone()).unwrap();
         (store, engine)
+    }
+
+    #[tokio::test]
+    async fn reject_invalid_ddl_and_stop_before_failed_placement_save() {
+        let kv = Arc::new(FailingKv::default());
+        let cat = Arc::new(MemoryCatalog::new());
+        let dir = tempfile::tempdir().unwrap();
+        let meta = Arc::new(nodus_meta::PersistentMetaStore::new(kv.clone()));
+        let mut store =
+            NodusRaftStore::with_components(kv.clone(), cat.clone(), cat, meta, dir.path().into())
+                .unwrap();
+        let mut entry = blank_entry(1, 1);
+        entry.payload =
+            EntryPayload::Normal(ShardCommand::DropTable(nodus_catalog::TableId::new()));
+        let response = store
+            .apply_to_state_machine(&[entry])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(!response.success);
+        assert!(response.error.unwrap().contains("not found"));
+        let mut entry = blank_entry(1, 2);
+        entry.payload =
+            EntryPayload::Normal(ShardCommand::UpdateShardPlacements(Default::default()));
+        kv.fail_commits.store(true, Ordering::SeqCst);
+        let error = store
+            .apply_to_state_machine(std::slice::from_ref(&entry))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("metadata apply"));
+        assert_eq!(
+            store.last_applied_state().await.unwrap().0.unwrap().index,
+            1
+        );
+        kv.fail_commits.store(false, Ordering::SeqCst);
+        assert_eq!(
+            store
+                .meta
+                .as_ref()
+                .unwrap()
+                .load_applied()
+                .unwrap()
+                .last_applied
+                .unwrap()
+                .index,
+            1
+        );
+        assert!(store.apply_to_state_machine(&[entry]).await.unwrap()[0].success);
+    }
+
+    #[tokio::test]
+    async fn replay_after_catalog_or_pointer_failure_never_loses_or_duplicates_grants() {
+        use nodus_catalog::{
+            CatalogReader, CatalogStore, GrantId, GrantPrivilegeRequest, PrincipalId, ResourceRef,
+        };
+        #[derive(Default)]
+        struct DurableCatalog {
+            fail: AtomicBool,
+            bytes: std::sync::Mutex<Option<Vec<u8>>>,
+        }
+        impl CatalogStore for DurableCatalog {
+            fn load(&self) -> anyhow::Result<Option<Vec<u8>>> {
+                Ok(self.bytes.lock().unwrap().clone())
+            }
+            fn save(&self, bytes: &[u8]) -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    !self.fail.load(Ordering::SeqCst),
+                    "catalog device unavailable"
+                );
+                *self.bytes.lock().unwrap() = Some(bytes.to_vec());
+                Ok(())
+            }
+        }
+        let kv = Arc::new(FailingKv::default());
+        let durable = Arc::new(DurableCatalog::default());
+        let cat = Arc::new(MemoryCatalog::with_store(durable.clone()).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = NodusRaftStore::with_components(
+            kv.clone(),
+            cat.clone(),
+            cat.clone(),
+            Arc::new(nodus_meta::MemMetaStore::new()),
+            dir.path().to_owned(),
+        )
+        .unwrap();
+        let mut entry = blank_entry(1, 1);
+        entry.payload = EntryPayload::Normal(ShardCommand::GrantPrivilege(GrantPrivilegeRequest {
+            id: GrantId::new(),
+            principal_id: PrincipalId::new(),
+            resource: ResourceRef::System,
+            privilege: "ALL".into(),
+            grantable: false,
+            grantor: None,
+        }));
+        store.append_to_log(vec![entry.clone()]).await.unwrap();
+        durable.fail.store(true, Ordering::SeqCst);
+        assert!(
+            store
+                .apply_to_state_machine(std::slice::from_ref(&entry))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("catalog device unavailable")
+        );
+        assert!(cat.list_grants().unwrap().is_empty());
+        assert!(store.last_applied_state().await.unwrap().0.is_none());
+        durable.fail.store(false, Ordering::SeqCst);
+        kv.fail_commits.store(true, Ordering::SeqCst);
+        assert!(
+            store
+                .apply_to_state_machine(std::slice::from_ref(&entry))
+                .await
+                .is_err()
+        );
+        assert!(store.last_applied_state().await.unwrap().0.is_none());
+        drop(store);
+        kv.fail_commits.store(false, Ordering::SeqCst);
+        let cat = Arc::new(MemoryCatalog::with_store(durable).unwrap());
+        let mut reopened = NodusRaftStore::with_components(
+            kv,
+            cat.clone(),
+            cat.clone(),
+            Arc::new(nodus_meta::MemMetaStore::new()),
+            dir.path().to_owned(),
+        )
+        .unwrap();
+        assert!(reopened.apply_to_state_machine(&[entry]).await.unwrap()[0].success);
+        assert_eq!(cat.list_grants().unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .last_applied_state()
+                .await
+                .unwrap()
+                .0
+                .unwrap()
+                .index,
+            1
+        );
     }
 
     /// Recovery fails closed on a durable log-scan error: the store does not

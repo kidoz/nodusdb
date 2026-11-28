@@ -100,12 +100,26 @@ async fn run_record(client: &Client, record: &Record) -> Result<(), String> {
     }
 }
 
+/// Files exercising catalog writes inside transaction blocks run only after
+/// the disposable member finalizes the transactional DDL upgrade.
+async fn start_case_server(body: &str) -> Result<TestServer, String> {
+    if body
+        .lines()
+        .any(|line| line == "# requires: transactional-ddl-v6")
+    {
+        TestServer::start_with_transactional_ddl().await
+    } else {
+        TestServer::start().await
+    }
+    .map_err(|error| error.to_string())
+}
+
 async fn run_file(path: &Path) -> Result<(), String> {
     let body =
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let records = parse(&body).map_err(|e| format!("{}: parse error: {e}", path.display()))?;
 
-    let server = TestServer::start()
+    let server = start_case_server(&body)
         .await
         .map_err(|e| format!("{}: server start failed: {e}", path.display()))?;
     let client = connect(&server.pgwire_addr).await;
@@ -230,7 +244,7 @@ async fn bless_file(path: &Path) -> Result<bool, String> {
         std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let records = parse(&body).map_err(|e| format!("parse error: {e}"))?;
 
-    let server = TestServer::start()
+    let server = start_case_server(&body)
         .await
         .map_err(|e| format!("server start failed: {e}"))?;
     let client = connect(&server.pgwire_addr).await;

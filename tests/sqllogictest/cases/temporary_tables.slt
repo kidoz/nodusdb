@@ -1,3 +1,4 @@
+# requires: transactional-ddl-v6
 # Temporary tables belong to the session: found first, shadowing permanent ones, and emptied or dropped on commit.
 statement ok
 CREATE TABLE tt (id int PRIMARY KEY, v text);

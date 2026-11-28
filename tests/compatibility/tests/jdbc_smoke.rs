@@ -52,7 +52,9 @@ async fn test_java_jdbc_driver_matrix() {
     let jdbc_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("jdbc");
 
     for version in matrix_values("NODUS_PGJDBC_VERSIONS", DEFAULT_PGJDBC_VERSIONS) {
-        let server = TestServer::start().await.expect("server starts");
+        let server = TestServer::start_with_transactional_ddl()
+            .await
+            .expect("server starts");
         wait_for_server(&server).await;
 
         // Construct the standard pgjdbc URL.

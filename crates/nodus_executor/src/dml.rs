@@ -1111,7 +1111,7 @@ impl MemExecutor {
         }
         if restart_identity {
             for sequence in sequences {
-                self.sequences.restart(&sequence)?;
+                self.sequences.restart(&ctx.session_id, &sequence)?;
             }
         }
         // PostgreSQL's live and dead counts go with the rows.

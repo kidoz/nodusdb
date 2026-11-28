@@ -7,12 +7,12 @@ use crate::*;
 use anyhow::Result;
 
 /// A session's temporary relations.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TempRelations {
     /// The session's principal, which drops them when it ends.
     principal: Option<PrincipalId>,
     /// Tables with an `ON COMMIT` action (`DROP`, `DELETE ROWS`), by name.
-    on_commit: Vec<(String, String)>,
+    on_commit: Vec<(TableId, String)>,
 }
 
 /// A session's backend process id, as `pg_backend_pid()` reports it.
@@ -49,44 +49,69 @@ impl MemExecutor {
     }
 
     /// Notes a temporary table's `ON COMMIT` action.
-    pub(crate) fn note_on_commit(&self, ctx: &ExecutionContext, table: String, action: String) {
+    pub(crate) fn note_on_commit(
+        &self,
+        ctx: &ExecutionContext,
+        table: String,
+        action: String,
+    ) -> Result<()> {
+        let (db, schema, table) = parse_object_name(&table)?;
+        let id = self.catalog_reader.get_table(db, schema, table)?.id;
         self.temp_relations
             .lock()
             .entry(ctx.session_id.clone())
             .or_default()
             .on_commit
-            .push((table, action));
+            .push((id, action));
+        Ok(())
     }
 
-    /// After a commit: empties the session's `ON COMMIT DELETE ROWS` tables
-    /// and drops its `ON COMMIT DROP` ones.
-    pub(crate) fn after_commit(&self, ctx: &ExecutionContext) {
+    pub(crate) fn restore_temp(&self, session: &str, before: Option<TempRelations>) {
+        let mut all = self.temp_relations.lock();
+        match before {
+            Some(temp) => {
+                all.insert(session.to_owned(), temp);
+            }
+            None => {
+                all.remove(session);
+            }
+        }
+    }
+
+    /// Stage ON COMMIT actions before publishing catalog and row intents.
+    pub(crate) fn apply_on_commit(&self, ctx: &ExecutionContext) -> Result<()> {
         let actions = match self.temp_relations.lock().get_mut(&ctx.session_id) {
             Some(temp) if !temp.on_commit.is_empty() => std::mem::take(&mut temp.on_commit),
-            _ => return,
+            _ => return Ok(()),
         };
         let mut kept = Vec::new();
-        for (table, action) in actions {
+        let tables = self.catalog_reader.list_all_tables("default")?;
+        for (id, action) in actions {
+            let Some(desc) = tables.iter().find(|table| table.id == id) else {
+                continue;
+            };
+            let table = format!("{}.{}", self.schema_name_of(desc), desc.name);
             let plan = if action == "DROP" {
                 LogicalPlan::DropTable {
-                    names: vec![table.clone()],
+                    names: vec![table],
                     if_exists: true,
                     materialized: false,
                     cascade: true,
                 }
             } else {
-                kept.push((table.clone(), action));
+                kept.push((id, action));
                 LogicalPlan::Truncate {
                     tables: vec![table],
                     restart_identity: false,
                     cascade: false,
                 }
             };
-            let _ = self.execute_logical(ctx, plan);
+            self.execute_logical_inner(ctx, plan)?;
         }
         if let Some(temp) = self.temp_relations.lock().get_mut(&ctx.session_id) {
             temp.on_commit.extend(kept);
         }
+        Ok(())
     }
 
     /// Drops the session's temporary relations and schema (`DISCARD TEMP`,

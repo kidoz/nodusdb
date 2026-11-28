@@ -333,7 +333,8 @@ struct SessionValues {
 
 /// Sequence operations that scalar functions reach during a statement.
 pub(crate) struct SequenceStore {
-    catalog: Arc<dyn CatalogReader>,
+    catalog: Arc<crate::transaction_catalog::SessionCatalog>,
+    active: Arc<parking_lot::RwLock<HashMap<String, crate::ActiveTxn>>>,
     kv: Arc<dyn KvEngine>,
     txn: Arc<dyn TxnManager>,
     sessions: parking_lot::RwLock<HashMap<String, SessionValues>>,
@@ -341,12 +342,14 @@ pub(crate) struct SequenceStore {
 
 impl SequenceStore {
     pub(crate) fn new(
-        catalog: Arc<dyn CatalogReader>,
+        catalog: Arc<crate::transaction_catalog::SessionCatalog>,
+        active: Arc<parking_lot::RwLock<HashMap<String, crate::ActiveTxn>>>,
         kv: Arc<dyn KvEngine>,
         txn: Arc<dyn TxnManager>,
     ) -> Self {
         SequenceStore {
             catalog,
+            active,
             kv,
             txn,
             sessions: parking_lot::RwLock::new(HashMap::new()),
@@ -425,32 +428,34 @@ impl SequenceStore {
         }))
     }
 
-    /// Stores a new sequence's initial state, committed at once.
-    pub(crate) fn initialize(&self, tbl: &TableDescriptor, state: &SequenceState) -> Result<()> {
-        let record = self.txn.begin_txn()?;
-        let key = format!("{}:0", tbl.id);
-        let result = (|| -> Result<()> {
-            self.txn
-                .track_write(record.txn_id, key.as_bytes().to_vec())?;
-            self.kv.write_intent(
-                record.txn_id,
-                Bytes::from(key.clone()),
-                Bytes::from(serde_json::to_string(&state.to_row())?),
-            )?;
-            let commit_ts = self.txn.commit_txn(record.txn_id)?;
-            self.kv.commit(record.txn_id, commit_ts)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            self.release(record.txn_id);
-        }
-        result
+    fn write_state(&self, session: &str, key: String, state: &SequenceState) -> Result<()> {
+        self.catalog.register_write()?;
+        let record = self
+            .active
+            .read()
+            .get(session)
+            .map(|t| t.txn_id)
+            .ok_or_else(|| anyhow::anyhow!("sequence DDL requires an active transaction"))?;
+        let encoded = serde_json::to_string(&state.to_row())?;
+        self.txn.track_write(record, key.as_bytes().to_vec())?;
+        self.kv.write_intent(
+            record,
+            Bytes::from(key.clone()),
+            Bytes::from(encoded.clone()),
+        )?;
+        let mut active = self.active.write();
+        let txn = active
+            .get_mut(session)
+            .ok_or_else(|| anyhow::anyhow!("sequence transaction ended"))?;
+        txn.write_log.push(key.clone());
+        txn.overlay.insert(key, Some(encoded));
+        Ok(())
     }
 
     /// `nextval(name)`.
     pub(crate) fn nextval(&self, session: &str, name: &str) -> Result<i64> {
         let tbl = self.resolve(name)?;
-        let value = self.update(&tbl, |state| {
+        let value = self.update(session, &tbl, false, |state| {
             let next = state.next(name)?;
             Ok(SequenceState {
                 last_value: next,
@@ -474,7 +479,7 @@ impl SequenceStore {
         is_called: bool,
     ) -> Result<i64> {
         let tbl = self.resolve(name)?;
-        self.update(&tbl, |state| {
+        self.update(session, &tbl, false, |state| {
             if !(state.min..=state.max).contains(&value) {
                 bail!(
                     "setval: value {value} is out of bounds for sequence \"{name}\" ({}..{})",
@@ -499,9 +504,9 @@ impl SequenceStore {
 
     /// `ALTER SEQUENCE name options`: the options it does not set keep
     /// their values, and without `RESTART` so does the sequence's position.
-    pub(crate) fn alter(&self, name: &str, change: &SequenceChange) -> Result<()> {
+    pub(crate) fn alter(&self, session: &str, name: &str, change: &SequenceChange) -> Result<()> {
         let tbl = self.resolve(name)?;
-        self.update(&tbl, |state| {
+        self.update(session, &tbl, true, |state| {
             let type_range = |t: &str| match t {
                 "smallint" => (i16::MIN as i64, i16::MAX as i64),
                 "integer" => (i32::MIN as i64, i32::MAX as i64),
@@ -552,9 +557,9 @@ impl SequenceStore {
 
     /// Restarts a sequence at its start value (`TRUNCATE ... RESTART
     /// IDENTITY`).
-    pub(crate) fn restart(&self, name: &str) -> Result<()> {
+    pub(crate) fn restart(&self, session: &str, name: &str) -> Result<()> {
         let tbl = self.resolve(name)?;
-        self.update(&tbl, |state| {
+        self.update(session, &tbl, true, |state| {
             Ok(SequenceState {
                 last_value: state.start,
                 is_called: false,
@@ -592,9 +597,33 @@ impl SequenceStore {
     /// a transaction of its own, retrying if a concurrent caller won the race.
     fn update(
         &self,
+        session: &str,
         tbl: &TableDescriptor,
+        transactional: bool,
         change: impl Fn(&SequenceState) -> Result<SequenceState>,
     ) -> Result<SequenceState> {
+        let key = format!("{}:0", tbl.id);
+        let own = self
+            .active
+            .read()
+            .get(session)
+            .and_then(|txn| txn.overlay.get(&key).cloned())
+            .flatten();
+        if transactional || own.is_some() {
+            let bytes = match own {
+                Some(value) => Bytes::from(value),
+                None => {
+                    self.kv.read_barrier(key.as_bytes())?;
+                    self.kv
+                        .get(key.as_bytes(), u64::MAX)?
+                        .ok_or_else(|| anyhow::anyhow!("sequence has no state"))?
+                }
+            };
+            let row: Vec<Value> = serde_json::from_slice(&bytes)?;
+            let updated = change(&SequenceState::from_row(&row)?)?;
+            self.write_state(session, key, &updated)?;
+            return Ok(updated);
+        }
         let range = || KeyRange {
             start: Bytes::from(format!("{}:", tbl.id)),
             end: Bytes::from(format!("{};", tbl.id)),

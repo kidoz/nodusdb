@@ -38,7 +38,7 @@ const COMMIT_BATCH_WAIT: Duration = Duration::from_millis(1);
 const COMMIT_QUEUE_MAX: usize = 1024;
 
 /// Process-wide-per-router cap on concurrent in-flight router requests
-/// (`submit`, `submit_voting`, `read_barrier`, `repair_legacy`). Each in-flight
+/// (`submit`, `submit_voting`, `read_barrier`). Each in-flight
 /// request parks its caller's blocking-pool thread on `blocking_recv` for up to
 /// the full replicate retry budget (~5s for a group without a leader), so an
 /// unbounded number of stalled-group writes could exhaust Tokio's default
@@ -102,15 +102,8 @@ pub(crate) fn is_single_commit_fallback(error: &anyhow::Error) -> bool {
 enum RouterRequest {
     Write {
         shard_id: String,
-        cmd: ShardCommand,
+        cmd: Box<ShardCommand>,
         resp: oneshot::Sender<WriteResult>,
-    },
-    RepairLegacy {
-        shard_id: String,
-        txn: nodus_storage_api::TxnId,
-        key: bytes::Bytes,
-        replacement: nodus_storage_api::IntentReplacement,
-        resp: oneshot::Sender<Result<()>>,
     },
     Barrier {
         shard_id: String,
@@ -190,36 +183,16 @@ impl RaftRouter {
                 observe_router_queue(&dispatch_metrics, depth);
                 let shard_id = match &req {
                     RouterRequest::Write { shard_id, .. } => shard_id.clone(),
-                    RouterRequest::Barrier { shard_id, .. }
-                    | RouterRequest::RepairLegacy { shard_id, .. } => shard_id.clone(),
+                    RouterRequest::Barrier { shard_id, .. } => shard_id.clone(),
                 };
                 let raft = manager.get(&shard_id).await;
                 // Drive each request concurrently so independent submissions do
                 // not serialize behind one another.
                 match (raft, req) {
-                    (
-                        _,
-                        RouterRequest::RepairLegacy {
-                            txn,
-                            key,
-                            replacement,
-                            resp,
-                            ..
-                        },
-                    ) => {
-                        let manager = manager.clone();
-                        tokio::spawn(async move {
-                            let _ = resp.send(
-                                manager
-                                    .repair_legacy(&shard_id, txn, key, replacement)
-                                    .await,
-                            );
-                        });
-                    }
                     (Some(raft), RouterRequest::Write { cmd, resp, .. }) => {
                         let transport = transport.clone();
                         tokio::spawn(async move {
-                            let res = replicate(raft, &shard_id, cmd, &transport).await;
+                            let res = replicate(raft, &shard_id, *cmd, &transport).await;
                             let _ = resp.send(res);
                         });
                     }
@@ -376,27 +349,6 @@ impl RaftRouter {
         }
     }
 
-    pub(crate) fn repair_legacy(
-        &self,
-        shard_id: &str,
-        txn: nodus_storage_api::TxnId,
-        key: bytes::Bytes,
-        replacement: nodus_storage_api::IntentReplacement,
-    ) -> Result<()> {
-        let _permit = self.try_acquire_in_flight()?;
-        let (resp, rx) = oneshot::channel();
-        let depth = self.send_router_request(RouterRequest::RepairLegacy {
-            shard_id: shard_id.to_string(),
-            txn,
-            key,
-            replacement,
-            resp,
-        })?;
-        observe_router_queue(&self.metrics, depth);
-        rx.blocking_recv()
-            .map_err(|_| anyhow!("raft router dropped repair response"))?
-    }
-
     /// Replicate `cmd` to `shard_id` and block until it is applied on the leader.
     ///
     /// MUST be called from a blocking context (not a runtime worker thread): the
@@ -539,7 +491,7 @@ impl RaftRouter {
             let (resp_tx, resp_rx) = oneshot::channel();
             let depth = self.send_router_request(RouterRequest::Write {
                 shard_id: shard_id.to_string(),
-                cmd,
+                cmd: Box::new(cmd),
                 resp: resp_tx,
             })?;
             observe_router_queue(&self.metrics, depth);
@@ -788,7 +740,7 @@ async fn replicate(
                         &request_id,
                     )
                     .await
-                } else if cmd.requires_txn_authority_protocol() {
+                } else if cmd.requires_txn_authority_protocol() || cmd.requires_catalog_reader() {
                     forward_txn_protocol(
                         transport,
                         leader_id,
@@ -835,7 +787,16 @@ async fn forward_txn_protocol(
     let report = transport
         .probe(id, addr, uuid::Uuid::new_v4(), false)
         .await?;
-    nodus_raftstore::upgrade::require_txn_reader(&report)?;
+    nodus_raftstore::upgrade::require_reader_for_level(
+        &report,
+        transport
+            .consensus_level()?
+            .max(if cmd.requires_catalog_reader() {
+                nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL
+            } else {
+                nodus_raftstore::upgrade::TXN_AUTHORITY_LEVEL
+            }),
+    )?;
     transport.forward_write(addr, group, cmd, request_id).await
 }
 

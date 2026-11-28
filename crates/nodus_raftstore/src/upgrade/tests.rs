@@ -26,6 +26,7 @@ fn command(old: &RecordV1, operation: OperationV1) -> CommandV1 {
             .map(|id| {
                 let mut report = CapabilityV1::local(id, session);
                 report.ready_for_finalize = true;
+                report.catalog_transition_applied = catalog_upgrade_in_flight(old);
                 report
             })
             .collect(),
@@ -265,7 +266,31 @@ fn sequential_lifecycle_restarts_after_finalized_and_reaches_level_four() {
     )
     .unwrap();
     assert_eq!(five.cluster_version, TXN_AUTHORITY_LEVEL);
-    assert!(transition(&five, &command(&five, OperationV1::Start), &roster(), 14).is_err());
+    let mut ddl = five;
+    for (index, operation) in [
+        (14, OperationV1::Start),
+        (15, OperationV1::Refresh),
+        (16, OperationV1::Finalize),
+    ] {
+        let command = command(&ddl, operation);
+        for member in 0..command.reports.len() {
+            let mut stale_reader = command.clone();
+            stale_reader.reports[member].txn_authority_version = Some(TXN_AUTHORITY_VERSION);
+            assert!(transition(&ddl, &stale_reader, &roster(), index).is_err());
+        }
+        if matches!(command.operation, OperationV1::Finalize) {
+            for member in 0..command.reports.len() {
+                let mut lagging_replica = command.clone();
+                lagging_replica.reports[member].catalog_transition_applied = false;
+                assert!(transition(&ddl, &lagging_replica, &roster(), index).is_err());
+            }
+        }
+        assert_eq!(ddl.cluster_version, TXN_AUTHORITY_LEVEL);
+        ddl = transition(&ddl, &command, &roster(), index).unwrap();
+        assert_eq!(consensus_level(&ddl), TRANSACTIONAL_DDL_LEVEL);
+    }
+    assert_eq!(ddl.cluster_version, TRANSACTIONAL_DDL_LEVEL);
+    assert!(transition(&ddl, &command(&ddl, OperationV1::Start), &roster(), 17).is_err());
 }
 
 #[test]

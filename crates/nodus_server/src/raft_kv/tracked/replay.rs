@@ -50,7 +50,7 @@ impl RaftKvEngine {
             if progress.complete {
                 continue;
             }
-            for (group, epoch) in &record.participants {
+            for (group, epoch) in resolution_order(&record) {
                 if progress.acknowledged.contains(group) {
                     continue;
                 }

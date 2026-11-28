@@ -76,6 +76,7 @@ pub struct RaftState {
     dedup: Arc<Mutex<RequestDedup>>,
     node_id: Arc<std::sync::atomic::AtomicU64>,
     capability_kv: Arc<std::sync::OnceLock<Arc<dyn nodus_storage_api::KvEngine>>>,
+    ddl_drain: Arc<std::sync::OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// Forms a local replica of a data group on demand (the server's group
     /// manager owns the mechanics; the hook is installed at startup).
     instantiate_hook: Arc<std::sync::OnceLock<InstantiateHook>>,
@@ -89,6 +90,20 @@ impl RaftState {
     /// Install the production peer client for capability and authority checks.
     pub fn set_peer_transport(&self, transport: crate::network::RaftTransport) {
         let _ = self.peer_transport.set(transport);
+    }
+    pub fn set_ddl_drain_probe(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
+        let _ = self.ddl_drain.set(probe);
+    }
+    pub fn check_ddl_preflight(&self, report: &mut crate::upgrade::CapabilityV1) {
+        report.catalog_transition_applied = self.capability_kv.get().is_some_and(|kv| {
+            crate::upgrade::read(kv.as_ref())
+                .is_ok_and(|record| crate::upgrade::catalog_upgrade_in_flight(&record))
+        });
+        if report.txn_authority_version >= Some(crate::upgrade::CATALOG_TXN_READER)
+            && !self.ddl_drain.get().is_some_and(|probe| probe())
+        {
+            report.txn_authority_version = Some(crate::upgrade::TXN_AUTHORITY_VERSION);
+        }
     }
     pub fn set_capability_storage(&self, kv: Arc<dyn nodus_storage_api::KvEngine>) {
         let _ = self.capability_kv.set(kv);
@@ -111,6 +126,7 @@ impl RaftState {
             dedup: Arc::new(Mutex::new(RequestDedup::default())),
             node_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             capability_kv: Arc::new(std::sync::OnceLock::new()),
+            ddl_drain: Default::default(),
             instantiate_hook: Arc::new(std::sync::OnceLock::new()),
             peer_transport: Arc::new(std::sync::OnceLock::new()),
             clock_probe: Arc::new(std::sync::OnceLock::new()),
@@ -253,8 +269,15 @@ pub fn raft_routes_with_clock(auth: RaftRouteAuth, state: &RaftState) -> Router<
     ))
 }
 
+#[derive(Default, serde::Deserialize)]
+struct CapabilityQuery {
+    #[serde(default)]
+    catalog_barrier: bool,
+}
+
 async fn capabilities(
     State(state): State<RaftState>,
+    axum::extract::Query(mode): axum::extract::Query<CapabilityQuery>,
     Json(request): Json<crate::upgrade::ProbeV1>,
 ) -> impl IntoResponse {
     let mut report = crate::upgrade::CapabilityV1::local(
@@ -271,6 +294,29 @@ async fn capabilities(
     if !request.preflight {
         return Json(report).into_response();
     }
+    if mode.catalog_barrier
+        && report.txn_authority_version >= Some(crate::upgrade::CATALOG_TXN_READER)
+    {
+        let Some(raft) = state.rafts.read().await.get("shard-meta").cloned() else {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "missing meta replica",
+            )
+                .into_response();
+        };
+        let transport = state
+            .peer_transport
+            .get()
+            .expect("reader v2 requires the peer transport");
+        if let Err(error) = crate::read_barrier::ensure_local(raft, "shard-meta", transport).await {
+            return (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                format!("catalog transition read barrier: {error}"),
+            )
+                .into_response();
+        }
+    }
+    state.check_ddl_preflight(&mut report);
     let Some(kv) = state.capability_kv.get().cloned() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -364,6 +410,31 @@ async fn write(
     headers: HeaderMap,
     Json(cmd): Json<ShardCommand>,
 ) -> impl axum::response::IntoResponse {
+    let participant_clear = matches!(
+        cmd,
+        ShardCommand::TxnParticipantV1(crate::txn_participant::CommandV1 {
+            operation: crate::txn_participant::OperationV1::ClearIntentV6 { .. },
+            ..
+        })
+    );
+    if cmd.requires_catalog_reader()
+        && ((shard_id != "shard-meta" && !participant_clear)
+            || !matches!(
+                auth_mode,
+                Some(axum::Extension(RaftAuthMode::TransportAuthenticated))
+            )
+            || !state
+                .capability_kv
+                .get()
+                .and_then(|kv| crate::upgrade::read(kv.as_ref()).ok())
+                .is_some_and(|r| r.cluster_version >= crate::upgrade::TRANSACTIONAL_DDL_LEVEL))
+    {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "catalog mutation requires finalized level six and peer authentication",
+        )
+            .into_response();
+    }
     if cmd.requires_txn_authority_protocol() {
         let finalized = state
             .capability_kv

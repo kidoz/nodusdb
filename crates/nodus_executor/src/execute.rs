@@ -95,7 +95,7 @@ impl MemExecutor {
                     ),
                 )?;
                 if let Some(action) = on_commit {
-                    self.note_on_commit(ctx, name, action);
+                    self.note_on_commit(ctx, name, action)?;
                 }
                 Ok(out)
             }

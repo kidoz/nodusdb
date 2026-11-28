@@ -178,6 +178,14 @@ impl MemExecutor {
             None => self.read_ts(&ctx.session_id),
         };
 
+        let _catalog = match &implicit {
+            Some(record) => self.bind_read_catalog(record.txn_id, read_ts),
+            None => self.bind_catalog(&ctx.session_id),
+        };
+        let mut env = self.session_env(ctx);
+        env.storage = Some((self.kv.clone(), read_ts));
+        let _env = crate::session_env::install(env);
+
         let tbl = self
             .catalog_reader
             .get_table(db_name, schema_name, table_only)?;

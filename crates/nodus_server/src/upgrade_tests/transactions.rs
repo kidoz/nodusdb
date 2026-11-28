@@ -2,6 +2,11 @@ use super::*;
 
 #[tokio::test]
 async fn transaction_cluster_blocks_old_reader_before_consensus_or_resumed_snapshot_bytes() {
+    verify_stale_transaction_reader(5, None).await;
+    verify_stale_transaction_reader(6, Some(1)).await;
+}
+
+async fn verify_stale_transaction_reader(level: u64, old_reader: Option<u64>) {
     use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
     let dir = tempfile::tempdir().unwrap();
     let config = super::admission::tls_config(dir.path());
@@ -13,9 +18,9 @@ async fn transaction_cluster_blocks_old_reader_before_consensus_or_resumed_snaps
         .route(
             "/raft/capabilities/v1",
             axum::routing::post(
-                |axum::Json(request): axum::Json<upgrade::ProbeV1>| async move {
+                move |axum::Json(request): axum::Json<upgrade::ProbeV1>| async move {
                     let mut report = upgrade::CapabilityV1::local(2, request.challenge);
-                    report.txn_authority_version = None;
+                    report.txn_authority_version = old_reader;
                     axum::Json(report)
                 },
             ),
@@ -46,7 +51,7 @@ async fn transaction_cluster_blocks_old_reader_before_consensus_or_resumed_snaps
         version: 1,
         revision: 2,
         phase: Phase::Finalized,
-        cluster_version: 5,
+        cluster_version: level,
         session: challenge,
         membership: openraft::StoredMembership::new(
             None,

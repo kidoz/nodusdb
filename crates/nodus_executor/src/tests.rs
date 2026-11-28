@@ -1817,3 +1817,88 @@ fn lsm_deleted_rows_stay_deleted_for_constraint_probes() {
 #[cfg(unix)]
 #[path = "iceberg_tests.rs"]
 mod iceberg_tests;
+
+#[test]
+fn schema_and_index_writes_exclude_concurrent_row_writers() {
+    let (exec, a) = executor_with_kv(Arc::new(nodus_storage_mem::MemKvEngine::new()));
+    let b = ExecutionContext {
+        session_id: "other".into(),
+        ..a.clone()
+    };
+    sql(
+        &exec,
+        &a,
+        "CREATE TABLE guarded (id INT PRIMARY KEY, v INT)",
+    )
+    .unwrap();
+    sql(&exec, &a, "BEGIN").unwrap();
+    sql(&exec, &a, "INSERT INTO guarded VALUES (1, 42)").unwrap();
+    let conflict = sql(&exec, &b, "CREATE INDEX guarded_v ON guarded(v)")
+        .err()
+        .unwrap();
+    assert!(error_fields(&conflict.to_string()).contains(&("code", "40001")));
+    sql(&exec, &a, "COMMIT").unwrap();
+    sql(&exec, &b, "BEGIN").unwrap();
+    sql(&exec, &b, "CREATE INDEX guarded_v ON guarded(v)").unwrap();
+    assert!(sql(&exec, &a, "INSERT INTO guarded VALUES (2,42)").is_err());
+    sql(&exec, &b, "COMMIT").unwrap();
+    sql(&exec, &a, "INSERT INTO guarded VALUES (2,42)").unwrap();
+    assert_eq!(
+        sql(&exec, &a, "SELECT id FROM guarded WHERE v=42 ORDER BY id")
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn repeatable_read_pins_catalog_and_sequence_ddl_rolls_back_with_rows() {
+    let (exec, a) = executor_with_kv(Arc::new(nodus_storage_mem::MemKvEngine::new()));
+    let b = ExecutionContext {
+        session_id: "elsewhere".into(),
+        ..a.clone()
+    };
+    sql(&exec, &a, "CREATE TABLE retained (id INT PRIMARY KEY)").unwrap();
+    sql(&exec, &a, "INSERT INTO retained VALUES (1)").unwrap();
+    sql(&exec, &a, "BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+    assert_eq!(
+        sql(&exec, &a, "SELECT id FROM retained")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    sql(&exec, &b, "DROP TABLE retained").unwrap();
+    assert_eq!(
+        sql(&exec, &a, "SELECT id FROM retained")
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    sql(&exec, &a, "COMMIT").unwrap();
+    assert!(sql(&exec, &a, "SELECT id FROM retained").is_err());
+
+    sql(&exec, &a, "BEGIN").unwrap();
+    sql(&exec, &a, "CREATE SEQUENCE sq START 7").unwrap();
+    assert_eq!(
+        render_row(&sql(&exec, &a, "SELECT nextval('sq')").unwrap().rows[0]),
+        ["7"]
+    );
+    assert!(sql(&exec, &b, "SELECT nextval('sq')").is_err());
+    sql(&exec, &a, "COMMIT").unwrap();
+    sql(&exec, &a, "BEGIN").unwrap();
+    sql(&exec, &a, "SAVEPOINT before_restart").unwrap();
+    sql(&exec, &a, "ALTER SEQUENCE sq RESTART WITH 100").unwrap();
+    assert_eq!(
+        render_row(&sql(&exec, &a, "SELECT nextval('sq')").unwrap().rows[0]),
+        ["100"]
+    );
+    sql(&exec, &a, "ROLLBACK TO before_restart").unwrap();
+    sql(&exec, &a, "COMMIT").unwrap();
+    assert_eq!(
+        render_row(&sql(&exec, &b, "SELECT nextval('sq')").unwrap().rows[0]),
+        ["8"]
+    );
+}

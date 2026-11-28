@@ -220,10 +220,11 @@ async fn init_moves_rows_written_before_the_map_existed() {
     finalize(&base, "snapshot-v2").await;
     finalize(&base, "migration-v3").await;
     client
-        .batch_execute(
-            "CREATE TABLE early_rows (id INT PRIMARY KEY, note TEXT); \
-             CREATE INDEX early_note ON early_rows (note)",
-        )
+        .batch_execute("CREATE TABLE early_rows (id INT PRIMARY KEY, note TEXT)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("CREATE INDEX early_note ON early_rows (note)")
         .await
         .unwrap();
     // No shard map yet: these rows are routed to the meta group.

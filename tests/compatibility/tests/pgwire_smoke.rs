@@ -299,7 +299,9 @@ async fn test_statement_timeout_returns_query_cancelled_and_keeps_session_alive(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_savepoints_rollback_release_and_read_your_writes() {
-    let server = TestServer::start().await.expect("server starts");
+    let server = TestServer::start_with_transactional_ddl()
+        .await
+        .expect("server starts");
     let client = connect(&server).await;
 
     client
@@ -343,8 +345,48 @@ async fn test_savepoints_rollback_release_and_read_your_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_buffered_multirow_insert_preserves_indexes_and_savepoints() {
+async fn legacy_raft_savepoint_rollback_of_writes_requires_replicated_repair() {
     let server = TestServer::start().await.expect("server starts");
+    let client = connect(&server).await;
+    client
+        .batch_execute("CREATE TABLE legacy_repair (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    client
+        .batch_execute(
+            "BEGIN; SAVEPOINT s; ROLLBACK TO s; INSERT INTO legacy_repair VALUES (1); ROLLBACK",
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute("BEGIN; SAVEPOINT s; INSERT INTO legacy_repair VALUES (2)")
+        .await
+        .unwrap();
+    let error = client.batch_execute("ROLLBACK TO s").await.unwrap_err();
+    assert_eq!(error.as_db_error().unwrap().code().code(), "0A000");
+    assert!(
+        error
+            .as_db_error()
+            .unwrap()
+            .message()
+            .contains("migration-v3")
+    );
+    client.batch_execute("ROLLBACK").await.unwrap();
+    assert!(
+        client
+            .query("SELECT id FROM legacy_repair", &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_buffered_multirow_insert_preserves_indexes_and_savepoints() {
+    let server = TestServer::start_with_transactional_ddl()
+        .await
+        .expect("server starts");
     let client = connect(&server).await;
 
     client
@@ -1106,7 +1148,7 @@ async fn test_reportable_set_emits_parameter_status() {
 /// report the data count before ReadyForQuery (also on the simple protocol).
 #[tokio::test(flavor = "multi_thread")]
 async fn test_wire_copy_out_data_and_command_count() {
-    let server = TestServer::start().await.unwrap();
+    let server = TestServer::start_with_transactional_ddl().await.unwrap();
     let client = connect(&server).await;
     client.batch_execute("CREATE TABLE wire_export (id INTEGER, label TEXT); INSERT INTO wire_export VALUES (1, 'one')").await.unwrap();
     let mut stream = open_raw_pgwire(&server).await;
@@ -1141,7 +1183,9 @@ async fn test_wire_copy_out_data_and_command_count() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_extended_returning_reports_its_command_tag() {
-    let server = TestServer::start().await.expect("server starts");
+    let server = TestServer::start_with_transactional_ddl()
+        .await
+        .expect("server starts");
     let mut stream = open_raw_pgwire(&server).await;
     write_frontend_message(
         &mut stream,
@@ -1152,7 +1196,18 @@ async fn test_extended_returning_reports_its_command_tag() {
           INSERT INTO tag_s VALUES (2, 'x');\0",
     )
     .await;
-    while read_backend_message(&mut stream).await.0 != b'Z' {}
+    loop {
+        let (tag, body) = read_backend_message(&mut stream).await;
+        assert_ne!(
+            tag,
+            b'E',
+            "fixture setup: {}",
+            String::from_utf8_lossy(&body)
+        );
+        if tag == b'Z' {
+            break;
+        }
+    }
 
     let sql = b"UPDATE tag_t SET v = tag_s.w FROM tag_s WHERE tag_s.id = tag_t.id RETURNING tag_t.id, tag_s.w\0";
     let mut parse = b"\0".to_vec();
@@ -1184,7 +1239,9 @@ async fn test_extended_returning_reports_its_command_tag() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_parameters_compared_with_joined_relations_are_typed() {
-    let server = TestServer::start().await.expect("server starts");
+    let server = TestServer::start_with_transactional_ddl()
+        .await
+        .expect("server starts");
     let client = connect(&server).await;
     client
         .batch_execute(

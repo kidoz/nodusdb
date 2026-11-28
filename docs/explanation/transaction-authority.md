@@ -79,8 +79,8 @@ its earlier control versions. Abort persists a terminal fence before discarding
 intents and repeats the discard after a crash. Abort also creates a fence on an
 enrolled participant whose first write is delayed, preventing resurrection.
 
-Legacy writes, prepares, commits, aborts, batched commits and local savepoint
-repairs cannot mutate a tracked logical transaction ID. Historical recorded-ID
+Legacy writes, prepares, commits, aborts, batched commits and epoch-based
+savepoint repairs cannot mutate a tracked logical transaction ID. Historical recorded-ID
 cleanup aborts are rejected globally, including replay: physical IDs cannot
 prove ownership and a raw-meta abort could otherwise reach another group's
 intents. Explicit legacy owner rollback remains available. Existing untracked

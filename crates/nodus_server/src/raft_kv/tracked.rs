@@ -9,6 +9,16 @@ mod tests;
 use super::*;
 use nodus_raftstore::{txn_authority as authority, txn_participant as participant};
 
+/// Catalog images and indexes live on shard-meta. Finish data participants
+/// before publishing those descriptors, including after coordinator loss.
+fn resolution_order(record: &authority::RecordV1) -> impl Iterator<Item = (&String, &u64)> {
+    record
+        .participants
+        .iter()
+        .filter(|(group, _)| group.as_str() != META_SHARD)
+        .chain(record.participants.get_key_value(META_SHARD))
+}
+
 impl RaftKvEngine {
     fn authority_read(&self, txn: TxnId) -> Result<Option<authority::RecordV1>> {
         self.router.read_barrier(META_SHARD)?;
@@ -39,25 +49,45 @@ impl RaftKvEngine {
         Ok(())
     }
 
+    fn begin_catalog_writer(&self, txn: TxnId, guarded: bool) -> Result<()> {
+        let owner = self.router.authority_owner.clone();
+        let op = if guarded {
+            authority::OperationV1::BeginCatalogAware { owner }
+        } else {
+            authority::OperationV1::Begin { owner }
+        };
+        let result = self.authority_apply(txn, None, op);
+        // Reconcile an ambiguous response or concurrent Begin with ReadIndex.
+        if let Err(error) = result {
+            match self.authority_read(txn)? {
+                Some(record) => self.ensure_owner(&record)?,
+                None => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn register_pre_ddl_writer(&self, txn: TxnId) -> Result<()> {
+        if self.tracks_authority(txn) {
+            if let Some(record) = self.authority_read(txn)? {
+                self.ensure_owner(&record)?;
+            } else {
+                self.begin_catalog_writer(txn, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Registration precedes every first participant write; even a delayed
     /// write whose response is lost has a durable participant to fence.
     pub(super) fn tracked_enroll(&self, txn: TxnId, group: &str, epoch: u64) -> Result<()> {
         for _ in 0..16 {
             let Some(record) = self.authority_read(txn)? else {
-                let result = self.authority_apply(
+                let gate = nodus_raftstore::upgrade::read(self.local.as_ref())?;
+                self.begin_catalog_writer(
                     txn,
-                    None,
-                    authority::OperationV1::Begin {
-                        owner: self.router.authority_owner.clone(),
-                    },
-                );
-                // A lost acknowledgement or concurrent Begin is reconciled by
-                // a fresh linearizable read, never by assuming absence.
-                if let Err(error) = result {
-                    if self.authority_read(txn)?.is_none() {
-                        return Err(error);
-                    }
-                }
+                    gate.cluster_version >= nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL,
+                )?;
                 continue;
             };
             self.ensure_owner(&record)?;
@@ -135,7 +165,7 @@ impl RaftKvEngine {
         if progress.as_ref().is_some_and(|p| p.complete) {
             return Ok(());
         }
-        for (group, epoch) in &record.participants {
+        for (group, epoch) in resolution_order(record) {
             if progress
                 .as_ref()
                 .is_some_and(|p| p.acknowledged.contains(group))

@@ -47,6 +47,7 @@ async fn sql_rows_indexes_and_savepoints_commit_through_tracked_participants() {
     let executor = Arc::new(MemExecutor::new(
         c.catalog.clone(),
         Arc::new(crate::raft_catalog::RaftCatalogWriter {
+            authority_kv: c.engines[0].local.clone(),
             reader: c.catalog.clone(),
             router: c.engines[0].router.clone(),
             shard_id: META_SHARD.into(),

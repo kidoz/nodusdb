@@ -42,6 +42,32 @@ pub(super) fn apply(
                     "commit timestamp must exceed participant Raft index",
                 ));
             }
+            if group == "shard-meta" {
+                let keys = kv.pending_intent_keys(TxnId(cmd.txn_id));
+                if keys
+                    .iter()
+                    .any(|key| key.as_ref() == nodus_storage_api::catalog::SQL_STATE_KEY)
+                {
+                    ensure!(
+                        nodus_storage_api::catalog::latest_version(kv)? < commit_ts,
+                        "catalog commit timestamp is older than durable catalog"
+                    );
+                }
+                let guard = crate::catalog_apply::writer_key(cmd.txn_id);
+                if keys.iter().any(|key| key.as_ref() == guard) {
+                    let watermark = kv
+                        .get(crate::catalog_apply::LAST_WRITE_KEY, u64::MAX)?
+                        .map(|bytes| bytes.as_ref().try_into().map(u64::from_be_bytes))
+                        .transpose()?;
+                    if watermark.is_none_or(|ts| ts < commit_ts) {
+                        kv.write_intent(
+                            TxnId(cmd.txn_id),
+                            Bytes::from_static(crate::catalog_apply::LAST_WRITE_KEY),
+                            Bytes::copy_from_slice(&commit_ts.to_be_bytes()),
+                        )?;
+                    }
+                }
+            }
             // Atomic publication: there is no durable committed marker without
             // the user writes, and no user commit without its terminal fence.
             kv.write_intent(

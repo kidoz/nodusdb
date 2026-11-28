@@ -17,6 +17,10 @@ SQL transactions default to `READ COMMITTED`. Each statement reads one MVCC snap
 
 Requesting `SERIALIZABLE` isolation or issuing `LOCK TABLE` inside a transaction returns SQLSTATE `0A000`. Applications can use that code to detect these unsupported operations.
 
+After finalizing `transactional-ddl-v6`, a SQL transaction can create, alter or drop catalog objects, modify rows and build indexes. The issuing session sees its own changes. Other sessions read the committed catalog and rows at their statement snapshot. Rollback, disconnect and rollback to a savepoint discard the corresponding changes. Sequence creation and restart participate in the transaction. Ordinary `nextval` calls on an existing sequence still consume values across rollback.
+
+The catalog image is a single shared resource. DDL that overlaps another transaction’s row writes, including writes to a different table, can return `40001`. Retry the transaction with a fresh snapshot. Publication on sharded tables resolves data participants before publishing the catalog and index entries. During publication readers use the pre-DDL snapshot. Raft transfers large catalog images in 128 KiB fragments. The encoded image must fit the 128 MiB snapshot limit. Before level 6, catalog mutations in explicit transactions and multi-statement batches return `0A000`. [Upgrade authority](../explanation/upgrade-authority.md)
+
 ## Backup and recovery
 
 | Invariant | Meaning |

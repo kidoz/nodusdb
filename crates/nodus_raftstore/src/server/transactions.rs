@@ -49,7 +49,9 @@ fn matches_authority(
                 return Ok(false);
             }
             Ok(match &cmd.operation {
-                participant::OperationV1::Write { .. }
+                participant::OperationV1::CatalogTransfer(_)
+                | participant::OperationV1::Write { .. }
+                | participant::OperationV1::ClearIntentV6 { .. }
                 | participant::OperationV1::Repair { .. } => {
                     record.phase == authority::PhaseV1::Active
                 }
@@ -121,5 +123,5 @@ pub(super) async fn verify_consensus_peer(
     let report = transport
         .probe(id, addr, uuid::Uuid::new_v4(), false)
         .await?;
-    upgrade::require_txn_reader(&report)
+    upgrade::require_reader_for_level(&report, upgrade::consensus_level(&authority))
 }

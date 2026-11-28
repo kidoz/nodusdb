@@ -19,7 +19,7 @@ async fn connect(server: &TestServer, user: &str) -> Client {
 }
 
 async fn fixture() -> (TestServer, Client, Client) {
-    let server = TestServer::start().await.unwrap();
+    let server = TestServer::start_with_transactional_ddl().await.unwrap();
     let admin = connect(&server, "nodus").await;
     admin
         .batch_execute(

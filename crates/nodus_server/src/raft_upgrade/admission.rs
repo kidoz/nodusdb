@@ -24,7 +24,7 @@ impl RaftUpgradeCoordinator {
             };
             admission::require_reader(&report)?;
             if authority.cluster_version >= upgrade::TXN_AUTHORITY_LEVEL {
-                upgrade::require_txn_reader(&report)?;
+                upgrade::require_reader_for_level(&report, authority.cluster_version)?;
             }
             reports.push(report);
         }

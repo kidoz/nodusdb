@@ -113,18 +113,18 @@ impl RaftTransport {
             Ok(crate::upgrade::admission::read(kv.as_ref())?.is_some())
         })
     }
-    fn requires_txn_reader(&self) -> anyhow::Result<bool> {
-        self.admission_source.as_ref().map_or(Ok(false), |kv| {
-            Ok(crate::upgrade::requires_txn_reader(&crate::upgrade::read(
+    pub fn consensus_level(&self) -> anyhow::Result<u64> {
+        self.admission_source.as_ref().map_or(Ok(1), |kv| {
+            Ok(crate::upgrade::consensus_level(&crate::upgrade::read(
                 kv.as_ref(),
             )?))
         })
     }
-    async fn probe_txn_reader(&self, node: u64, address: &str) -> anyhow::Result<()> {
+    async fn probe_txn_reader(&self, node: u64, address: &str, level: u64) -> anyhow::Result<()> {
         let report = self
             .probe(node, address, uuid::Uuid::new_v4(), false)
             .await?;
-        crate::upgrade::require_txn_reader(&report)
+        crate::upgrade::require_reader_for_level(&report, level)
     }
     async fn probe_admission(&self, node: u64, address: &str) -> anyhow::Result<()> {
         let report = self
@@ -140,6 +140,20 @@ impl RaftTransport {
         challenge: uuid::Uuid,
         preflight: bool,
     ) -> anyhow::Result<crate::upgrade::CapabilityV1> {
+        self.probe_with_catalog_barrier(node, addr, challenge, preflight, false)
+            .await
+    }
+
+    /// During the level-6 transition a report must come from a working meta
+    /// replica that has applied the leader's marker, including on a follower.
+    pub async fn probe_with_catalog_barrier(
+        &self,
+        node: u64,
+        addr: &str,
+        challenge: uuid::Uuid,
+        preflight: bool,
+        catalog_barrier: bool,
+    ) -> anyhow::Result<crate::upgrade::CapabilityV1> {
         anyhow::ensure!(
             self.scheme() == "https",
             "remote upgrade verification requires peer mTLS"
@@ -147,7 +161,8 @@ impl RaftTransport {
         let response = self
             .authorize(
                 self.client()
-                    .post(format!("https://{addr}/raft/capabilities/v1")),
+                    .post(format!("https://{addr}/raft/capabilities/v1"))
+                    .query(&[("catalog_barrier", catalog_barrier)]),
             )
             .timeout(std::time::Duration::from_secs(3))
             .json(&crate::upgrade::ProbeV1 {
@@ -357,18 +372,33 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
         let needs_admission = self.transport.requires_admission_reader().map_err(|e| {
             RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
         })?;
-        let transaction_command = rpc.entries.iter().any(|entry| {
-            matches!(&entry.payload,
-            openraft::EntryPayload::Normal(cmd) if cmd.requires_txn_authority_protocol()
-                || matches!(cmd, crate::ShardCommand::UpgradeControlV1(command)
-                    if command.target_level >= Some(crate::upgrade::TXN_AUTHORITY_LEVEL)))
-        });
-        let needs_txn = self.transport.requires_txn_reader().map_err(|e| {
-            RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
-        })?;
-        if transaction_command || needs_txn {
+        let command_level = rpc
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.payload {
+                openraft::EntryPayload::Normal(crate::ShardCommand::UpgradeControlV1(cmd)) => {
+                    cmd.target_level
+                }
+                openraft::EntryPayload::Normal(cmd) if cmd.requires_catalog_reader() => {
+                    Some(crate::upgrade::TRANSACTIONAL_DDL_LEVEL)
+                }
+                openraft::EntryPayload::Normal(cmd) if cmd.requires_txn_authority_protocol() => {
+                    Some(crate::upgrade::TXN_AUTHORITY_LEVEL)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let level = self
+            .transport
+            .consensus_level()
+            .map_err(|e| {
+                RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
+            })?
+            .max(command_level);
+        if level >= crate::upgrade::TXN_AUTHORITY_LEVEL {
             self.transport
-                .probe_txn_reader(self.target, &self.target_node.addr)
+                .probe_txn_reader(self.target, &self.target_node.addr, level)
                 .await
                 .map_err(|e| {
                     RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
@@ -394,6 +424,14 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
             .await
             .map_err(transport_rpc_error)?;
         self.transport.observe_clock(resp.headers());
+        if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE && rpc.entries.len() > 1 {
+            // A catching-up follower can receive several bounded catalog
+            // fragments in one append. Retry with a smaller log-entry batch.
+            return Err(openraft::error::PayloadTooLarge::new_entries_hint(
+                rpc.entries.len() as u64 / 2,
+            )
+            .into());
+        }
         let resp = resp.error_for_status().map_err(transport_rpc_error)?;
 
         let res: Result<AppendEntriesResponse<u64>, RaftError<u64>> = resp
@@ -412,12 +450,12 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
         InstallSnapshotResponse<u64>,
         RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
     > {
-        let needs_txn = self.transport.requires_txn_reader().map_err(|e| {
+        let level = self.transport.consensus_level().map_err(|e| {
             RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
         })?;
-        if needs_txn {
+        if level >= crate::upgrade::TXN_AUTHORITY_LEVEL {
             self.transport
-                .probe_txn_reader(self.target, &self.target_node.addr)
+                .probe_txn_reader(self.target, &self.target_node.addr, level)
                 .await
                 .map_err(|e| {
                     RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
@@ -486,12 +524,12 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
         rpc: VoteRequest<u64>,
         _option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
-        let needs_txn = self.transport.requires_txn_reader().map_err(|e| {
+        let level = self.transport.consensus_level().map_err(|e| {
             RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
         })?;
-        if needs_txn {
+        if level >= crate::upgrade::TXN_AUTHORITY_LEVEL {
             self.transport
-                .probe_txn_reader(self.target, &self.target_node.addr)
+                .probe_txn_reader(self.target, &self.target_node.addr, level)
                 .await
                 .map_err(|e| {
                     RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))

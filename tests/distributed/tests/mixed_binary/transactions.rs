@@ -68,7 +68,12 @@ pub async fn qualify(m: &mut Matrix) {
     m.alive(old).await;
     m.ready(old).await;
     for i in 0..4 {
-        assert_eq!(m.capability(i).await["txn_authority_version"], 1);
+        assert!(
+            m.capability(i).await["txn_authority_version"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
     }
     m.phase(
         leader,
@@ -249,4 +254,106 @@ pub async fn qualify(m: &mut Matrix) {
     );
     m.record("readerless_admission_and_executable_downgrade_refused_at_level_five",
         json!({"admission":"rejected","authority_unchanged":true,"old_process":"exited with failure","new_restart_rows":3}));
+
+    qualify_catalog(m).await;
+}
+
+/// The DDL boundary can run after the historical matrix or directly on a
+/// fresh four-voter level-5 cluster.
+pub async fn qualify_catalog(m: &mut Matrix) {
+    let previous = PathBuf::from(std::env::var_os("NODUS_MIXED_V5").unwrap());
+    let leader = m.leader().await;
+    let follower = (leader + 1) % 4;
+    let seeds: Vec<_> = (0..4)
+        .filter(|i| *i != follower)
+        .map(|i| m.nodes[i].http.clone())
+        .collect();
+    m.nodes[follower].kill();
+    m.nodes[follower].start(&previous, &m.root, &seeds);
+    m.alive(follower).await;
+    m.ready(follower).await;
+    assert_eq!(m.capability(follower).await["txn_authority_version"], 1);
+    m.elect(leader).await;
+    let before = m.state(leader).await;
+    let (_, denied) = m
+        .api(
+            leader,
+            "upgrade/start?target=transactional-ddl-v6",
+            Some(json!({})),
+        )
+        .await;
+    assert!(
+        denied["error"]
+            .as_str()
+            .unwrap()
+            .contains("transaction protocol version 2"),
+        "{denied}"
+    );
+    assert_eq!(m.state(leader).await, before);
+    m.record(
+        "level_five_reader_refuses_transactional_ddl_preflight",
+        json!({"old_reader":follower+1,"cluster_version":5}),
+    );
+
+    m.nodes[follower].kill();
+    m.start(follower, true, true);
+    m.alive(follower).await;
+    m.ready(follower).await;
+    m.phase(leader, "start?target=transactional-ddl-v6", "RollingNodes")
+        .await;
+    assert_eq!(
+        m.state(leader).await["feature_gates"]["transactional_ddl"],
+        false
+    );
+    m.phase(leader, "node-upgraded?node=1", "ReadyToFinalize")
+        .await;
+    m.phase(leader, "finalize", "Finalized").await;
+    assert_eq!(
+        m.state(leader).await["feature_gates"]["transactional_ddl"],
+        true
+    );
+    m.sql(leader, "BEGIN; CREATE TABLE ddl_upgrade(id INT PRIMARY KEY); INSERT INTO ddl_upgrade VALUES (42); COMMIT").await;
+    assert_eq!(
+        m.sql(follower, "SELECT id FROM ddl_upgrade").await,
+        vec!["42"]
+    );
+    m.record(
+        "finalized_transactional_ddl_publishes_schema_and_rows",
+        json!({"level":6,"row":42}),
+    );
+
+    m.nodes[follower].kill();
+    m.nodes[follower].start(&previous, &m.root, &seeds);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(status) = m.nodes[follower]
+                .child
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+            {
+                assert!(
+                    !status.success(),
+                    "level 5 binary accepted finalized level 6"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("old binary did not reject level 6");
+    m.nodes[follower].child.take();
+    m.start(follower, true, true);
+    m.alive(follower).await;
+    m.ready(follower).await;
+    assert_eq!(
+        m.sql(follower, "SELECT id FROM ddl_upgrade").await,
+        vec!["42"]
+    );
+    m.record(
+        "old_catalog_reader_refuses_restart_after_level_six",
+        json!({"old_process":"rejected","reopened_row":42}),
+    );
 }

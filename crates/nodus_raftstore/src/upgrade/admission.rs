@@ -275,7 +275,7 @@ fn require_protocol_readers(
     }
     if authority.cluster_version >= TXN_AUTHORITY_LEVEL {
         for report in reports.values() {
-            super::require_txn_reader(report)?;
+            super::require_reader_for_level(report, authority.cluster_version)?;
         }
     }
     Ok(())
@@ -283,6 +283,7 @@ fn require_protocol_readers(
 
 fn persisted_report(authority: &super::RecordV1, report: &CapabilityV1) -> CapabilityV1 {
     let mut report = report.clone();
+    report.catalog_transition_applied = false;
     if authority.cluster_version < TXN_AUTHORITY_LEVEL {
         // Every pre-level-5 reader discards this new optional field. Persist
         // the same admission bytes even if the fresh probe advertises it.

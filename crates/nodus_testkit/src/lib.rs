@@ -4,6 +4,7 @@ pub mod benchmark;
 pub mod cluster;
 pub mod fault;
 pub mod soak;
+mod upgrade;
 
 use nodus_security::SessionRegistry;
 use std::net::SocketAddr;
@@ -75,6 +76,7 @@ pub struct TestServer {
     /// released and flushed before another server reopens it.
     background_tasks: Vec<JoinHandle<()>>,
     shutdown_tx: tokio::sync::watch::Sender<()>,
+    peer_certs: Option<tempfile::TempDir>,
 }
 
 impl TestServer {
@@ -88,7 +90,53 @@ impl TestServer {
         Self::start_with_config(config).await
     }
 
+    /// Start a disposable, authenticated single-member Raft cluster and finalize
+    /// every upgrade through transactional DDL using the production admin API.
+    pub async fn start_with_transactional_ddl() -> anyhow::Result<Self> {
+        let mut config = nodus_config::NodusConfig::default();
+        config.admin.password = Some("nodus".into());
+        config.admin.allow_insecure = true;
+        Self::start_with_config_and_transactional_ddl(config).await
+    }
+
+    pub async fn start_with_config_and_transactional_ddl(
+        mut config: nodus_config::NodusConfig,
+    ) -> anyhow::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let (cert, key, ca) = write_test_certs(dir.path());
+        let token = config.admin.token.clone();
+        let id = config.cluster.node_id;
+        apply_fast_raft_timers(&mut config);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        config.cluster.raft_advertise_addr = addr.clone();
+        config.cluster.raft_listen_addr = Some(addr);
+        config.cluster.tls = nodus_config::ClusterTlsConfig {
+            enabled: true,
+            cert_path: Some(cert),
+            key_path: Some(key),
+            ca_path: Some(ca),
+        };
+        let mut server = Self::start_with_listener(config, Some(listener)).await?;
+        server.peer_certs = Some(dir);
+        upgrade::finalize_through(
+            server.http_addr,
+            token.as_deref(),
+            &[id],
+            "transactional-ddl-v6",
+        )
+        .await?;
+        Ok(server)
+    }
+
     pub async fn start_with_config(config: nodus_config::NodusConfig) -> anyhow::Result<Self> {
+        Self::start_with_listener(config, None).await
+    }
+
+    async fn start_with_listener(
+        config: nodus_config::NodusConfig,
+        peer: Option<TcpListener>,
+    ) -> anyhow::Result<Self> {
         let pgwire_listener = TcpListener::bind("127.0.0.1:0").await?;
         let http_listener = TcpListener::bind("127.0.0.1:0").await?;
 
@@ -99,9 +147,10 @@ impl TestServer {
         // (and accept the throwaway self-signed test cert).
         let tls_enabled = config.tls.enabled;
 
-        let handle = nodus_server::run_server_with_config(
+        let handle = nodus_server::run_server_full(
             pgwire_listener,
             http_listener,
+            peer,
             config,
             shutdown_rx,
         )
@@ -134,6 +183,7 @@ impl TestServer {
             http_task: handle.http_task,
             background_tasks: handle.background_tasks,
             shutdown_tx,
+            peer_certs: None,
         })
     }
 

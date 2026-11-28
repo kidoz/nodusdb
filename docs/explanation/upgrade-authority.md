@@ -1,9 +1,9 @@
 # Cluster upgrade authority
 
 The production server starts at compatibility level 1 and enables NSNP v2,
-shard migration, write batching, and tracked transactions only after their explicit, verified
+shard migration, write batching, tracked transactions, and transactional DDL only after their explicit, verified
 finalizations. The sequential targets are **`snapshot-v2`**, **`migration-v3`**,
-**`write-batching-v4`**, and **`transaction-authority-v5`**. Meta membership is frozen while an upgrade is in
+**`write-batching-v4`**, **`transaction-authority-v5`**, and **`transactional-ddl-v6`**. Meta membership is frozen while an upgrade is in
 flight; after finalization, verified additive admission can introduce new
 voters. Feature finalization does not establish general rolling-binary or
 executable-downgrade compatibility.
@@ -36,7 +36,7 @@ and HTTP downgrade is prohibited. Reports must echo the fresh challenge and
 match the requested numeric node ID, supported authority version and snapshot
 version. Activation also requires `migration_version >= 4` for level 3 and
 `write_batch_version >= 4` for level 4, and authenticated
-`txn_authority_version >= 1` for level 5. Missing, duplicate, unknown, stale or
+`txn_authority_version >= 1` for level 5 and version 2 for level 6. Missing, duplicate, unknown, stale or
 incompatible reports cannot enable the requested target. Start also probes every
 member, because every recipient must already read the new authority command
 before it enters the Raft log.
@@ -62,11 +62,11 @@ Use the existing authenticated `/api/v1/upgrade` API on the meta leader:
 
 1. `GET /api/v1/upgrade` to inspect phase, revision, cluster level, membership,
    reports, the next target, and the `mvcc_snapshots`, `migration_v3`,
-   `write_batching`, and `transaction_authority` feature gates.
+   `write_batching`, `transaction_authority`, and `transactional_ddl` feature gates.
 2. `POST /api/v1/upgrade/start?target=snapshot-v2` to verify readers and persist
    `RollingNodes`. After level 2 is finalized, use `target=migration-v3`; after
    level 3 is finalized, use `target=write-batching-v4`; after level 4, use
-   `target=transaction-authority-v5`. Skipping a target or
+   `target=transaction-authority-v5`, then `target=transactional-ddl-v6`. Skipping a target or
    supplying any other target string is rejected.
 3. `POST /api/v1/upgrade/node-upgraded?node=<numeric-member-id>` to refresh reports
    from **all** members and persist `ReadyToFinalize`. The name supplied by the
@@ -170,6 +170,30 @@ limits, snapshot proof requirements and backup exclusions. Finalization closes
 executable rollback to binaries without these readers; peer checks do not turn
 arbitrary executable replacement into a supported downgrade procedure.
 
+## Transactional SQL DDL (`transactional-ddl-v6`)
+
+Start this target after finalizing level 5. Start, refresh, and finalize require an authenticated `txn_authority_version >= 2` report from every voter and learner. A version 2 transaction reader installs the committed SQL catalog image into its local projection when it applies the transaction. From the first level 6 upgrade command onward, both ends of consensus traffic check reader version 2 for append, vote, and each snapshot chunk. Admission and learner promotion require the same reader after finalization.
+
+At level 6 preflight the meta leader obtains fresh challenge responses after each member reaches a meta ReadIndex. Finalization also requires each report to confirm the local durable transition marker. A member that has seen this marker checks the meta group's applied state before choosing a statement snapshot until it observes finalization. Earlier levels continue serving according to their configured read consistency.
+
+Before the upgrade can start, every coordinator must reach level 5 and finish its older, untracked transactions. Between start and finalization the meta group rejects new writer enrollment. Existing tracked writers may finish. Finalization checks the transaction authority and its resolution journal in the same meta log as enrollment, and proceeds only when every earlier writer has finished applying its outcome. A delayed pre-upgrade SQL writer must retry if its old enrollment arrives after this boundary.
+
+Finalization enables the `transactional_ddl` feature gate for SQL catalog writes. Before finalization, Raft clusters use the legacy standalone DDL path. The same rule covers single-member Raft groups so a later join or restart cannot expose committed catalog intents to an earlier reader. After finalization, starting a level 5 binary on the upgraded data directory fails validation of the durable level 6 record.
+
+Savepoint rollback across WAL rotation and recovery preserves the intents that
+existed at the savepoint. A level 6 writer records a single-key clear as
+`ClearIntentV6`. Before finalization, a clear uses the older abort and intent
+records. The storage engine atomically replaces the active WAL segment with a
+byte-identical prefix followed by the full repair, preserving archive cursor
+offsets and preventing recovery of a partial repair. Raft groups require
+finalized `migration-v3` for a `ROLLBACK TO SAVEPOINT` that changes stored
+rows or indexes. Earlier groups return SQLSTATE `0A000` before modifying the
+savepoint. A single-member Raft group observes the same rule because a future
+learner can replay its retained log. Read-only savepoints and full transaction
+rollback work at every level.
+
+Level 6 freezes the legacy image at `\x00catalog\x00state`. Each new SQL or admin catalog commit writes a version at `\x00catalog\x00sql_state`. A reader uses the SQL version visible at its snapshot timestamp, or the last legacy image if its snapshot predates the first SQL version. This keeps replica-local timestamps assigned during replay of older Raft entries from obscuring later SQL commits. A v2 Raft snapshot carries both histories. Point-in-time restore first filters WAL commits at the requested target, then selects the catalog from the resulting state. See [backup contracts](../reference/backup-contracts.md).
+
 ## Adding members after finalization
 
 Deploy the admission-v1 reader to **every existing voter and learner** before
@@ -187,7 +211,7 @@ The finalized base authority stays immutable. A separate version 1 ledger at
    challenge; require snapshot v2 and admission v1 support, plus every reader
    required by the finalized cluster level. At level 4 this includes
    `write_batch_version >= 4` on every existing member and the candidate.
-   Level 5 additionally requires authenticated `txn_authority_version >= 1`.
+   Level 5 additionally requires authenticated `txn_authority_version >= 1`. Level 6 requires version 2.
    Replicate the reserved ID/address, candidate report, operation UUID and
    original membership.
 2. Add the candidate as a learner and wait for catch-up. Re-probe all members with

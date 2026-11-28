@@ -14,12 +14,21 @@ use crate::raft_router::RaftRouter;
 pub struct RaftCatalogWriter {
     pub reader: Arc<dyn CatalogReader>,
     pub router: RaftRouter,
+    pub authority_kv: Arc<dyn nodus_storage_api::KvEngine>,
     pub shard_id: String,
 }
 
 impl RaftCatalogWriter {
     /// Replicate a catalog command and surface a labelled error on failure.
     fn replicate(&self, op: &str, cmd: ShardCommand) -> Result<()> {
+        let cmd = if self.transactional_ddl()? {
+            ShardCommand::CatalogMutationV6 {
+                timestamp: nodus_storage_api::wallclock_micros(),
+                mutation: Box::new(cmd),
+            }
+        } else {
+            cmd
+        };
         self.router.submit(&self.shard_id, cmd).map_err(|e| {
             tracing::error!("{op} client_write failed: {e}");
             anyhow::anyhow!("{op} raft error: {e}")
@@ -28,6 +37,26 @@ impl RaftCatalogWriter {
 }
 
 impl CatalogWriter for RaftCatalogWriter {
+    fn transactional_ddl(&self) -> Result<bool> {
+        let record = nodus_raftstore::upgrade::read(self.authority_kv.as_ref())?;
+        Ok(record.cluster_version >= nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL)
+    }
+
+    fn transactional_ddl_for_snapshot(&self) -> Result<bool> {
+        let gate = nodus_raftstore::upgrade::read(self.authority_kv.as_ref())?;
+        if nodus_raftstore::upgrade::catalog_upgrade_in_flight(&gate) {
+            // Finalization required every member to persist this marker. A
+            // follower carrying it may be behind a leader already serving DDL.
+            self.router.read_barrier(&self.shard_id)?;
+            return self.transactional_ddl();
+        }
+        Ok(gate.cluster_version >= nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL)
+    }
+
+    fn catalog_applied_by_storage(&self) -> bool {
+        true
+    }
+
     fn create_database(&self, request: CreateDatabaseRequest) -> Result<DatabaseDescriptor> {
         let id = request.id;
         self.replicate("create_database", ShardCommand::CreateDatabase(request))?;

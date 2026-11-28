@@ -92,6 +92,7 @@ impl RecordV1 {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum OperationV1 {
     Begin { owner: OwnerV1 },
+    BeginCatalogAware { owner: OwnerV1 },
     Enroll { group: String, epoch: u64 },
     Seal,
     Commit { commit_ts: u64 },
@@ -220,7 +221,8 @@ pub(crate) fn validate_snapshot_record(
 
 fn transition(old: Option<&RecordV1>, cmd: &CommandV1) -> Result<RecordV1> {
     ensure!(!cmd.txn_id.is_nil(), "nil transaction ID");
-    if let OperationV1::Begin { owner } = &cmd.operation {
+    if let OperationV1::Begin { owner } | OperationV1::BeginCatalogAware { owner } = &cmd.operation
+    {
         owner.validate()?;
         ensure!(cmd.expected.is_none(), "begin must not carry a token");
         ensure!(old.is_none(), "transaction ID already registered");
@@ -266,7 +268,9 @@ fn transition(old: Option<&RecordV1>, cmd: &CommandV1) -> Result<RecordV1> {
         .checked_add(1)
         .ok_or_else(|| anyhow::anyhow!("transaction revision exhausted"))?;
     match &cmd.operation {
-        OperationV1::Begin { .. } => unreachable!("begin handled above"),
+        OperationV1::Begin { .. } | OperationV1::BeginCatalogAware { .. } => {
+            unreachable!("begin handled above")
+        }
         OperationV1::Enroll { group, epoch } => {
             ensure!(old.phase == PhaseV1::Active, "participant set is sealed");
             validate_group(group)?;
@@ -312,7 +316,44 @@ fn transition(old: Option<&RecordV1>, cmd: &CommandV1) -> Result<RecordV1> {
 
 /// Apply only under the meta group's exclusive Raft apply lock. Decode and
 /// storage failures are fatal; conditional conflicts are ordinary rejections.
+/// The finalization command executes in the same meta log as enrollment and
+/// decisions. A terminal decision must also have reached every participant.
+pub(crate) fn catalog_writers_drained(kv: &dyn KvEngine) -> Result<bool> {
+    if !crate::txn_resolution::pending_page(kv, 0, u64::MAX, 1)?.is_empty() {
+        return Ok(false);
+    }
+    let range = nodus_storage_api::KeyRange {
+        start: Bytes::from_static(V1_PREFIX),
+        end: Bytes::from_static(b"\x01txn-authority/v10"),
+    };
+    for row in kv.scan(range, u64::MAX)? {
+        if matches!(
+            decode(&row?.value)?.phase,
+            PhaseV1::Active | PhaseV1::Preparing
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn apply(kv: &dyn KvEngine, cmd: &CommandV1, index: u64) -> Result<ShardResponse> {
+    if matches!(
+        cmd.operation,
+        OperationV1::Begin { .. } | OperationV1::BeginCatalogAware { .. }
+    ) {
+        let gate = crate::upgrade::read(kv)?;
+        let finalized = gate.cluster_version >= crate::upgrade::TRANSACTIONAL_DDL_LEVEL;
+        if crate::upgrade::consensus_level(&gate) >= crate::upgrade::TRANSACTIONAL_DDL_LEVEL
+            && !finalized
+            || matches!(cmd.operation, OperationV1::BeginCatalogAware { .. }) != finalized
+        {
+            return Ok(ShardResponse {
+                success: false,
+                error: Some("catalog upgrade changed the write protocol; retry transaction".into()),
+            });
+        }
+    }
     let old = read(kv, cmd.txn_id)?;
     let next = match transition(old.as_ref(), cmd) {
         Ok(next) => next,

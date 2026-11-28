@@ -314,7 +314,7 @@ async fn pinned_binary_upgrade_matrix() {
     // profile must additionally qualify levels 3–5; do not ask the historical
     // executable to implement upgrade targets it never advertised.
     if !candidate {
-        m.finish();
+        m.finish(if candidate { 27 } else { 14 });
         return;
     }
 
@@ -480,5 +480,61 @@ async fn pinned_binary_upgrade_matrix() {
     if candidate {
         transactions::qualify(&mut m).await;
     }
-    m.finish();
+    m.finish(if candidate { 27 } else { 14 });
+}
+
+/// Run just the previous-reader to current-reader boundary using the binaries
+/// already pinned and built by the candidate matrix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires pinned level-5 and candidate production binaries"]
+async fn transactional_ddl_previous_reader_boundary() {
+    let mut matrix = Matrix::new();
+    for node in 0..4 {
+        matrix.start(node, true, node > 0);
+        matrix.alive(node).await;
+        matrix.ready(node).await;
+    }
+    let leader = matrix.leader().await;
+    for target in [
+        "snapshot-v2",
+        "migration-v3",
+        "write-batching-v4",
+        "transaction-authority-v5",
+    ] {
+        matrix
+            .phase(leader, &format!("start?target={target}"), "RollingNodes")
+            .await;
+        matrix
+            .phase(leader, "node-upgraded?node=1", "ReadyToFinalize")
+            .await;
+        matrix.phase(leader, "finalize", "Finalized").await;
+    }
+    transactions::qualify_catalog(&mut matrix).await;
+    let leader = matrix.leader().await;
+    matrix.sql(leader, "BEGIN; INSERT INTO ddl_upgrade VALUES (43); SAVEPOINT keep_row; CREATE TABLE ddl_transient(id INT); ROLLBACK TO keep_row; COMMIT").await;
+    let follower = (leader + 1) % 4;
+    matrix.nodes[follower].kill();
+    matrix.start(follower, true, true);
+    matrix.alive(follower).await;
+    matrix.ready(follower).await;
+    assert_eq!(
+        matrix
+            .sql(follower, "SELECT id FROM ddl_upgrade ORDER BY id")
+            .await,
+        vec!["42", "43"]
+    );
+    assert_eq!(
+        matrix
+            .sql(
+                follower,
+                "SELECT count(*) FROM information_schema.tables WHERE table_name = 'ddl_transient'"
+            )
+            .await,
+        vec!["0"]
+    );
+    matrix.record(
+        "catalog_savepoint_clear_survives_member_restart",
+        json!({"kept_rows":2,"rolled_back_tables":1}),
+    );
+    matrix.finish(4);
 }

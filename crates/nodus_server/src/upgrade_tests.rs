@@ -316,7 +316,8 @@ async fn sequential_upgrade_lifecycle_and_feature_gates() {
             "mvcc_snapshots": false,
             "migration_v3": false,
             "write_batching": false,
-            "transaction_authority": false
+            "transaction_authority": false,
+            "transactional_ddl": false
         })
     );
     service.start_upgrade(upgrade::TARGET.into()).await.unwrap();

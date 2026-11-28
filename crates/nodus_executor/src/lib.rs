@@ -84,6 +84,7 @@ mod tablesample;
 mod temp_tables;
 mod textsearch;
 mod timezone;
+mod transaction_catalog;
 mod transactions;
 mod ts_dict;
 mod ts_headline;
@@ -196,13 +197,17 @@ pub struct ExecutionContext {
 
 #[derive(Debug, Clone)]
 pub(crate) struct SavepointState {
+    temp: Option<temp_tables::TempRelations>,
+    catalog: Option<Vec<u8>>,
     pub(crate) name: String,
     pub(crate) write_log_len: usize,
     pub(crate) overlay: std::collections::BTreeMap<String, Option<String>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct ActiveTxn {
+    temp_before: Option<temp_tables::TempRelations>,
+    catalog: transaction_catalog::CatalogView,
     pub(crate) txn_id: TxnId,
     pub(crate) read_ts: Timestamp,
     pub(crate) started_micros: i64,
@@ -263,6 +268,8 @@ impl ActiveTxn {
             txn_id,
             read_ts,
             started_micros: chrono::Utc::now().timestamp_micros(),
+            temp_before: None,
+            catalog: Default::default(),
             write_log: Vec::new(),
             overlay: std::collections::BTreeMap::new(),
             savepoints: Vec::new(),
@@ -445,6 +452,7 @@ impl nodus_catalog::CatalogStore for KvCatalogStore {
 // MVP implementation mapping to required interfaces
 #[allow(dead_code)]
 pub struct MemExecutor {
+    session_catalog: Arc<transaction_catalog::SessionCatalog>,
     iceberg: parking_lot::RwLock<Option<Arc<iceberg::Provider>>>,
     /// The catalog without the relations that hold user types.
     pub(crate) catalog_reader: Arc<dyn CatalogReader>,
@@ -457,7 +465,7 @@ pub struct MemExecutor {
     pub(crate) txn: Arc<dyn TxnManager>,
     /// Active explicit transaction per session id (`BEGIN`..`COMMIT`/`ROLLBACK`).
     /// Keyed by session so one connection's transaction can't affect another's.
-    pub(crate) active_txns: parking_lot::RwLock<HashMap<String, ActiveTxn>>,
+    pub(crate) active_txns: Arc<parking_lot::RwLock<HashMap<String, ActiveTxn>>>,
     /// Per-session GUC overlay (`SET`/`SHOW`). Keyed by session id; each value is
     /// a map of lowercased variable name to its set value. Cleared on session
     /// end so it cannot grow unbounded. See [`crate::session_vars`].
@@ -548,8 +556,24 @@ impl MemExecutor {
         txn: Arc<dyn TxnManager>,
     ) -> Self {
         session_functions::server_started();
+        let session_catalog = Arc::new(transaction_catalog::SessionCatalog {
+            reader: catalog_reader,
+            writer: catalog_writer,
+            durable_cache: Default::default(),
+            access: Default::default(),
+            cache: Default::default(),
+            initial: Default::default(),
+            last_ddl: Default::default(),
+            kv: kv.clone(),
+            txn: txn.clone(),
+        });
+        let catalog_reader: Arc<dyn CatalogReader> = session_catalog.clone();
+        let catalog_writer: Arc<dyn CatalogWriter> = session_catalog.clone();
+        let authz = authz.with_catalog(catalog_reader.clone()).unwrap_or(authz);
+        let active_txns = Arc::new(parking_lot::RwLock::new(HashMap::new()));
         let sequences = Arc::new(sequences::SequenceStore::new(
-            catalog_reader.clone(),
+            session_catalog.clone(),
+            active_txns.clone(),
             kv.clone(),
             txn.clone(),
         ));
@@ -557,6 +581,7 @@ impl MemExecutor {
         let catalog_reader: Arc<dyn CatalogReader> =
             Arc::new(user_types::RelationCatalog(types_catalog.clone()));
         Self {
+            session_catalog,
             iceberg: Default::default(),
             catalog_reader,
             types_catalog,
@@ -566,7 +591,7 @@ impl MemExecutor {
             kv,
             txn,
             sequences,
-            active_txns: parking_lot::RwLock::new(HashMap::new()),
+            active_txns,
             session_vars: parking_lot::RwLock::new(HashMap::new()),
             session_roles: parking_lot::RwLock::new(HashMap::new()),
             restoring: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1769,6 +1794,7 @@ impl MemExecutor {
     /// Writes a row value at `key`, using the session's txn.
     pub(crate) fn write_row(&self, session: &str, key: String, value: String) -> Result<()> {
         let txn_id = self.txn_for(session)?;
+        self.session_catalog.register_write()?;
         self.txn.track_write(txn_id, key.as_bytes().to_vec())?;
         let buffering = self
             .active_txns
@@ -1812,6 +1838,7 @@ impl MemExecutor {
     /// Tombstones `key`, using the session's txn.
     pub(crate) fn delete_row(&self, session: &str, key: String) -> Result<()> {
         let txn_id = self.txn_for(session)?;
+        self.session_catalog.register_write()?;
         self.txn.track_write(txn_id, key.as_bytes().to_vec())?;
         let buffering = self
             .active_txns
@@ -2258,6 +2285,7 @@ impl MemExecutor {
         }
         // A runtime evaluation error anywhere in the statement fails it before
         // the implicit transaction can commit.
+        let _catalog = self.bind_catalog(&ctx.session_id);
         let _env = session_env::install(self.session_env(ctx));
         eval_error::reset();
 
@@ -2339,14 +2367,6 @@ impl MemExecutor {
                 .or_default()
                 .push(notice);
         }
-        // Large-object calls write through the row store from a plan whose
-        // shape reads, so the implicit transaction must also settle when the
-        // statement wrote but `is_read_only` believes it did not.
-        let wrote = self
-            .active_txns
-            .read()
-            .get(&ctx.session_id)
-            .is_some_and(|txn| !txn.write_log.is_empty());
         let mut result = result;
         if let Some(txn_id) = implicit_txn {
             // Deferred constraints are enforced when this statement's
@@ -2364,18 +2384,28 @@ impl MemExecutor {
             {
                 result = Err(error);
             }
-            self.active_txns.write().remove(&ctx.session_id);
+            if result.is_ok()
+                && let Err(error) = self.apply_on_commit(ctx)
+            {
+                result = Err(error);
+            }
+            let active = self
+                .active_txns
+                .write()
+                .remove(&ctx.session_id)
+                .expect("implicit transaction");
+            let wrote = !active.write_log.is_empty() || active.catalog.has_intents();
             self.advisory.end_transaction(&ctx.session_id);
             self.end_transaction_large_objects(&ctx.session_id);
             match &result {
                 Ok(_) => {
-                    let commit_ts = self.commit_or_release(txn_id)?;
-                    if !is_read_only || wrote {
-                        self.commit_released_txn(txn_id, commit_ts)?;
-                    }
-                    self.after_commit(ctx);
+                    self.commit_sql_transaction(txn_id, !is_read_only || wrote)
+                        .inspect_err(|_| {
+                            self.restore_temp(&ctx.session_id, active.temp_before.clone())
+                        })?;
                 }
                 Err(_) => {
+                    self.restore_temp(&ctx.session_id, active.temp_before);
                     let _ = self.txn.abort_txn(txn_id);
                     if !is_read_only || wrote {
                         let _ = self.kv.abort(txn_id);
@@ -2393,6 +2423,7 @@ impl Executor for MemExecutor {
         ctx: &ExecutionContext,
         sql: &str,
     ) -> Result<Vec<Option<String>>> {
+        let _catalog = self.bind_catalog(&ctx.session_id);
         self.infer_sql_parameters(ctx, sql)
     }
 
@@ -2415,6 +2446,7 @@ impl Executor for MemExecutor {
     }
 
     fn execute_physical(&self, ctx: &ExecutionContext, plan: PhysicalPlan) -> Result<Vec<Row>> {
+        let _catalog = self.bind_catalog(&ctx.session_id);
         self.execute_physical_inner(ctx, plan)
     }
 
@@ -2424,6 +2456,7 @@ impl Executor for MemExecutor {
         plan: LogicalPlan,
         sink: &mut dyn RowSink,
     ) -> Result<String> {
+        let _catalog = self.bind_catalog(&ctx.session_id);
         self.stream_or_fallback(ctx, plan, sink)
     }
 

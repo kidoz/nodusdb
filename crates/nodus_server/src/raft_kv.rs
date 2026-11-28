@@ -151,6 +151,14 @@ impl RaftKvEngine {
             .map_or_else(|| self.router.txn_authority_enabled(), |p| p.tracked)
     }
 
+    pub(crate) fn pre_ddl_coordinators_drained(&self) -> bool {
+        let coordinators = self.txn_groups.lock().unwrap();
+        self.router.txn_authority_enabled()
+            && coordinators.values().all(|groups| {
+                !groups.is_empty() && groups.values().all(|participant| participant.tracked)
+            })
+    }
+
     fn record_intent(&self, txn: TxnId, group: &str, key: &[u8], live: bool) {
         if let Some(participant) = self
             .txn_groups
@@ -482,7 +490,118 @@ pub(crate) async fn pending_txn_recovery_loop(
     }
 }
 
+impl RaftKvEngine {
+    fn pending_catalog_snapshot(&self) -> Result<Timestamp> {
+        use nodus_storage_api::catalog::{READ_AT_PREFIX, read_at_owner};
+        if !self
+            .local
+            .key_has_intent(nodus_storage_api::catalog::SQL_STATE_KEY)?
+        {
+            return Ok(u64::MAX);
+        }
+        let mut bound = u64::MAX;
+        for intent in self.local.pending_intents(READ_AT_PREFIX)? {
+            for key in intent.keys {
+                let (snapshot, owner) = read_at_owner(&key)
+                    .ok_or_else(|| anyhow::anyhow!("invalid transactional DDL read marker"))?;
+                anyhow::ensure!(
+                    owner == intent.txn_id.0,
+                    "invalid transactional DDL marker owner"
+                );
+                bound = bound.min(snapshot);
+            }
+        }
+        Ok(bound)
+    }
+}
+
+fn legacy_savepoint_error() -> nodus_storage_api::KvError {
+    anyhow::Error::from(
+        nodus_error::DbError::new("replicated savepoint rollback requires migration-v3")
+            .code("0A000")
+            .hint("Finalize migration-v3 before rolling back writes to a savepoint."),
+    )
+    .into()
+}
+
 impl KvEngine for RaftKvEngine {
+    fn register_legacy_catalog_write(&self, txn: TxnId) -> KvResult<()> {
+        // Select and record the pre-level-5 protocol under txn_groups' lock;
+        // level-6 preflight waits for every such coordinator to finish.
+        {
+            let mut coordinators = self.txn_groups.lock().unwrap();
+            if !self.router.txn_authority_enabled() {
+                coordinators.entry(txn).or_default();
+                return Ok(());
+            }
+        }
+        self.register_pre_ddl_writer(txn)?;
+        Ok(())
+    }
+
+    fn stage_sql_catalog(&self, txn: TxnId, image: Bytes, read_at: Option<u64>) -> KvResult<()> {
+        use nodus_raftstore::txn_participant::{
+            OperationV1,
+            catalog::{CHUNK_BYTES, Transfer, digest},
+        };
+        use nodus_storage_api::{
+            IntentOperation,
+            catalog::{SQL_STATE_KEY, read_at_key},
+        };
+        let key = Bytes::from_static(SQL_STATE_KEY);
+        let marker = read_at.map(|ts| Bytes::from(read_at_key(txn.0, ts)));
+        if image.len() <= CHUNK_BYTES {
+            return match marker {
+                Some(marker) => self.write_intent_batch(
+                    txn,
+                    vec![
+                        IntentOperation::Delete { key: marker },
+                        IntentOperation::Put { key, value: image },
+                    ],
+                ),
+                None => self.write_intent(txn, key, image),
+            };
+        }
+        if image.len() > nodus_storage_api::snapshot::SNAPSHOT_MEMORY_LIMIT {
+            return Err(anyhow::anyhow!("catalog image exceeds the snapshot memory limit").into());
+        }
+        let epoch = self.record_txn_group(txn, META_SHARD)?;
+        self.tracked_enroll(txn, META_SHARD, epoch)?;
+        let submit = |transfer| {
+            self.router.submit(
+                META_SHARD,
+                self.tracked_command(txn, epoch, OperationV1::CatalogTransfer(transfer)),
+            )
+        };
+        for (ordinal, part) in image.chunks(CHUNK_BYTES).enumerate() {
+            submit(Transfer::Part {
+                ordinal: ordinal as u32,
+                bytes: part.to_vec(),
+            })?;
+        }
+        submit(Transfer::Install {
+            len: image.len() as u32,
+            digest: digest(&image),
+            read_at,
+        })?;
+        self.record_intent(txn, META_SHARD, &key, true);
+        if let Some(marker) = marker {
+            self.record_intent(txn, META_SHARD, &marker, true);
+        }
+        Ok(())
+    }
+
+    fn discard_catalog_transfer(&self, txn: TxnId) -> KvResult<()> {
+        use nodus_raftstore::txn_participant::{OperationV1, catalog::Transfer};
+        let epoch = self.record_txn_group(txn, META_SHARD)?;
+        self.tracked_enroll(txn, META_SHARD, epoch)?;
+        self.router.submit(
+            META_SHARD,
+            self.tracked_command(txn, epoch, OperationV1::CatalogTransfer(Transfer::Discard)),
+        )?;
+        Ok(())
+    }
+
     fn get(&self, key: &[u8], read_ts: Timestamp) -> Result<Option<Bytes>> {
         let group_id = self.route(key)?;
         self.engine_for(&group_id).get(key, read_ts)
@@ -669,6 +788,35 @@ impl KvEngine for RaftKvEngine {
         Ok(())
     }
 
+    fn check_savepoint_repair(&self) -> KvResult<()> {
+        if self.router.migration_enabled() || self.router.txn_authority_enabled() {
+            return Ok(());
+        }
+        Err(legacy_savepoint_error())
+    }
+
+    fn clear_intent_v6(&self, txn_id: TxnId, key: Bytes) -> KvResult<()> {
+        use nodus_raftstore::{txn_participant::OperationV1, upgrade};
+        if upgrade::read(self.local.as_ref())?.cluster_version < upgrade::TRANSACTIONAL_DDL_LEVEL
+            || !self.tracks_authority(txn_id)
+        {
+            return self.replace_intent(txn_id, key, IntentReplacement::Clear);
+        }
+        let group = self.route(&key)?;
+        let epoch = self.record_txn_group(txn_id, &group)?;
+        self.tracked_enroll(txn_id, &group, epoch)?;
+        self.router.submit(
+            &group,
+            self.tracked_command(
+                txn_id,
+                epoch,
+                OperationV1::ClearIntentV6 { key: key.to_vec() },
+            ),
+        )?;
+        self.record_intent(txn_id, &group, &key, false);
+        Ok(())
+    }
+
     fn replace_intent(
         &self,
         txn_id: TxnId,
@@ -702,8 +850,9 @@ impl KvEngine for RaftKvEngine {
                 },
             )?;
         } else {
-            self.router
-                .repair_legacy(&group_id, txn_id, key.clone(), replacement)?;
+            // A local repair can reappear even on a singleton when a future
+            // learner replays the retained log. No pre-v3 command encodes it.
+            return Err(legacy_savepoint_error());
         }
         self.record_intent(txn_id, &group_id, &key, live);
         Ok(())
@@ -807,13 +956,25 @@ impl KvEngine for RaftKvEngine {
         Ok(())
     }
 
+    fn catalog_snapshot_bound(&self) -> Result<Timestamp> {
+        self.router.read_barrier(META_SHARD)?;
+        let bound = self.pending_catalog_snapshot()?;
+        for group in self.manager.hosted_group_ids() {
+            if group != META_SHARD {
+                self.router.read_barrier(&group)?;
+            }
+        }
+        Ok(bound)
+    }
+
     fn read_range_barrier(&self, range: KeyRange) -> KvResult<()> {
         self.range_barrier(range)?;
         Ok(())
     }
 
     fn garbage_collect(&self, watermark: Timestamp) -> Result<usize> {
-        self.local.garbage_collect(watermark)
+        self.local
+            .garbage_collect(watermark.min(self.pending_catalog_snapshot()?))
     }
 }
 

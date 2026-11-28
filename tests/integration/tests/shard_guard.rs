@@ -40,11 +40,15 @@ async fn rejected_shard_mutations_preserve_rows_indexes_and_routing() {
     let server = TestServer::start().await.unwrap();
     let client = connect(&server).await;
     client
-        .batch_execute(
-            "CREATE TABLE protected_rows (id INT PRIMARY KEY, note TEXT); \
-         CREATE INDEX protected_note ON protected_rows (note); \
-         INSERT INTO protected_rows VALUES (1, 'before')",
-        )
+        .batch_execute("CREATE TABLE protected_rows (id INT PRIMARY KEY, note TEXT)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("CREATE INDEX protected_note ON protected_rows (note)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO protected_rows VALUES (1, 'before')")
         .await
         .unwrap();
     let http = reqwest::Client::new();

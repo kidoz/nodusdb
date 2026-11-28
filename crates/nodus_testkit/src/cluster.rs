@@ -314,17 +314,17 @@ impl ClusterFixture {
         // after it has elected itself leader AND bootstrapped the catalog (the
         // `default` database/schema), so queries issued afterward see it. The
         // hardened join backoff tolerates the joiners racing this regardless.
-        let (pgwire_listener, http_listener) = listeners.remove(0);
+        let mut listeners = listeners.into_iter();
+        let (pgwire_listener, http_listener) = listeners.next().expect("seed listener");
         fixture.nodes[0]
             .launch_with_listeners(pgwire_listener, http_listener)
             .await?;
         if !fixture.wait_ready(0, Duration::from_secs(30)).await {
             anyhow::bail!("seed node did not become ready");
         }
-        for i in 1..n {
-            let (pgwire_listener, http_listener) = listeners.remove(0);
-            fixture.nodes[i]
-                .launch_with_listeners(pgwire_listener, http_listener)
+        for (node, (pgwire_listener, http_listener)) in fixture.nodes[1..].iter_mut().zip(listeners)
+        {
+            node.launch_with_listeners(pgwire_listener, http_listener)
                 .await?;
         }
 
@@ -335,6 +335,57 @@ impl ClusterFixture {
             anyhow::bail!("cluster did not reach {n}-node membership in time");
         }
         Ok(fixture)
+    }
+
+    /// Finalize the production upgrade sequence through the named target on
+    /// this fixture's mTLS members. The initial seed must still lead meta.
+    pub async fn upgrade_to(&self, target: &str) -> Result<()> {
+        let members = self
+            .nodes
+            .iter()
+            .map(|node| node.node_id)
+            .collect::<Vec<_>>();
+        let seed = self.nodes[0].http_addr().parse()?;
+        if target == "transactional-ddl-v6" {
+            crate::upgrade::finalize_through(
+                seed,
+                Some(ADMIN_TOKEN),
+                &members,
+                "transaction-authority-v5",
+            )
+            .await?;
+            self.wait_for_local_cluster_version(5).await?;
+        }
+        crate::upgrade::finalize_through(seed, Some(ADMIN_TOKEN), &members, target).await?;
+        if target == "transactional-ddl-v6" {
+            self.wait_for_local_cluster_version(6).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_local_cluster_version(&self, level: u64) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let levels = self
+                .nodes
+                .iter()
+                .map(|node| {
+                    node.running
+                        .as_ref()
+                        .context("upgrade member stopped")?
+                        .handle
+                        .local_cluster_version()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if levels.iter().all(|v| *v >= level) {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "cluster level {level} did not reach every member: {levels:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Fetches a node's `/api/v1/cluster/overview` (the unauthenticated
@@ -423,15 +474,11 @@ impl ClusterFixture {
     /// Authenticated admin `POST` to node `idx`, returning the JSON body.
     pub async fn admin_post(&self, idx: usize, path: &str) -> Result<serde_json::Value> {
         let url = format!("http://{}{}", self.nodes[idx].http_addr(), path);
-        Ok(self
-            .http
-            .post(url)
-            .bearer_auth(ADMIN_TOKEN)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let response = self.http.post(url).bearer_auth(ADMIN_TOKEN).send().await?;
+        if let Err(error) = response.error_for_status_ref() {
+            return Err(anyhow::Error::new(error).context(response.text().await?));
+        }
+        Ok(response.json().await?)
     }
 
     /// Authenticated admin `POST` with a JSON body to node `idx`, returning the

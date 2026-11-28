@@ -33,7 +33,9 @@ fn npgsql_matrix() -> Vec<(String, String)> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_dotnet_npgsql_driver_matrix() {
-    let server = TestServer::start().await.expect("server starts");
+    let server = TestServer::start_with_transactional_ddl()
+        .await
+        .expect("server starts");
 
     let conn_str = format!(
         "host={} port={} user=nodus password=nodus dbname=default",

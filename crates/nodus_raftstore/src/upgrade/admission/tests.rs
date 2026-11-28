@@ -516,24 +516,32 @@ fn sequential_finalization_preserves_admission_and_survives_reopen() {
 
 #[test]
 fn level_five_admission_and_learner_promotion_require_transaction_readers() {
-    let mut a = authority();
-    a.cluster_version = TXN_AUTHORITY_LEVEL;
-    let good = approval(&a);
-    for member in 0..2 {
-        let mut bad = good.clone();
-        bad.reports[member].txn_authority_version = None;
-        assert!(transition(&a, None, &bad, &a.membership, 11).is_err());
+    for (level, old_reader) in [
+        (TXN_AUTHORITY_LEVEL, None),
+        (TRANSACTIONAL_DDL_LEVEL, Some(TXN_AUTHORITY_VERSION)),
+    ] {
+        let mut a = authority();
+        a.cluster_version = level;
+        let good = approval(&a);
+        for member in 0..2 {
+            let mut bad = good.clone();
+            bad.reports[member].txn_authority_version = old_reader;
+            assert!(transition(&a, None, &bad, &a.membership, 11).is_err());
+        }
+        let approved = transition(&a, None, &good, &a.membership, 11).unwrap();
+        assert_eq!(
+            approved.admitted[&2].report.txn_authority_version,
+            Some(CATALOG_TXN_READER)
+        );
+        let learner = membership(vec![[1].into()], true);
+        let good = command(Some(&approved), OperationV1::Promote, learner.clone());
+        for member in 0..2 {
+            let mut bad = good.clone();
+            bad.reports[member].txn_authority_version = old_reader;
+            assert!(transition(&a, Some(approved.clone()), &bad, &learner, 12).is_err());
+        }
+        assert!(transition(&a, Some(approved), &good, &learner, 12).is_ok());
     }
-    let approved = transition(&a, None, &good, &a.membership, 11).unwrap();
-    assert_eq!(approved.admitted[&2].report.txn_authority_version, Some(1));
-    let learner = membership(vec![[1].into()], true);
-    let good = command(Some(&approved), OperationV1::Promote, learner.clone());
-    for member in 0..2 {
-        let mut bad = good.clone();
-        bad.reports[member].txn_authority_version = None;
-        assert!(transition(&a, Some(approved.clone()), &bad, &learner, 12).is_err());
-    }
-    assert!(transition(&a, Some(approved), &good, &learner, 12).is_ok());
 }
 
 #[test]

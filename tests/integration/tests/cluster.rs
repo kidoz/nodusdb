@@ -689,7 +689,11 @@ async fn restore_on_a_cluster_requires_a_fresh_cluster() {
     // With data present, the freshness gate refuses before loading the backup.
     let client = cluster.pg_client(0).await.unwrap();
     client
-        .batch_execute("CREATE TABLE guard_t (id INT PRIMARY KEY); INSERT INTO guard_t VALUES (1)")
+        .batch_execute("CREATE TABLE guard_t (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    client
+        .batch_execute("INSERT INTO guard_t VALUES (1)")
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;

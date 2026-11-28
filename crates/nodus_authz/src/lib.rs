@@ -109,6 +109,10 @@ pub struct AuthzExplanation {
 }
 
 pub trait AuthzEngine: Send + Sync {
+    fn with_catalog(&self, _catalog: Arc<dyn CatalogReader>) -> Option<Arc<dyn AuthzEngine>> {
+        None
+    }
+
     fn authorize(&self, request: AuthzRequest) -> Result<AuthzDecision>;
     /// Authorizes delegation of every validated, expanded privilege on one
     /// resource. Engines without grant-option support require grant management.
@@ -227,6 +231,10 @@ impl DefaultAuthzEngine {
 }
 
 impl AuthzEngine for DefaultAuthzEngine {
+    fn with_catalog(&self, catalog: Arc<dyn CatalogReader>) -> Option<Arc<dyn AuthzEngine>> {
+        Some(Arc::new(Self::new(catalog)))
+    }
+
     fn authorize(&self, request: AuthzRequest) -> Result<AuthzDecision> {
         // Deny-by-default: a request is allowed only when a grant on the
         // resource matches the principal (directly or via one of its roles).

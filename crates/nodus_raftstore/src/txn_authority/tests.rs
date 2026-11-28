@@ -57,6 +57,64 @@ fn preparing(kv: &dyn KvEngine, txn: Uuid) -> RecordV1 {
 }
 
 #[test]
+fn ddl_upgrade_fences_late_legacy_begin_and_drains_decisions() {
+    use crate::upgrade::{self, CapabilityV1, Phase, TRANSACTIONAL_DDL_LEVEL};
+    let kv = MemKvEngine::new();
+    let session = Uuid::new_v4();
+    let mut report = CapabilityV1::local(1, session);
+    report.ready_for_finalize = true;
+    let store_gate = |level, phase, revision| {
+        let gate = upgrade::RecordV1 {
+            version: 1,
+            revision,
+            phase,
+            cluster_version: level,
+            session,
+            membership: openraft::StoredMembership::new(
+                None,
+                openraft::Membership::new(
+                    vec![[1].into()],
+                    BTreeMap::from([(1, openraft::BasicNode::new("one"))]),
+                ),
+            ),
+            reports: BTreeMap::from([(1, report.clone())]),
+        };
+        let id = TxnId::new();
+        kv.write_intent(
+            id,
+            Bytes::from_static(upgrade::KEY),
+            serde_json::to_vec(&gate).unwrap().into(),
+        )
+        .unwrap();
+        kv.commit(id, revision).unwrap();
+    };
+    store_gate(5, Phase::Finalized, 1);
+    let registered = Uuid::new_v4();
+    assert!(catalog_writers_drained(&kv).unwrap());
+    let pending = preparing(&kv, registered);
+    assert!(!catalog_writers_drained(&kv).unwrap());
+
+    store_gate(5, Phase::RollingNodes, 5);
+    let legacy = begin(Uuid::new_v4());
+    let guarded = CommandV1 {
+        operation: OperationV1::BeginCatalogAware { owner: owner(10) },
+        ..legacy.clone()
+    };
+    assert!(!apply(&kv, &legacy, 6).unwrap().success);
+    assert!(!apply(&kv, &guarded, 7).unwrap().success);
+    let decision = command(&pending, OperationV1::Commit { commit_ts: 42 });
+    assert!(apply(&kv, &decision, 8).unwrap().success);
+    assert!(
+        !catalog_writers_drained(&kv).unwrap(),
+        "a terminal decision still needs every participant acknowledgement"
+    );
+
+    store_gate(TRANSACTIONAL_DDL_LEVEL, Phase::Finalized, 9);
+    assert!(!apply(&kv, &legacy, 10).unwrap().success);
+    assert!(apply(&kv, &guarded, 11).unwrap().success);
+}
+
+#[test]
 fn first_decision_wins_in_both_orders_and_terminal_records_never_reopen() {
     for commit_first in [false, true] {
         let kv = MemKvEngine::new();

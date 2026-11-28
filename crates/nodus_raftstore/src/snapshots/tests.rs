@@ -458,3 +458,71 @@ fn mvcc_codec_rejects_conflicting_intents_and_duplicate_timestamps() {
     }];
     assert!(v2::canonicalize(std::slice::from_mut(&mut row)).is_err());
 }
+
+#[tokio::test]
+async fn catalog_snapshot_keeps_sql_history_and_legacy_clock_domains_separate() {
+    use nodus_catalog::{
+        CatalogReader, CatalogWriter, CreateDatabaseRequest, DatabaseId, MemoryCatalog,
+    };
+    use nodus_storage_api::catalog::{SQL_STATE_KEY, STATE_KEY, read_at};
+    let kv = Arc::new(MemKvEngine::new());
+    let cat = Arc::new(MemoryCatalog::new());
+    for (name, key, version) in [
+        ("legacy", STATE_KEY, 20_000),
+        ("first_sql", SQL_STATE_KEY, 100),
+        ("second_sql", SQL_STATE_KEY, 110),
+    ] {
+        cat.create_database(CreateDatabaseRequest {
+            id: DatabaseId::new(),
+            name: name.into(),
+            owner_role_id: None,
+        })
+        .unwrap();
+        let txn = TxnId::new();
+        kv.write_intent(
+            txn,
+            Bytes::from_static(key),
+            cat.export_raft_catalog().unwrap().into(),
+        )
+        .unwrap();
+        kv.commit(txn, version).unwrap();
+    }
+    let mut source = NodusRaftStore::with_kv_and_catalog(kv, cat.clone(), cat)
+        .unwrap()
+        .with_snapshot_group("shard-meta")
+        .with_snapshot_compatibility(Arc::new(Compatibility {
+            finalized: std::sync::atomic::AtomicU64::new(6),
+            formats: std::sync::Mutex::new(BTreeMap::from([(1, 2)])),
+        }));
+    source.state_machine.write().await.last_membership = StoredMembership::new(
+        None,
+        openraft::Membership::new(
+            vec![[1].into()],
+            BTreeMap::from([(1, openraft::BasicNode::new("meta"))]),
+        ),
+    );
+    let snapshot = source.build_snapshot().await.unwrap();
+    let target = Arc::new(MemKvEngine::new());
+    let live = Arc::new(MemoryCatalog::new());
+    let mut receiver =
+        NodusRaftStore::with_kv_and_catalog(target.clone(), live.clone(), live.clone())
+            .unwrap()
+            .with_snapshot_group("shard-meta");
+    receiver
+        .install_snapshot(&snapshot.meta, snapshot.snapshot)
+        .await
+        .unwrap();
+    assert!(live.get_database("second_sql").is_ok());
+    let before_sql =
+        MemoryCatalog::from_raft_catalog(&read_at(target.as_ref(), 99).unwrap().unwrap()).unwrap();
+    assert!(before_sql.get_database("legacy").is_ok());
+    assert!(before_sql.get_database("first_sql").is_err());
+    let at_first_sql =
+        MemoryCatalog::from_raft_catalog(&read_at(target.as_ref(), 100).unwrap().unwrap()).unwrap();
+    assert!(at_first_sql.get_database("first_sql").is_ok());
+    assert!(at_first_sql.get_database("second_sql").is_err());
+    let legacy =
+        MemoryCatalog::from_raft_catalog(&target.get(STATE_KEY, u64::MAX).unwrap().unwrap())
+            .unwrap();
+    assert!(legacy.get_database("first_sql").is_err());
+}

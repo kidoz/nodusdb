@@ -44,10 +44,10 @@ neither a working-tree candidate nor diagnostic restart workarounds. Acceptance
 requires `matrix_completed: true`, `passed: true`, fourteen historical level-2
 checks and no blockers. The pinned admission reader supports level 2; it cannot
 qualify levels 3–5.
-The current working-tree `--candidate` gate requires twenty-four checks, adding
+The current working-tree `--candidate` gate requires twenty-seven checks. It includes
 transaction-authority-v5 qualification with a separately pinned level-4 reader,
 `1f458b41ee130f2c7a8df85cd4ab8ac9119d3d2e`, as the incompatible executable.
-Its binary, lock and compiler hashes are retained in `transaction-baseline.json`.
+Its binary, lock and compiler hashes are retained in `transaction-baseline.json`. The level 6 gate uses level 5 revision `64cdf06a4448ccefa6102b1e5603815305c7304d` and records its hashes in `ddl-baseline.json`. The final three checks cover refusal with a level 5 reader present, replicated schema and row publication after level 6 finalization, and refusal to restart an upgraded data directory using the previous reader.
 
 ## Pinned sources
 

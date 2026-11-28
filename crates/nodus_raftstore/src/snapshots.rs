@@ -6,7 +6,8 @@ pub(crate) mod v2;
 use super::*;
 use nodus_storage_api::{SnapshotRow, SnapshotScope, snapshot::SNAPSHOT_MEMORY_LIMIT};
 
-const CATALOG_KEY: &[u8] = b"\0catalog\0state";
+use nodus_storage_api::catalog::SQL_STATE_KEY;
+pub(super) use nodus_storage_api::catalog::STATE_KEY as CATALOG_KEY;
 
 // Remove abandoned private files on every return path. Durable publication
 // renames the file, so cleanup after success is a harmless missing-file removal.
@@ -83,6 +84,48 @@ fn sync_dir(path: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn validate_control(kv: &dyn KvEngine, row: &SnapshotRow) -> anyhow::Result<()> {
+    if row.key.as_ref() == catalog_apply::LAST_WRITE_KEY {
+        for version in &row.versions {
+            anyhow::ensure!(
+                !version.is_intent
+                    && version.value.as_deref() == Some(version.version.to_be_bytes().as_slice()),
+                "invalid catalog writer watermark"
+            );
+        }
+        let latest = row
+            .versions
+            .iter()
+            .map(|v| v.version)
+            .max()
+            .ok_or_else(|| anyhow::anyhow!("empty catalog writer watermark"))?;
+        if let Some(current) = kv.get(catalog_apply::LAST_WRITE_KEY, u64::MAX)? {
+            anyhow::ensure!(
+                current.len() == 8 && current.as_ref() <= latest.to_be_bytes().as_slice(),
+                "snapshot would roll back catalog writer watermark"
+            );
+        }
+        return Ok(());
+    }
+    let guard_owner = if let Some(suffix) = row.key.strip_prefix(catalog_apply::WRITER_PREFIX) {
+        Some(uuid::Uuid::from_slice(suffix)?)
+    } else if row.key.starts_with(catalog_apply::READ_AT_PREFIX) {
+        Some(
+            nodus_storage_api::catalog::read_at_owner(&row.key)
+                .ok_or_else(|| anyhow::anyhow!("invalid catalog read marker"))?
+                .1,
+        )
+    } else {
+        None
+    };
+    if let Some(owner) = guard_owner {
+        anyhow::ensure!(
+            row.versions
+                .iter()
+                .all(|v| v.value.is_none() && (!v.is_intent || v.txn_id == Some(TxnId(owner)))),
+            "invalid catalog transaction guard"
+        );
+        return Ok(());
+    }
     if row.key.starts_with(txn_resolution::PREFIX) {
         anyhow::ensure!(
             !row.versions.iter().any(|v| v.is_intent),
@@ -91,6 +134,7 @@ fn validate_control(kv: &dyn KvEngine, row: &SnapshotRow) -> anyhow::Result<()> 
         return Ok(());
     }
     if migration::is_control_key(&row.key)
+        || row.key.as_ref() == SQL_STATE_KEY
         || row.key.as_ref() == CATALOG_KEY
         || row.key.starts_with(b"\x01upgrade/")
     {
@@ -107,6 +151,22 @@ fn validate_control(kv: &dyn KvEngine, row: &SnapshotRow) -> anyhow::Result<()> 
             .value
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("deleted control/catalog snapshot state"))?;
+        if row.key.as_ref() == CATALOG_KEY || row.key.as_ref() == SQL_STATE_KEY {
+            if row.key.as_ref() == SQL_STATE_KEY {
+                anyhow::ensure!(
+                    nodus_storage_api::catalog::latest_version(kv)? <= latest.version,
+                    "snapshot would regress SQL catalog state"
+                );
+            }
+            for version in &row.versions {
+                let bytes = version
+                    .value
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("deleted catalog snapshot version"))?;
+                nodus_catalog::MemoryCatalog::from_raft_catalog(bytes)?;
+            }
+            return Ok(());
+        }
         if row.key.as_ref() == upgrade::KEY {
             upgrade::validate_snapshot(kv, bytes, None)?;
         } else if row.key.as_ref() == upgrade::admission::KEY {
@@ -179,6 +239,8 @@ impl NodusRaftStore {
             .iter()
             .filter(|r| {
                 r.key.as_ref() == CATALOG_KEY
+                    || r.key.as_ref() == SQL_STATE_KEY
+                    || r.key.as_ref() == catalog_apply::LAST_WRITE_KEY
                     || migration::is_control_key(&r.key)
                     || r.key.starts_with(b"\x01upgrade/")
             })
@@ -192,18 +254,41 @@ impl NodusRaftStore {
         }
         let catalog = sm.catalog_reader.as_ref().map(|c| c.export_snapshot());
         if let Some(catalog) = &sm.catalog_reader {
+            let has_sql_catalog = rows.iter().any(|r| r.key.as_ref() == SQL_STATE_KEY);
+            if has_sql_catalog && !use_v2 {
+                return Err(
+                    SnapshotDeferred("SQL catalog history requires an MVCC snapshot").into(),
+                );
+            }
+            let current_key = if has_sql_catalog {
+                SQL_STATE_KEY
+            } else {
+                CATALOG_KEY
+            };
             let durable = catalog.export_raft_catalog()?;
-            let version = rows
-                .iter()
-                .find(|r| r.key.as_ref() == CATALOG_KEY)
-                .and_then(|r| r.versions.iter().map(|v| v.version).max())
-                .unwrap_or(sm.last_applied_log.map_or(0, |l| l.index));
-            rows.retain(|r| r.key.as_ref() != CATALOG_KEY);
-            rows.push(SnapshotRow::committed(
-                Bytes::from_static(CATALOG_KEY),
-                Bytes::from(durable),
-                version,
-            ));
+            if let Some(row) = rows.iter_mut().find(|r| r.key.as_ref() == current_key) {
+                // Level-six SQL snapshots read older catalog descriptors by
+                // MVCC timestamp. A v2 transfer must preserve those versions.
+                let latest = row
+                    .versions
+                    .iter_mut()
+                    .max_by_key(|v| v.version)
+                    .ok_or_else(|| anyhow::anyhow!("missing committed catalog version"))?;
+                anyhow::ensure!(
+                    !latest.is_intent && latest.value.is_some(),
+                    "invalid catalog projection"
+                );
+                latest.value = Some(durable);
+                if !use_v2 {
+                    row.versions = vec![latest.clone()];
+                }
+            } else {
+                rows.push(SnapshotRow::committed(
+                    Bytes::from_static(CATALOG_KEY),
+                    Bytes::from(durable),
+                    sm.last_applied_log.map_or(0, |l| l.index),
+                ));
+            }
         }
         rows.sort_by(|a, b| a.key.cmp(&b.key));
         nodus_storage_api::snapshot::check_snapshot_size(&rows)?;
@@ -402,7 +487,7 @@ impl NodusRaftStore {
         }
         if use_v2 && catalog_header.is_some() {
             anyhow::ensure!(
-                rows.contains_key(CATALOG_KEY),
+                rows.contains_key(CATALOG_KEY) || rows.contains_key(SQL_STATE_KEY),
                 "MVCC snapshot is missing durable catalog"
             );
         }
@@ -410,6 +495,12 @@ impl NodusRaftStore {
             .kv
             .clone()
             .ok_or_else(|| anyhow::anyhow!("snapshot requires storage"))?;
+        if rows.contains_key(SQL_STATE_KEY) && kv.get(CATALOG_KEY, u64::MAX)?.is_some() {
+            anyhow::ensure!(
+                rows.contains_key(CATALOG_KEY),
+                "snapshot omits the frozen legacy catalog baseline"
+            );
+        }
         txn_resolution::validate_snapshot(
             kv.as_ref(),
             &rows,
@@ -417,7 +508,10 @@ impl NodusRaftStore {
         )?;
         for row in kv.snapshot_rows(&scope)? {
             anyhow::ensure!(
-                !(migration::is_control_key(&row.key) || row.key.starts_with(b"\x01upgrade/"))
+                !(migration::is_control_key(&row.key)
+                    || row.key.as_ref() == catalog_apply::LAST_WRITE_KEY
+                    || row.key.as_ref() == SQL_STATE_KEY
+                    || row.key.starts_with(b"\x01upgrade/"))
                     || rows.contains_key(&row.key)
                     || txn_resolution::can_omit(&row.key, &rows)?,
                 "snapshot missing migration or upgrade state"
@@ -464,7 +558,8 @@ impl NodusRaftStore {
         let durable_catalog =
             if let (Some(cat), Some(header)) = (&sm.catalog_writer, catalog_header) {
                 match rows
-                    .get(CATALOG_KEY)
+                    .get(SQL_STATE_KEY)
+                    .or_else(|| rows.get(CATALOG_KEY))
                     .and_then(|r| {
                         r.versions
                             .iter()

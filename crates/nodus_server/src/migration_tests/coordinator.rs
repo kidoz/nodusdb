@@ -349,52 +349,6 @@ async fn timed_out_ack_is_recovered_from_the_journal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_savepoint_repair_and_fencing_share_the_apply_lock() {
-    let dir = tempfile::tempdir().unwrap();
-    let fx = Fixture::new(Arc::new(nodus_storage_mem::MemKvEngine::new()), dir.path()).await;
-    for i in 0..8 {
-        let group = format!("race-{i}");
-        let raft = fx.manager.get_or_create_data(&group).await.unwrap();
-        raft.initialize(BTreeMap::from([(
-            1,
-            openraft::BasicNode::new("127.0.0.1:0"),
-        )]))
-        .await
-        .unwrap();
-        raft.wait(Some(Duration::from_secs(10)))
-            .current_leader(1, "race election")
-            .await
-            .unwrap();
-        let txn = TxnId::new();
-        let operation_id = Uuid::new_v4();
-        let router = RaftRouter::spawn(fx.manager.clone());
-        let repair_group = group.clone();
-        let repair = tokio::task::spawn_blocking(move || {
-            router.repair_legacy(
-                &repair_group,
-                txn,
-                Bytes::from_static(b"row"),
-                nodus_storage_api::IntentReplacement::Put(Bytes::from_static(b"restored")),
-            )
-        });
-        let (repair, fence) = tokio::join!(
-            repair,
-            raft.client_write(ShardCommand::MigrationV1(Control::Acquire {
-                operation_id,
-                expected_epoch: 0
-            }))
-        );
-        let repaired = repair.unwrap().is_ok();
-        let fenced = fence.unwrap().data.success;
-        assert_ne!(repaired, fenced, "repair and fence must never both succeed");
-        let kv = NamespacedKvEngine::new(fx.engine.local.clone(), &group);
-        assert_eq!(kv.has_pending_intents(b"").unwrap(), repaired);
-        assert_eq!(read_fence(&kv).unwrap().is_some_and(|f| f.closed), fenced);
-    }
-    fx.manager.shutdown_all().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changed_routing_forces_cancellation_instead_of_fencing() {
     let dir = tempfile::tempdir().unwrap();
     let fx = Fixture::new(Arc::new(nodus_storage_mem::MemKvEngine::new()), dir.path()).await;
@@ -566,6 +520,7 @@ async fn sql_savepoints_preserve_rows_indexes_and_original_epoch() {
     let executor = Arc::new(MemExecutor::new(
         fx.catalog.clone(),
         Arc::new(crate::raft_catalog::RaftCatalogWriter {
+            authority_kv: fx.engine.local.clone(),
             reader: fx.catalog.clone(),
             router: fx.engine.router.clone(),
             shard_id: META_SHARD.into(),

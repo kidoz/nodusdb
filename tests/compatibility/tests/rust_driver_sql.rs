@@ -19,7 +19,11 @@ where
         // the normal test target always starts a fresh NodusDB server.
         let reference = std::env::var("NODUS_SQL_REFERENCE_URL").ok();
         let server = if reference.is_none() {
-            Some(TestServer::start().await.expect("start isolated NodusDB"))
+            Some(
+                TestServer::start_with_transactional_ddl()
+                    .await
+                    .expect("start isolated NodusDB"),
+            )
         } else {
             None
         };

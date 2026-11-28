@@ -291,38 +291,13 @@ impl MultiRaftManager {
             .ok_or_else(|| anyhow::anyhow!("raft group '{group}' not found"))
     }
 
-    /// Pre-activation savepoint behavior remains local, but now shares the
-    /// participant apply lock with fence acquisition. Active protocol repairs
-    /// must instead be replicated with EpochRepairV2.
-    pub(crate) async fn repair_legacy(
-        &self,
-        group: &str,
-        txn: nodus_storage_api::TxnId,
-        key: bytes::Bytes,
-        replacement: nodus_storage_api::IntentReplacement,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            !key.starts_with(b"\x01migration/") && !key.starts_with(b"\x01upgrade/"),
-            "reserved migration key"
-        );
-        let machine = self.machine(group).await?;
-        let sm = machine.write().await;
-        let kv = sm
-            .kv
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("participant storage is absent"))?;
-        nodus_raftstore::txn_participant::validate_legacy_repair(kv.as_ref(), txn, &key)?;
-        anyhow::ensure!(
-            nodus_raftstore::migration::read_fence(kv.as_ref())?.is_none(),
-            "shard routing changed: epoch required for savepoint repair"
-        );
-        kv.replace_intent(txn, key, replacement)?;
-        Ok(())
-    }
-
     /// This node's cluster id. It is the value shard placements are keyed by:
     /// `reconcile`, `split_shard`, and `merge_shards` all decide locality by
     /// comparing a placement string against `node_id().to_string()`.
+    pub(crate) fn check_ddl_preflight(&self, report: &mut nodus_raftstore::upgrade::CapabilityV1) {
+        self.state.check_ddl_preflight(report);
+    }
+
     pub fn node_id(&self) -> u64 {
         self.node_id
     }

@@ -699,8 +699,7 @@ impl MemExecutor {
         Ok(QueryOutput::tag("CREATE SEQUENCE"))
     }
 
-    /// Creates a sequence relation holding `state`. Its state is committed at
-    /// once, like the catalog entry, so the two never disagree.
+    /// Creates the sequence descriptor and its initial row in the SQL transaction.
     pub(crate) fn create_sequence(
         &self,
         ctx: &ExecutionContext,
@@ -734,7 +733,11 @@ impl MemExecutor {
         let tbl = self
             .catalog_reader
             .get_table(db_name, schema_name, table_only)?;
-        self.sequences.initialize(&tbl, &state)
+        self.write_row(
+            &ctx.session_id,
+            format!("{}:0", tbl.id),
+            serde_json::to_string(&state.to_row())?,
+        )
     }
 
     /// `DROP SEQUENCE`.
@@ -791,7 +794,7 @@ impl MemExecutor {
             Err(_) => anyhow::bail!("relation \"{sequence}\" does not exist"),
         };
         self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
-        self.sequences.alter(&name, &change)?;
+        self.sequences.alter(&ctx.session_id, &name, &change)?;
         if let Some(new_name) = change.rename {
             if self
                 .catalog_reader

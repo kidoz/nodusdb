@@ -137,11 +137,13 @@ public class JdbcFeatureCoverageTest {
         try (Connection conn = getConnection()) {
             // This tests whether NodusDB correctly processes BEGIN, COMMIT, ROLLBACK 
             // and SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL
+            try (Statement setup = conn.createStatement()) {
+                setup.execute("CREATE TABLE IF NOT EXISTS test_tx (id INT)");
+            }
             conn.setAutoCommit(false);
             conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            
+
             try (Statement stmt = conn.createStatement()) {
-                stmt.execute("CREATE TABLE IF NOT EXISTS test_tx (id INT)");
                 stmt.execute("INSERT INTO test_tx (id) VALUES (999)");
             }
             conn.rollback();

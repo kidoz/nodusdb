@@ -26,7 +26,11 @@ pub const WRITE_BATCH_VERSION: u64 = 4;
 pub const TXN_AUTHORITY_TARGET: &str = "transaction-authority-v5";
 pub const TXN_AUTHORITY_LEVEL: u64 = 5;
 pub const TXN_AUTHORITY_VERSION: u64 = 1;
-pub const MAX_CLUSTER_VERSION: u64 = TXN_AUTHORITY_LEVEL;
+pub const TRANSACTIONAL_DDL_TARGET: &str = "transactional-ddl-v6";
+pub const TRANSACTIONAL_DDL_LEVEL: u64 = 6;
+/// Transaction reader v2 publishes a committed SQL catalog image on apply.
+pub const CATALOG_TXN_READER: u64 = 2;
+pub const MAX_CLUSTER_VERSION: u64 = TRANSACTIONAL_DDL_LEVEL;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProbeV1 {
@@ -52,6 +56,9 @@ pub struct CapabilityV1 {
     /// Reader and authenticated-peer support; omitted by older binaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub txn_authority_version: Option<u64>,
+    /// This voter/learner has durably applied the in-progress level-6 upgrade.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub catalog_transition_applied: bool,
 }
 fn is_zero(value: &u16) -> bool {
     *value == 0
@@ -67,12 +74,37 @@ pub fn require_txn_reader(report: &CapabilityV1) -> Result<()> {
     Ok(())
 }
 
+pub fn require_reader_for_level(report: &CapabilityV1, level: u64) -> Result<()> {
+    if level >= TRANSACTIONAL_DDL_LEVEL {
+        ensure!(
+            report.txn_authority_version >= Some(CATALOG_TXN_READER),
+            "transactional-ddl-v6 requires an authenticated transaction protocol version 2 reader on every voter and learner"
+        );
+    } else if level >= TXN_AUTHORITY_LEVEL {
+        require_txn_reader(report)?;
+    }
+    Ok(())
+}
+
+pub fn catalog_upgrade_in_flight(record: &RecordV1) -> bool {
+    record.cluster_version == TXN_AUTHORITY_LEVEL
+        && matches!(record.phase, Phase::RollingNodes | Phase::ReadyToFinalize)
+}
+
+/// The first command of a new upgrade and all subsequent consensus traffic
+/// require readers for the target, even before new writers are enabled.
+pub fn consensus_level(record: &RecordV1) -> u64 {
+    record.cluster_version
+        + u64::from(matches!(
+            record.phase,
+            Phase::RollingNodes | Phase::ReadyToFinalize
+        ))
+}
+
 /// An in-flight level-5 upgrade already requires its verified readers for
 /// consensus traffic, without enabling new transaction writers before finalize.
 pub fn requires_txn_reader(record: &RecordV1) -> bool {
-    record.cluster_version >= TXN_AUTHORITY_LEVEL
-        || (record.cluster_version == TXN_AUTHORITY_LEVEL - 1
-            && matches!(record.phase, Phase::RollingNodes | Phase::ReadyToFinalize))
+    consensus_level(record) >= TXN_AUTHORITY_LEVEL
 }
 
 impl CapabilityV1 {
@@ -88,7 +120,8 @@ impl CapabilityV1 {
             admission_version: 1,
             migration_version: Some(MIGRATION_VERSION),
             write_batch_version: Some(WRITE_BATCH_VERSION),
-            txn_authority_version: Some(TXN_AUTHORITY_VERSION),
+            txn_authority_version: Some(CATALOG_TXN_READER),
+            catalog_transition_applied: false,
         }
     }
     pub fn validate(&self, node: u64, challenge: Uuid) -> Result<()> {
@@ -328,12 +361,18 @@ fn transition(
                 "write-batching-v4 requires a write batch version 4 report from every voter and learner"
             );
         }
-        if target_level >= TXN_AUTHORITY_LEVEL {
-            require_txn_reader(report)?;
+        require_reader_for_level(report, target_level)?;
+        if target_level == TRANSACTIONAL_DDL_LEVEL && matches!(cmd.operation, OperationV1::Finalize)
+        {
+            ensure!(
+                report.catalog_transition_applied,
+                "transactional DDL finalization requires the durable transition on every voter and learner"
+            );
         }
         // R6a readers discard these optional fields. Keep the immutable base
         // authority identical across both readers; admission has its own ledger.
         let mut report = report.clone();
+        report.catalog_transition_applied = false;
         report.admission_version = 0;
         report.migration_version = None;
         report.write_batch_version = None;
@@ -416,6 +455,18 @@ pub(crate) fn apply(
         return Ok(ShardResponse {
             success: true,
             error: None,
+        });
+    }
+    if cmd.target_level == Some(TRANSACTIONAL_DDL_LEVEL)
+        && matches!(cmd.operation, OperationV1::Finalize)
+        && !crate::txn_authority::catalog_writers_drained(kv)?
+    {
+        return Ok(ShardResponse {
+            success: false,
+            error: Some(
+                "transactional DDL finalization requires all earlier writers to finish and resolve"
+                    .into(),
+            ),
         });
     }
     if matches!(cmd.operation, OperationV1::Start | OperationV1::Rollback) {

@@ -13,6 +13,25 @@ pub(crate) fn warning(message: impl Into<String>, code: &str) -> crate::error_fi
         .severity("WARNING")
 }
 
+/// Catch up remote clocks before choosing the timestamp. The second barrier
+/// orders publication against that fixed cut and catches up data participants.
+fn published_snapshot_cut(
+    txn: &dyn TxnManager,
+    mut barrier: impl FnMut() -> Result<Timestamp>,
+    applied: impl FnOnce() -> Result<Timestamp>,
+) -> Result<Timestamp> {
+    let first_bound = barrier()?;
+    // The coordinator that published the catalog can have a clock ahead of
+    // both this node and the current Raft leader. Honor the applied MVCC time.
+    let applied = applied()?;
+    if applied > txn.clock_now() {
+        txn.observe_timestamp(applied);
+    }
+    let cut = txn.clock_now();
+    let second_bound = barrier()?;
+    Ok(cut.min(first_bound).min(second_bound))
+}
+
 impl MemExecutor {
     /// A transaction for the session, with its default access mode and
     /// isolation level (`default_transaction_read_only`, ...).
@@ -24,6 +43,7 @@ impl MemExecutor {
         explicit: bool,
     ) -> ActiveTxn {
         let mut txn = ActiveTxn::new(txn_id, read_ts, explicit);
+        txn.temp_before = self.temp_relations.lock().get(session_id).cloned();
         let vars = self.session_vars.read();
         let var = |name: &str| vars.get(session_id).and_then(|v| v.get(name)).cloned();
         txn.read_only = var("default_transaction_read_only").as_deref() == Some("on");
@@ -39,6 +59,21 @@ impl MemExecutor {
     }
 
     fn catalog_snapshot_bound(&self) -> Result<u64> {
+        let writer = &self.session_catalog.writer;
+        if writer.catalog_applied_by_storage() && writer.transactional_ddl_for_snapshot()? {
+            return published_snapshot_cut(
+                self.txn.as_ref(),
+                || self.kv.catalog_snapshot_bound(),
+                || {
+                    let catalog = nodus_storage_api::catalog::latest_version(self.kv.as_ref())?;
+                    let writes = nodus_storage_api::catalog::key_version(
+                        self.kv.as_ref(),
+                        nodus_storage_api::catalog::LAST_WRITE_KEY,
+                    )?;
+                    Ok(catalog.max(writes))
+                },
+            );
+        }
         Ok(u64::MAX)
     }
 
@@ -464,13 +499,16 @@ impl MemExecutor {
             let txn = guard.get(&ctx.session_id).expect("checked above");
             (txn.constraint_modes.clone(), txn.deferred_tables.clone())
         };
-        let check = self.check_deferred_constraints(ctx, &modes, &tables);
+        let check = self
+            .check_deferred_constraints(ctx, &modes, &tables)
+            .and_then(|()| self.apply_on_commit(ctx));
         let txn = self
             .active_txns
             .write()
             .remove(&ctx.session_id)
             .expect("checked above");
         if let Err(error) = check {
+            self.restore_temp(&ctx.session_id, txn.temp_before);
             self.restore_settings(ctx, txn.settings_before.clone());
             self.advisory.end_transaction(&ctx.session_id);
             self.end_transaction_cursors(&ctx.session_id, txn.txn_id, false);
@@ -483,11 +521,11 @@ impl MemExecutor {
         // transaction.
         self.restore_settings(ctx, txn.local_settings.clone());
         self.advisory.end_transaction(&ctx.session_id);
-        self.commit_sql_transaction(txn.txn_id, true)?;
+        self.commit_sql_transaction(txn.txn_id, true)
+            .inspect_err(|_| self.restore_temp(&ctx.session_id, txn.temp_before.clone()))?;
         self.end_transaction_cursors(&ctx.session_id, txn.txn_id, true);
         self.end_transaction_large_objects(&ctx.session_id);
         self.deliver_notifications(&ctx.session_id, txn.pending_notifications.clone());
-        self.after_commit(ctx);
         Ok(QueryOutput::tag("COMMIT"))
     }
 
@@ -590,7 +628,9 @@ impl MemExecutor {
         let _publication = self.snapshot_publication.read();
         let commit_ts = self.commit_or_release(txn_id)?;
         if writes {
-            self.commit_released_txn(txn_id, commit_ts)?;
+            self.session_catalog.publish(txn_id, commit_ts, || {
+                self.commit_released_txn(txn_id, commit_ts)
+            })?;
         }
         Ok(())
     }
@@ -629,6 +669,7 @@ impl MemExecutor {
             return Ok(QueryOutput::tag("ROLLBACK"));
         };
         self.stats.rolled_back();
+        self.restore_temp(&ctx.session_id, txn.temp_before);
         // Settings changed in the transaction go back.
         self.restore_settings(ctx, txn.settings_before.clone());
         self.advisory.end_transaction(&ctx.session_id);
@@ -766,6 +807,8 @@ impl MemExecutor {
                 .into()
             })?;
         txn.savepoints.push(SavepointState {
+            catalog: txn.catalog.snapshot()?,
+            temp: self.temp_relations.lock().get(&ctx.session_id).cloned(),
             name,
             write_log_len: txn.write_log.len(),
             overlay: txn.overlay.clone(),
@@ -778,7 +821,7 @@ impl MemExecutor {
         ctx: &ExecutionContext,
         name: String,
     ) -> Result<QueryOutput> {
-        let (txn_id, affected, snapshot, keep_len, keep_savepoints) = {
+        let (txn_id, affected, snapshot, keep_len, keep_savepoints, view, catalog, temp) = {
             let guard = self.active_txns.read();
             let txn = guard
                 .get(&ctx.session_id)
@@ -803,16 +846,31 @@ impl MemExecutor {
                 savepoint.overlay,
                 savepoint.write_log_len,
                 savepoint_idx + 1,
+                txn.catalog.clone(),
+                savepoint.catalog,
+                savepoint.temp,
             )
         };
 
+        if !affected.is_empty() {
+            self.kv.check_savepoint_repair()?;
+        }
+        self.restore_temp(&ctx.session_id, temp);
+        self.session_catalog
+            .restore_savepoint(txn_id, &view, catalog)?;
         let mut unique_keys = affected;
         unique_keys.sort();
         unique_keys.dedup();
+        let use_v6_clear =
+            !unique_keys.is_empty() && self.session_catalog.writer.transactional_ddl()?;
         for key in unique_keys {
             let replacement = match snapshot.get(&key) {
                 Some(Some(value)) => IntentReplacement::Put(Bytes::from(value.clone())),
                 Some(None) => IntentReplacement::Delete,
+                None if use_v6_clear => {
+                    self.kv.clear_intent_v6(txn_id, Bytes::from(key))?;
+                    continue;
+                }
                 None => IntentReplacement::Clear,
             };
             self.kv
@@ -1124,5 +1182,39 @@ impl MemExecutor {
         };
         self.change_setting(ctx, &key, value, local);
         Ok(QueryOutput::tag("SET"))
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn remote_clock_is_observed_before_cut_and_later_publication_cannot_advance_it() {
+        let txn = nodus_txn::MemTxnManager::new();
+        let remote = txn.clock_now() + 5_000_000_000;
+        let later = remote + 5_000_000_000;
+        let mut calls = 0;
+        let cut = published_snapshot_cut(
+            &txn,
+            || {
+                calls += 1;
+                txn.observe_timestamp(if calls == 1 { remote } else { later });
+                Ok(u64::MAX)
+            },
+            || Ok(remote + 1024),
+        )
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(cut >= remote + 1024 && cut < later);
+        assert!(txn.clock_now() >= later);
+
+        for bounds in [[100, u64::MAX], [u64::MAX, 100]] {
+            let mut bounds = bounds.into_iter();
+            assert_eq!(
+                published_snapshot_cut(&txn, || Ok(bounds.next().unwrap()), || Ok(0)).unwrap(),
+                100
+            );
+        }
     }
 }

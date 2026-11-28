@@ -63,6 +63,11 @@ pub struct ServerHandle {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl ServerHandle {
+    /// Read this replica's durable upgrade authority without forwarding to its leader.
+    pub fn local_cluster_version(&self) -> anyhow::Result<u64> {
+        Ok(nodus_raftstore::upgrade::read(self.local_kv.as_ref())?.cluster_version)
+    }
+
     pub fn catalog(&self) -> Arc<nodus_catalog::MemoryCatalog> {
         self.catalog.clone()
     }
@@ -813,6 +818,7 @@ pub async fn run_server_full(
     let advertise_addr = config.cluster.raft_advertise_addr.clone();
     let admin_token = config.admin.token.clone();
     let bootstrap_catalog = catalog.clone();
+    let bootstrap_kv = local_kv.clone();
 
     // Async write-submission actor: bridges the synchronous KV/catalog write
     // traits to async Raft `client_write` without `block_in_place`. Migration
@@ -865,7 +871,15 @@ pub async fn run_server_full(
         recovery_gate: Default::default(),
     });
 
+    let ddl_drain_kv = Arc::downgrade(&raft_kv);
+    raft_state.set_ddl_drain_probe(Arc::new(move || {
+        ddl_drain_kv
+            .upgrade()
+            .is_some_and(|kv| kv.pre_ddl_coordinators_drained())
+    }));
+
     let raft_catalog_writer = Arc::new(crate::raft_catalog::RaftCatalogWriter {
+        authority_kv: local_kv.clone(),
         reader: catalog.clone(),
         router: raft_router.clone(),
         shard_id: crate::multi_raft::META_SHARD.to_string(),
@@ -974,7 +988,19 @@ pub async fn run_server_full(
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
 
-            let bootstrap_commands = bootstrap_catalog_commands(bootstrap_catalog.as_ref());
+            let bootstrap_commands = match nodus_raftstore::upgrade::read(bootstrap_kv.as_ref()) {
+                Ok(authority)
+                    if authority.cluster_version
+                        >= nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL =>
+                {
+                    Vec::new()
+                }
+                Ok(_) => bootstrap_catalog_commands(bootstrap_catalog.as_ref()),
+                Err(error) => {
+                    tracing::error!(%error, "could not establish catalog bootstrap authority");
+                    return;
+                }
+            };
             if bootstrap_commands.is_empty() {
                 tracing::debug!("Bootstrap catalog already exists");
             } else {
@@ -983,9 +1009,16 @@ pub async fn run_server_full(
                     bootstrap_commands.len()
                 );
                 for command in bootstrap_commands {
-                    if let Err(e) = raft_clone.client_write(command).await {
-                        tracing::debug!("Bootstrap catalog command failed: {}", e);
-                        break;
+                    match raft_clone.client_write(command).await {
+                        Ok(response) if response.data.success => {}
+                        Ok(response) => {
+                            tracing::error!(error = ?response.data.error, "bootstrap catalog command rejected");
+                            return;
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "bootstrap catalog command failed");
+                            break;
+                        }
                     }
                 }
             }
@@ -1090,86 +1123,108 @@ pub async fn run_server_full(
         );
         generated
     });
-    // The bootstrap superuser's verifier, as PostgreSQL stores it in
-    // `pg_authid.rolpassword` (its `pg_roles` row shows it as `********`).
-    let admin_verifier = nodus_security::ScramKeys::derive(
-        &admin_password,
-        uuid::Uuid::new_v4().as_bytes().to_vec(),
-        nodus_security::PBKDF2_ITERATIONS,
-    )
-    .to_verifier_string();
-    let admin = match catalog.create_role(CreateRoleRequest {
-        id: nodus_catalog::PrincipalId::new(),
-        name: "nodus".into(),
-        principal_type: PrincipalType::User,
-        database_id: None,
-        attributes: nodus_catalog::RoleAttributes {
-            superuser: true,
-            can_login: true,
-            create_db: true,
-            create_role: true,
-            replication: true,
-            bypass_rls: true,
-            password: Some(admin_verifier),
-            ..Default::default()
-        },
-    }) {
-        Ok(desc) => desc,
-        Err(e) if e.to_string().contains("already exists") => {
-            catalog.get_principal_by_name("nodus")?
+    // A level-six catalog image is authoritative, including explicit grants
+    // and revocations. Never apply local bootstrap writes over that history.
+    catalog.publish_catalog_commit(&mut || {
+        if nodus_raftstore::upgrade::read(local_kv.as_ref())?.cluster_version
+            >= nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL
+            || local_kv
+                .get(nodus_storage_api::catalog::SQL_STATE_KEY, u64::MAX)?
+                .is_some()
+        {
+            return Ok(None);
         }
-        Err(e) => anyhow::bail!("seed admin: {e}"),
-    };
-    tracing::debug!("Admin seeded");
+        // The bootstrap superuser's verifier, as PostgreSQL stores it in
+        // `pg_authid.rolpassword` (its `pg_roles` row shows it as `********`).
+        let admin_verifier = nodus_security::ScramKeys::derive(
+            &admin_password,
+            uuid::Uuid::new_v4().as_bytes().to_vec(),
+            nodus_security::PBKDF2_ITERATIONS,
+        )
+        .to_verifier_string();
+        let admin = match catalog.create_role(CreateRoleRequest {
+            id: nodus_catalog::PrincipalId(uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_OID,
+                b"nodus/bootstrap/admin",
+            )),
+            name: "nodus".into(),
+            principal_type: PrincipalType::User,
+            database_id: None,
+            attributes: nodus_catalog::RoleAttributes {
+                superuser: true,
+                can_login: true,
+                create_db: true,
+                create_role: true,
+                replication: true,
+                bypass_rls: true,
+                password: Some(admin_verifier),
+                ..Default::default()
+            },
+        }) {
+            Ok(desc) => desc,
+            Err(e) if e.to_string().contains("already exists") => {
+                catalog.get_principal_by_name("nodus")?
+            }
+            Err(e) => anyhow::bail!("seed admin: {e}"),
+        };
+        tracing::debug!("Admin seeded");
 
-    // PostgreSQL's default ACL on a database: `PUBLIC` may connect and
-    // create temporary tables. Materialized here so `has_database_privilege`
-    // and `REVOKE ... FROM PUBLIC` behave as they do there.
-    if let Ok(database) = catalog.get_database("default") {
-        let public_id = match catalog.get_principal_by_name(nodus_catalog::PUBLIC_ROLE) {
-            Ok(public) => Some(public.id),
-            Err(_) => catalog
-                .create_role(CreateRoleRequest {
-                    id: nodus_catalog::PrincipalId::new(),
+        // PostgreSQL's default ACL on a database: `PUBLIC` may connect and
+        // create temporary tables. Materialized here so `has_database_privilege`
+        // and `REVOKE ... FROM PUBLIC` behave as they do there.
+        if let Ok(database) = catalog.get_database("default") {
+            let public = match catalog.get_principal_by_name(nodus_catalog::PUBLIC_ROLE) {
+                Ok(public) => public,
+                Err(_) => catalog.create_role(CreateRoleRequest {
+                    id: nodus_catalog::PrincipalId(uuid::Uuid::new_v5(
+                        &uuid::Uuid::NAMESPACE_OID,
+                        b"nodus/bootstrap/public",
+                    )),
                     name: nodus_catalog::PUBLIC_ROLE.to_string(),
                     principal_type: nodus_catalog::PrincipalType::Public,
                     database_id: None,
                     attributes: Default::default(),
-                })
-                .ok()
-                .map(|public| public.id),
-        };
-        if let Some(public_id) = public_id {
-            let grants = catalog
-                .get_grants_for_resource(nodus_catalog::ResourceRef::Database(database.id))
-                .unwrap_or_default();
+                })?,
+            };
+            let resource = nodus_catalog::ResourceRef::Database(database.id);
+            let grants = catalog.get_grants_for_resource(resource.clone())?;
             for privilege in ["CONNECT", "TEMP"] {
                 if !grants.iter().any(|grant| {
-                    grant.principal_id == public_id
+                    grant.principal_id == public.id
                         && grant.privilege.eq_ignore_ascii_case(privilege)
                 }) {
-                    let _ = catalog.grant_privilege(GrantPrivilegeRequest {
+                    catalog.grant_privilege(GrantPrivilegeRequest {
                         id: nodus_catalog::GrantId::new(),
-                        principal_id: public_id,
-                        resource: nodus_catalog::ResourceRef::Database(database.id),
-                        privilege: privilege.to_string(),
+                        principal_id: public.id,
+                        resource: resource.clone(),
+                        privilege: privilege.into(),
                         grantable: false,
                         grantor: None,
-                    });
+                    })?;
                 }
             }
         }
-    }
 
-    // Bootstrap superuser: ALL on System bypasses per-resource grant checks.
-    let _ = catalog.grant_privilege(GrantPrivilegeRequest {
-        id: nodus_catalog::GrantId::new(),
-        principal_id: admin.id,
-        resource: ResourceRef::System,
-        privilege: "ALL".into(),
-        grantable: false,
-        grantor: None,
-    });
+        // Reopening an already seeded store must not rewrite the catalog over
+        // committed or pending user DDL.
+        if !catalog
+            .get_grants_for_resource(ResourceRef::System)?
+            .iter()
+            .any(|grant| {
+                grant.principal_id == admin.id && grant.privilege.eq_ignore_ascii_case("ALL")
+            })
+        {
+            catalog.grant_privilege(GrantPrivilegeRequest {
+                id: nodus_catalog::GrantId::new(),
+                principal_id: admin.id,
+                resource: ResourceRef::System,
+                privilege: "ALL".into(),
+                grantable: false,
+                grantor: None,
+            })?;
+        }
+        Ok(None)
+    })?;
     // A read-only authz engine over the same catalog for the admin explain API.
     let authz = Arc::new(nodus_authz::DefaultAuthzEngine::new(catalog.clone()));
     let authenticator = Arc::new(PasswordAuthenticator::new(catalog.clone()));
