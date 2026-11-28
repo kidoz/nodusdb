@@ -594,6 +594,8 @@ impl ClusterState {
 }
 
 pub struct AppState {
+    /// Immediate health of the locally hosted consensus workers, when present.
+    pub raft_ready: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
     pub is_ready: AtomicBool,
     /// When set, the node is draining and reports not-ready so load balancers
     /// stop sending new traffic. Shared with the admin drain endpoint.
@@ -608,6 +610,7 @@ impl Default for AppState {
         let mut registry = Registry::default();
         let metrics = Metrics::register(&mut registry);
         Self {
+            raft_ready: Default::default(),
             is_ready: AtomicBool::new(false),
             draining: Arc::new(AtomicBool::new(false)),
             registry: std::sync::Mutex::new(registry),
@@ -655,7 +658,7 @@ async fn readyz(
 ) -> Result<&'static str, StatusCode> {
     let ready = state.is_ready.load(Ordering::Acquire);
     let draining = state.draining.load(Ordering::Acquire);
-    if ready && !draining {
+    if ready && !draining && state.raft_ready.get().is_none_or(|check| check()) {
         Ok("OK")
     } else {
         Err(StatusCode::SERVICE_UNAVAILABLE)

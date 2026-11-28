@@ -32,10 +32,17 @@ impl RouteGuard {
 
 fn require_host(manager: &MultiRaftManager, group: &str) -> Result<()> {
     // Unsharded/raw metadata reads also serve bootstrap before meta election.
-    anyhow::ensure!(
-        group == META_SHARD || manager.hosts(group),
-        "shard unavailable: {group} is not hosted on this node; retry after replica reconciliation"
-    );
+    match manager.group_running(group) {
+        Some(true) => {}
+        Some(false) => anyhow::bail!("shard unavailable: local Raft core for {group} has stopped"),
+        None if group == META_SHARD => {}
+        None => anyhow::bail!(
+            "shard unavailable: {group} is not hosted on this node; retry after replica reconciliation"
+        ),
+    }
+    if group != META_SHARD && manager.group_running(META_SHARD) == Some(false) {
+        anyhow::bail!("shard unavailable: local metadata Raft core has stopped");
+    }
     Ok(())
 }
 

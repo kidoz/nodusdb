@@ -11,7 +11,8 @@
 use anyhow::Result;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use nodus_catalog::{ShardId, TableId};
 use nodus_raftstore::NodusRaftStore;
@@ -192,6 +193,8 @@ impl KvEngine for ClockAdvancingKvEngine {
 /// Identifier of the metadata group that owns catalog, RBAC, and cluster state.
 pub const META_SHARD: &str = "shard-meta";
 
+type GroupMachines = HashMap<String, Arc<tokio::sync::RwLock<nodus_raftstore::StateMachine>>>;
+
 /// Owns the shared `RaftState` group map and the machinery to spin up new Raft
 /// groups on demand. Cheap to clone is not required; it is held behind an `Arc`.
 pub struct MultiRaftManager {
@@ -201,12 +204,17 @@ pub struct MultiRaftManager {
     advertise_addr: String,
     config: Arc<openraft::Config>,
     state: RaftState,
+    /// One owner may open or reclaim a given durable namespace at a time.
+    lifecycle: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    /// Shared by independent group operations. Shutdown drains them before
+    /// stopping every registered core and disallowing subsequent opens.
+    stopped: Arc<tokio::sync::RwLock<bool>>,
     /// The node's local KV store; data groups receive namespaced views of it.
     base_kv: Arc<dyn KvEngine>,
     /// Synchronous mirror of the group ids in `state`, so the (synchronous)
     /// KV write/read path can check group membership without awaiting the
     /// async `RaftState` lock. Always updated alongside `state`.
-    hosted: Arc<RwLock<HashSet<String>>>,
+    hosted: Arc<RwLock<HashMap<String, NodusRaft>>>,
     /// Per-group snapshot-deferral tracker handles, captured at group creation
     /// so the metrics loop can report deferral streaks without reaching into
     /// openraft's storage adaptor.
@@ -214,9 +222,7 @@ pub struct MultiRaftManager {
     /// Per-group logical retained-log payload byte gauges.
     log_byte_retention: Arc<RwLock<HashMap<String, nodus_raftstore::RaftLogByteRetention>>>,
     telemetry_observer: nodus_raftstore::RaftTelemetryObserver,
-    machines: tokio::sync::RwLock<
-        std::collections::HashMap<String, Arc<tokio::sync::RwLock<nodus_raftstore::StateMachine>>>,
-    >,
+    machines: Arc<tokio::sync::RwLock<GroupMachines>>,
     /// This node's transaction clock; advanced as groups apply committed writes
     /// so timestamps stay monotonic across leadership changes.
     clock: Arc<dyn nodus_txn::TxnManager>,
@@ -259,12 +265,14 @@ impl MultiRaftManager {
             advertise_addr,
             config,
             state,
+            lifecycle: Mutex::new(HashMap::new()),
+            stopped: Arc::new(tokio::sync::RwLock::new(false)),
             base_kv,
-            hosted: Arc::new(RwLock::new(HashSet::new())),
+            hosted: Default::default(),
             deferrals: Arc::new(RwLock::new(HashMap::new())),
             log_byte_retention: Arc::new(RwLock::new(HashMap::new())),
             telemetry_observer: Arc::new(|_| {}),
-            machines: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            machines: Arc::default(),
             clock,
             data_dir,
             transport,
@@ -355,13 +363,29 @@ impl MultiRaftManager {
     /// Synchronously reports whether this node hosts a group for `shard_id`.
     /// Used by the KV write/read path to decide routing without awaiting.
     pub fn hosts(&self, shard_id: &str) -> bool {
-        self.hosted.read().unwrap().contains(shard_id)
+        self.hosted.read().unwrap().contains_key(shard_id)
+    }
+
+    pub(crate) fn all_cores_running(&self) -> bool {
+        let hosted = self.hosted.read().unwrap();
+        hosted.contains_key(META_SHARD)
+            && hosted
+                .values()
+                .all(nodus_raftstore::read_barrier::core_running)
+    }
+
+    pub(crate) fn group_running(&self, group: &str) -> Option<bool> {
+        self.hosted
+            .read()
+            .unwrap()
+            .get(group)
+            .map(nodus_raftstore::read_barrier::core_running)
     }
 
     /// Every group currently hosted on this node (meta + data), for the intent
     /// janitor's per-group ownership attribution.
     pub fn hosted_group_ids(&self) -> Vec<String> {
-        self.hosted.read().unwrap().iter().cloned().collect()
+        self.hosted.read().unwrap().keys().cloned().collect()
     }
 
     /// Current snapshot-deferral streak per hosted group, for metrics and the
@@ -413,6 +437,21 @@ impl MultiRaftManager {
         (total, without_leader)
     }
 
+    async fn group_lifecycle(&self, id: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.lifecycle.lock().unwrap();
+            if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                locks.retain(|_, lock| lock.strong_count() > 0);
+                let lock = Arc::new(AsyncMutex::new(()));
+                locks.insert(id.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
     /// Creates the metadata group with full catalog/RBAC/upgrade components.
     /// Membership initialization (single-node bootstrap or join) is driven by
     /// the caller, as today.
@@ -423,6 +462,12 @@ impl MultiRaftManager {
         catalog_reader: Arc<dyn nodus_catalog::CatalogReader>,
         meta_store: Arc<dyn nodus_meta::MetaStore>,
     ) -> Result<NodusRaft> {
+        let stopped = self.stopped.clone().read_owned().await;
+        anyhow::ensure!(!*stopped, "Raft group manager stopped");
+        let group = self.group_lifecycle(META_SHARD).await;
+        if let Some(raft) = self.get(META_SHARD).await {
+            return Ok(raft);
+        }
         let kv = ClockAdvancingKvEngine::wrap(kv, self.clock.clone());
         let store = NodusRaftStore::with_components(
             kv,
@@ -432,13 +477,20 @@ impl MultiRaftManager {
             self.group_snapshot_dir(META_SHARD),
         )
         .map_err(|e| anyhow::anyhow!("recover meta group store: {e:#}"))?;
-        self.spawn_group(META_SHARD, store).await
+        self.spawn_group(META_SHARD, store, group, stopped).await
     }
 
     /// Returns the data group for `shard_id`, creating it (backed by a
     /// namespaced view of the node's store) if absent. The new group is inert
     /// until its membership is initialized by the caller.
     pub async fn get_or_create_data(&self, shard_id: &str) -> Result<NodusRaft> {
+        anyhow::ensure!(
+            shard_id != META_SHARD,
+            "meta group requires catalog components"
+        );
+        let stopped = self.stopped.clone().read_owned().await;
+        anyhow::ensure!(!*stopped, "Raft group manager stopped");
+        let group = self.group_lifecycle(shard_id).await;
         if let Some(existing) = self.get(shard_id).await {
             return Ok(existing);
         }
@@ -449,21 +501,21 @@ impl MultiRaftManager {
             NodusRaftStore::with_kv_at(kv, self.group_snapshot_dir(shard_id)).map_err(|e| {
                 anyhow::anyhow!("recover data group store for shard '{shard_id}': {e:#}")
             })?;
-        self.spawn_group(shard_id, store).await
+        self.spawn_group(shard_id, store, group, stopped).await
     }
 
     /// Builds a Raft instance for `store`, registers it under `shard_id`, and
     /// returns the handle. The network factory carries `shard_id` so RPCs are
     /// routed to `/raft/{shard_id}/...` on peers.
-    async fn spawn_group(&self, shard_id: &str, store: NodusRaftStore) -> Result<NodusRaft> {
-        self.deferrals
-            .write()
-            .unwrap()
-            .insert(shard_id.to_string(), store.deferral());
-        self.log_byte_retention
-            .write()
-            .unwrap()
-            .insert(shard_id.to_string(), store.log_byte_retention());
+    async fn spawn_group(
+        &self,
+        shard_id: &str,
+        store: NodusRaftStore,
+        group: OwnedMutexGuard<()>,
+        stopped: tokio::sync::OwnedRwLockReadGuard<bool>,
+    ) -> Result<NodusRaft> {
+        let deferral = store.deferral();
+        let log_bytes = store.log_byte_retention();
         let store = store
             .with_snapshot_group(shard_id)
             .with_telemetry_observer(self.telemetry_observer.clone())
@@ -473,26 +525,35 @@ impl MultiRaftManager {
         let machine = store.state_machine.clone();
         let (log_store, state_machine) = openraft::storage::Adaptor::new(store);
         let network = NodusNetworkFactory::new(shard_id.to_string(), self.transport.clone());
-        let raft = NodusRaft::new(
-            self.node_id,
-            self.config.clone(),
-            network,
-            log_store,
-            state_machine,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("raft init for shard '{shard_id}': {e}"))?;
-        self.state
-            .rafts
-            .write()
-            .await
-            .insert(shard_id.to_string(), raft.clone());
-        self.machines
-            .write()
-            .await
-            .insert(shard_id.to_string(), machine);
-        self.hosted.write().unwrap().insert(shard_id.to_string());
-        Ok(raft)
+        let id = shard_id.to_owned();
+        let node_id = self.node_id;
+        let config = self.config.clone();
+        let state = self.state.clone();
+        let machines = self.machines.clone();
+        let hosted = self.hosted.clone();
+        let deferrals = self.deferrals.clone();
+        let log_byte_retention = self.log_byte_retention.clone();
+        // Finish Raft startup and publish its handles together if the
+        // requesting RPC disappears while storage recovery is running.
+        tokio::spawn(async move {
+            let _group = group;
+            let _stopped = stopped;
+            let raft = NodusRaft::new(node_id, config, network, log_store, state_machine)
+                .await
+                .map_err(|e| anyhow::anyhow!("raft init for shard '{id}': {e}"))?;
+            let mut rafts = state.rafts.write().await;
+            let mut machines = machines.write().await;
+            deferrals.write().unwrap().insert(id.clone(), deferral);
+            log_byte_retention
+                .write()
+                .unwrap()
+                .insert(id.clone(), log_bytes);
+            machines.insert(id.clone(), machine);
+            hosted.write().unwrap().insert(id.clone(), raft.clone());
+            rafts.insert(id, raft.clone());
+            Ok(raft)
+        })
+        .await?
     }
 
     /// Group id convention for the data shard identified by `shard_id`. Also the
@@ -790,6 +851,8 @@ impl MultiRaftManager {
     /// on server shutdown so a stopped node stops participating in consensus
     /// (otherwise it keeps heartbeating to peers and they never re-elect).
     pub async fn shutdown_all(&self) {
+        let mut stopped = self.stopped.write().await;
+        *stopped = true;
         let groups: Vec<NodusRaft> = self
             .state
             .rafts
@@ -812,33 +875,45 @@ impl MultiRaftManager {
     /// group is already absent, so a failure or process exit can be retried.
     pub async fn remove_group(&self, group_id: &str) -> Result<()> {
         anyhow::ensure!(group_id != META_SHARD, "meta group cannot be reclaimed");
-        let raft = self.state.rafts.write().await.remove(group_id);
-        self.hosted.write().unwrap().remove(group_id);
-        self.deferrals.write().unwrap().remove(group_id);
-        self.log_byte_retention.write().unwrap().remove(group_id);
-        self.machines.write().await.remove(group_id);
-        if let Some(raft) = raft {
-            let _ = raft.shutdown().await;
-        }
-
+        let stopped = self.stopped.clone().read_owned().await;
+        anyhow::ensure!(!*stopped, "Raft group manager stopped");
+        let group = self.group_lifecycle(group_id).await;
+        let raft = {
+            let mut rafts = self.state.rafts.write().await;
+            let mut machines = self.machines.write().await;
+            self.hosted.write().unwrap().remove(group_id);
+            self.deferrals.write().unwrap().remove(group_id);
+            self.log_byte_retention.write().unwrap().remove(group_id);
+            machines.remove(group_id);
+            rafts.remove(group_id)
+        };
         let storage = self.base_kv.clone();
         let prefix = format!("{group_id}\0").into_bytes();
         let snapshot_dir = self.group_snapshot_dir(group_id);
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            storage.reclaim_namespace(&prefix)?;
-            match std::fs::remove_dir_all(&snapshot_dir) {
-                Ok(()) => {
-                    if let Some(parent) = snapshot_dir.parent() {
-                        std::fs::File::open(parent)?.sync_all()?;
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        // Once unregistered, finish stopping the core and reclaiming its files
+        // even if the admin request or migration driver is cancelled.
+        tokio::spawn(async move {
+            let _stopped = stopped;
+            let _group = group;
+            if let Some(raft) = raft {
+                raft.shutdown().await?;
             }
-            Ok(())
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                storage.reclaim_namespace(&prefix)?;
+                match std::fs::remove_dir_all(&snapshot_dir) {
+                    Ok(()) => {
+                        if let Some(parent) = snapshot_dir.parent() {
+                            std::fs::File::open(parent)?.sync_all()?;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                Ok(())
+            })
+            .await?
         })
-        .await
-        .map_err(|error| anyhow::anyhow!("namespace reclamation task failed: {error}"))??;
+        .await??;
         tracing::info!(group_id, "retired Raft group and namespace reclaimed");
         Ok(())
     }
@@ -1100,6 +1175,104 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         false
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_group_opens_share_one_raft_core() {
+        let mgr = Arc::new(manager());
+        let barrier = Arc::new(tokio::sync::Barrier::new(16));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..16 {
+            let mgr = mgr.clone();
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                barrier.wait().await;
+                mgr.get_or_create_data("shard-race")
+                    .await
+                    .unwrap()
+                    .metrics()
+            });
+        }
+        let mut receivers = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            receivers.push(result.unwrap());
+        }
+        let registered = mgr.get("shard-race").await.unwrap().metrics();
+        assert!(
+            receivers.iter().all(|rx| rx.same_channel(&registered)),
+            "concurrent opens started distinct Raft cores"
+        );
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_opener_finishes_registering_the_started_core() {
+        let mgr = Arc::new(manager());
+        let registration = mgr.machines.read().await;
+        let caller = {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.get_or_create_data("shard-cancel").await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while mgr.state.rafts.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        caller.abort();
+        assert!(matches!(caller.await, Err(join) if join.is_cancelled()));
+        drop(registration);
+        let registered = mgr
+            .get("shard-cancel")
+            .await
+            .expect("started core registered");
+        let reopened = mgr.get_or_create_data("shard-cancel").await.unwrap();
+        assert!(registered.metrics().same_channel(&reopened.metrics()));
+        mgr.shutdown_all().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reopening_a_retiring_group_waits_for_cleanup_without_blocking_other_groups() {
+        let mgr = manager();
+        let group = "shard-retiring";
+        let original = mgr.get_or_create_data(group).await.unwrap().metrics();
+        let txn = TxnId::new();
+        let old_key = Bytes::from_static(b"shard-retiring\0previous");
+        mgr.base_kv
+            .write_intent(txn, old_key.clone(), Bytes::from_static(b"value"))
+            .unwrap();
+        mgr.base_kv.commit(txn, 1).unwrap();
+
+        let held = mgr.group_lifecycle(group).await;
+        let mut removing = Box::pin(mgr.remove_group(group));
+        let mut reopening = Box::pin(mgr.get_or_create_data(group));
+        // Enqueue in FIFO order while the group is held. A lookup that skips
+        // the lock here would expose the retiring core to its new caller.
+        tokio::select! { biased;
+            result = &mut removing => panic!("remove ignored in-flight lifecycle: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::select! { biased;
+            _ = &mut reopening => panic!("open returned the retiring core"),
+            _ = tokio::task::yield_now() => {}
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mgr.get_or_create_data("shard-independent"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(held);
+        let (removed, reopened) = tokio::join!(removing, reopening);
+        removed.unwrap();
+        let current = mgr.get(group).await.unwrap().metrics();
+        assert!(reopened.unwrap().metrics().same_channel(&current));
+        assert!(!current.same_channel(&original));
+        assert!(mgr.base_kv.get(&old_key, u64::MAX).unwrap().is_none());
+        mgr.shutdown_all().await;
+        assert!(mgr.get_or_create_data(group).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

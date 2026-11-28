@@ -10,7 +10,10 @@ there is no runtime switch to bypass cluster compatibility. Data groups
 currently replicate to every cluster member. Source-group decommission starts
 on the migration driver at `Done`; each member's reconcile loop also removes
 sources whose durable migration journal is `Done`. Sources needed by an active
-migration are not removed. Sections marked as design remain the agreed target.
+migration are not removed. Each member serializes opening and reclaiming a
+given group. Concurrent replica requests and journal recovery share a single
+Raft core, and a reopen waits for that group's namespace cleanup to finish.
+Sections marked as design remain the agreed target.
 
 ## Coordinator journal
 
@@ -93,11 +96,11 @@ the original epoch. Schema and shard-map mutations are rejected while the meta
 participant is closed. Abort remains available to drain old transactions.
 Reserved migration keys cannot be changed by ordinary writes or repairs.
 
-Before activation, ordinary writes retain existing wire formats. Legacy
-savepoint repair remains local, but now takes the **same state-machine apply
-lock** as fence acquisition and refuses any existing fence epoch. In protocol
-fixtures, savepoint Put/Delete/Clear repairs are replicated with `EpochRepairV2`.
-Production replicated savepoint rollout remains part of compatibility activation.
+Before activation, ordinary writes retain their existing wire formats. A Raft
+group returns SQLSTATE `0A000` when `ROLLBACK TO SAVEPOINT` would repair
+stored rows or indexes. This also applies to single-member groups, whose log
+can later be copied to a learner. After finalizing `migration-v3`, the group
+replicates put, delete and clear repairs using `EpochRepairV2`.
 
 Epoch-aware 2PC decision records use envelope version 2 and persist the exact
 participant epochs. Recovery uses those epochs without restamping. Existing
@@ -212,7 +215,7 @@ The server suite exercises:
 - Durable SQL row and unique-index rollback across distinct Raft groups, including
   UPDATE, DELETE, INSERT, savepoints, empty-participant prepare, fenced DDL, and
   stale-epoch rejection after all intents were cleared.
-- Concurrent legacy savepoint repair and acquire; they cannot both succeed.
+- A PostgreSQL client receives `0A000` when a pre-v3 Raft group would need to repair a write.
 - Epoch-preserving 2PC recovery, old-format bytes, V2 snapshot transfer and unknown
   versions, plus the earlier fence/control I/O and snapshot failure tests.
 - Abrupt subprocess exits before/after the LSM manifest swap and before/after the

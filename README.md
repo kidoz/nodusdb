@@ -31,9 +31,8 @@ cluster finalizes migration level 3 (`migration-v3`); before then they return
 HTTP `501`. The [migration protocol](docs/explanation/shard-migration-protocol.md)
 journals fencing, copy validation, conditional routing publication, and recovery.
 Data groups currently replicate to every member, so rebalance changes primacy
-rather than moving bytes. Source-group decommission after migration is
-driver-local; replicas on other members remain inert until roster-wide teardown
-is reconciled.
+rather than moving bytes. After migration, the reclamation worker reconciles source-group retirement
+across the recorded member roster and tracks each member’s acknowledgement.
 
 For existing sharded tables, row scans visit every intersecting shard in key
 order at the transaction's fixed MVCC read timestamp. Version scans include

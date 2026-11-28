@@ -784,6 +784,10 @@ pub async fn run_server_full(
             }
         })),
     );
+    let health_manager = multi_raft.clone();
+    let _ = state
+        .raft_ready
+        .set(Box::new(move || health_manager.all_cores_running()));
     // Peer-driven replica formation works over the raft listener (including
     // mTLS-only deployments that do not serve the admin API there).
     multi_raft.install_instantiate_hook();

@@ -186,3 +186,80 @@ async fn snapshot_catalog_replacement_keeps_bootstrap_login_and_respects_revocat
         let _ = task.await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_metadata_core_fails_readiness_and_local_sql_reads() {
+    let mut config = NodusConfig::default();
+    config.admin.password = Some("test-password".into());
+    let (stop, shutdown) = tokio::sync::watch::channel(());
+    let server = run_server_with_config(
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        config,
+        shutdown,
+    )
+    .await
+    .unwrap();
+    let http = reqwest::Client::new();
+    let endpoint = format!("http://{}/readyz", server.http_addr);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !http
+            .get(&endpoint)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let url = format!(
+        "host=127.0.0.1 port={} user=nodus password=test-password dbname=default",
+        server.pgwire_addr.port()
+    );
+    let (sql, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let connection = tokio::spawn(connection);
+    sql.batch_execute("CREATE TABLE reads_after_stop (id INT)")
+        .await
+        .unwrap();
+    sql.batch_execute("INSERT INTO reads_after_stop VALUES (1)")
+        .await
+        .unwrap();
+    assert_eq!(
+        sql.query("SELECT id FROM reads_after_stop", &[])
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    server
+        .multi_raft
+        .get(crate::multi_raft::META_SHARD)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    assert_eq!(
+        http.get(endpoint).send().await.unwrap().status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let err = sql
+        .query("SELECT id FROM reads_after_stop", &[])
+        .await
+        .unwrap_err();
+    assert!(
+        err.as_db_error().is_some(),
+        "stopped replica served SQL: {err}"
+    );
+    drop(sql);
+    let _ = connection.await;
+    let _ = stop.send(());
+    let _ = server.pgwire_task.await;
+    let _ = server.http_task.await;
+}
