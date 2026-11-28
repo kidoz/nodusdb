@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+nodus_error = { path = "../nodus_error" }
 nodus_common = { path = "../nodus_common" }
 anyhow.workspace = true
 thiserror.workspace = true

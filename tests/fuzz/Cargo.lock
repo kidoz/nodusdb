@@ -1723,6 +1723,7 @@ dependencies = [
  "nodus_authz",
  "nodus_catalog",
  "nodus_common",
+ "nodus_error",
  "nodus_meta",
  "nodus_security",
  "nodus_sharding",
