@@ -228,11 +228,17 @@ where
 
 /// libpq passes backend options as whitespace-delimited words, with a
 /// backslash protecting the next character (including a space in a GUC).
-fn startup_isolation(
+fn validate_startup_parameters(
     parameters: &std::collections::BTreeMap<String, String>,
 ) -> Result<Option<String>, (&'static str, String)> {
     let mut level = None;
     let mut set = |name: &str, value: &str| {
+        if is_server_metadata(name) {
+            return Err((
+                "08P01",
+                "startup parameter prefix nodus_ is reserved".into(),
+            ));
+        }
         if name.eq_ignore_ascii_case("default_transaction_isolation")
             || name.eq_ignore_ascii_case("transaction_isolation")
         {
@@ -289,22 +295,8 @@ impl StartupHandler for NodusStartupHandler {
     {
         match message {
             pgwire::messages::PgWireFrontendMessage::Startup(ref startup) => {
-                // The first message of the connection: register the session here
-                // (pgwire's `process_socket` owns the loop, so there is no earlier
-                // hook), then begin authentication.
-                self.register_session(client);
-                save_startup_parameters_to_metadata(client, startup);
-                match startup_isolation(&startup.parameters) {
-                    Ok(Some(level)) => {
-                        client.metadata_mut().retain(|name, _| {
-                            !name.eq_ignore_ascii_case("default_transaction_isolation")
-                                && !name.eq_ignore_ascii_case("transaction_isolation")
-                        });
-                        client
-                            .metadata_mut()
-                            .insert("default_transaction_isolation".into(), level);
-                    }
-                    Ok(None) => {}
+                let isolation = match validate_startup_parameters(&startup.parameters) {
+                    Ok(level) => level,
                     Err((code, message)) => {
                         return reject_with(
                             client,
@@ -312,7 +304,18 @@ impl StartupHandler for NodusStartupHandler {
                         )
                         .await;
                     }
+                };
+                save_startup_parameters_to_metadata(client, startup);
+                if let Some(level) = isolation {
+                    client.metadata_mut().retain(|name, _| {
+                        !name.eq_ignore_ascii_case("default_transaction_isolation")
+                            && !name.eq_ignore_ascii_case("transaction_isolation")
+                    });
+                    client
+                        .metadata_mut()
+                        .insert("default_transaction_isolation".into(), level);
                 }
+                self.register_session(client);
                 client.set_state(PgWireConnectionState::AuthenticationInProgress);
                 client
                     .send(PgWireBackendMessage::Authentication(Authentication::SASL(

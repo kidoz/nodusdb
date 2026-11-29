@@ -92,6 +92,12 @@ pub(crate) fn mark_execution_failed<C: ClientInfo>(
     }
 }
 
+pub(crate) fn is_server_metadata(name: &str) -> bool {
+    const PREFIX: &str = "nodus_";
+    name.get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
 /// Hands the executor the settings the client asked for when it connected
 /// (`application_name`, `TimeZone`), once per session.
 pub(crate) fn ensure_session_started<C: ClientInfo>(
@@ -105,7 +111,7 @@ pub(crate) fn ensure_session_started<C: ClientInfo>(
         .metadata()
         .iter()
         .filter(|(name, _)| {
-            !name.starts_with("nodus_")
+            !is_server_metadata(name)
                 && !matches!(
                     name.as_str(),
                     "user" | "database" | "options" | "replication"

@@ -11,10 +11,17 @@ use tokio_postgres::types::Type;
 use tokio_postgres::{NoTls, SimpleQueryMessage};
 use uuid::Uuid;
 
-async fn write_startup(stream: &mut TcpStream) {
+async fn write_startup(stream: &mut TcpStream, parameters: &[(&str, &str)]) {
     let mut body = Vec::new();
     body.extend_from_slice(&196_608_i32.to_be_bytes());
-    body.extend_from_slice(b"user\0nodus\0database\0default\0\0");
+    body.extend_from_slice(b"user\0nodus\0database\0default\0");
+    for (name, value) in parameters {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(value.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
 
     let len = (body.len() + 4) as i32;
     stream.write_all(&len.to_be_bytes()).await.unwrap();
@@ -148,7 +155,7 @@ async fn scram_authenticate(stream: &mut TcpStream, password: &str) {
 
 async fn open_raw_pgwire(server: &TestServer) -> TcpStream {
     let mut stream = TcpStream::connect(server.pgwire_addr).await.unwrap();
-    write_startup(&mut stream).await;
+    write_startup(&mut stream, &[]).await;
     scram_authenticate(&mut stream, "nodus").await;
     // Drain the post-auth parameter status / backend key data up to ReadyForQuery.
     loop {
@@ -544,6 +551,26 @@ async fn test_copy_protocol_in_and_out_complete_cleanly() {
     let mut rows: Vec<_> = text.lines().collect();
     rows.sort_unstable();
     assert_eq!(rows, ["1\talpha", "2\tbeta"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reserved_startup_parameters_are_rejected_before_authentication() {
+    let server = TestServer::start().await.unwrap();
+    for parameter in [
+        ("nodus_reserved", "test"),
+        ("NoDuS_reserved", "test"),
+        ("options", "-c nodus_reserved=test"),
+        ("options", "--nodus-reserved=test"),
+    ] {
+        let mut stream = TcpStream::connect(server.pgwire_addr).await.unwrap();
+        write_startup(&mut stream, &[parameter]).await;
+        let (kind, body) = read_backend_message(&mut stream).await;
+        assert_eq!(kind, b'E');
+        let fields: Vec<_> = body.split(|byte| *byte == 0).collect();
+        assert!(fields.contains(&b"SFATAL".as_slice()));
+        assert!(fields.contains(&b"C08P01".as_slice()));
+        assert!(server.registry.list().is_empty());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

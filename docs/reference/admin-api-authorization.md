@@ -73,6 +73,11 @@ one, NodusDB uses `default`; an unknown database is rejected. A principal with a
 `database_id` can authenticate only against that database, while a global
 principal is not restricted to one database.
 
+The server assigns each connection its session ID. Startup parameter names
+beginning with `nodus_` are reserved, including case variants and settings in
+the startup `options` field. The server rejects these with SQLSTATE `08P01`
+before registering a session.
+
 Authorization uses the database recorded at login. Database-scoped roles,
 grants, ownership, and system-wide `ALL` grants contribute only in their own
 database, including when they are inherited through another role. Global roles
