@@ -126,17 +126,64 @@ pub struct NodusQueryHandler {
     pub executor: Arc<dyn nodus_executor::Executor>,
     pub metrics: nodus_monitoring::Metrics,
     pub(crate) registry: Arc<SessionRegistry>,
-    pub(crate) slow_log: Arc<nodus_monitoring::SlowQueryLog>,
+    pub(crate) query_logging: QueryLogging,
+}
+
+/// Query diagnostics shared by pgwire tracing and both admin inspectors.
+#[derive(Clone)]
+pub struct QueryLogging {
+    slow_log: Arc<nodus_monitoring::SlowQueryLog>,
+    redact: bool,
+}
+
+impl QueryLogging {
+    pub fn new(slow_log: Arc<nodus_monitoring::SlowQueryLog>, redact: bool) -> Self {
+        Self { slow_log, redact }
+    }
+
+    fn observe<'a>(
+        &self,
+        registry: &SessionRegistry,
+        session_id: &str,
+        sql: &'a str,
+    ) -> std::borrow::Cow<'a, str> {
+        let query_text = nodus_sql::query_for_display(sql, self.redact);
+        tracing::debug!(sql = %query_text, "Received query");
+        registry.set_current_query(session_id, query_text.as_ref());
+        query_text
+    }
+
+    fn time_query<'a>(
+        &'a self,
+        registry: &SessionRegistry,
+        session_id: &'a str,
+        sql: &'a str,
+        metrics: &'a nodus_monitoring::Metrics,
+    ) -> QueryTimer<'a> {
+        QueryTimer {
+            start: std::time::Instant::now(),
+            sql: self.observe(registry, session_id, sql),
+            session_id,
+            metrics,
+            slow_log: &self.slow_log,
+        }
+    }
+}
+
+impl From<Arc<nodus_monitoring::SlowQueryLog>> for QueryLogging {
+    fn from(slow_log: Arc<nodus_monitoring::SlowQueryLog>) -> Self {
+        Self::new(slow_log, true)
+    }
 }
 
 /// Observes query latency on drop, so every `do_query` return path is covered:
 /// records into the histogram and, if slow, into the slow-query log.
-pub(crate) struct QueryTimer<'a> {
-    pub(crate) start: std::time::Instant,
-    pub(crate) sql: &'a str,
-    pub(crate) session_id: &'a str,
-    pub(crate) metrics: &'a nodus_monitoring::Metrics,
-    pub(crate) slow_log: &'a nodus_monitoring::SlowQueryLog,
+struct QueryTimer<'a> {
+    start: std::time::Instant,
+    sql: std::borrow::Cow<'a, str>,
+    session_id: &'a str,
+    metrics: &'a nodus_monitoring::Metrics,
+    slow_log: &'a nodus_monitoring::SlowQueryLog,
 }
 
 impl Drop for QueryTimer<'_> {

@@ -1146,12 +1146,10 @@ pub async fn run_server_full(
     });
 
     let admin_password = config.admin.password.clone().unwrap_or_else(|| {
-        let generated = uuid::Uuid::new_v4().to_string();
         tracing::warn!(
-            "No admin.password configured; generated random password for 'nodus' superuser: {}",
-            generated
+            "Set admin.password to enable operator login with a known bootstrap password"
         );
-        generated
+        uuid::Uuid::new_v4().to_string()
     });
     // A level-six catalog image is authoritative, including explicit grants
     // and revocations. Never apply local bootstrap writes over that history.
@@ -1415,7 +1413,7 @@ pub async fn run_server_full(
             pgwire_metrics,
             pgwire_registry,
             pgwire_authenticator,
-            pgwire_slow_log,
+            nodus_pgwire::QueryLogging::new(pgwire_slow_log, config.observability.log_redaction),
             tls_acceptor,
             config.tls.require_tls,
             pgwire_max_connections,

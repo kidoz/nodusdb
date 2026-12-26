@@ -3,7 +3,6 @@
 //! transaction control, and metadata introspection.
 
 use std::fmt::Debug;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use futures_util::{Sink, SinkExt, StreamExt, stream};
@@ -14,13 +13,13 @@ use pgwire::api::{ClientInfo, ClientPortalStore, PgWireConnectionState};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::response::{CommandComplete, EmptyQueryResponse, ReadyForQuery};
-use tracing::{error, info};
+use tracing::error;
 
 use crate::client_meta::*;
 use crate::encoding::*;
 use crate::streaming::{join_producer, start_row_stream};
 use crate::wire_format::*;
-use crate::{CurrentQueryGuard, NodusQueryHandler, QueryTimer, execute_off_reactor};
+use crate::{CurrentQueryGuard, NodusQueryHandler, execute_off_reactor};
 use crate::{METADATA_COPY_EXTENDED, METADATA_COPY_ROWS, METADATA_COPY_STMT};
 
 #[async_trait]
@@ -47,7 +46,8 @@ impl SimpleQueryHandler for NodusQueryHandler {
         } else if is_copy_from_stdin(&query_string) {
             ensure_transaction_usable(client)?;
             let session_id = session_id_from_client(client);
-            self.registry.set_current_query(&session_id, &query_string);
+            self.query_logging
+                .observe(&self.registry, &session_id, &query_string);
             client.metadata_mut().extend([
                 (METADATA_COPY_ROWS.to_owned(), "0".to_owned()),
                 (METADATA_COPY_EXTENDED.to_owned(), "0".to_owned()),
@@ -76,7 +76,7 @@ impl SimpleQueryHandler for NodusQueryHandler {
                 &self.registry,
                 &query_string,
                 &self.metrics,
-                &self.slow_log,
+                &self.query_logging,
             )
             .await;
             if result.is_err() {
@@ -157,7 +157,6 @@ impl SimpleQueryHandler for NodusQueryHandler {
         C::Error: Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        info!("Received query: {}", query);
         self.metrics.queries_total.inc();
 
         let session_id = {
@@ -186,7 +185,6 @@ impl SimpleQueryHandler for NodusQueryHandler {
                 "canceling statement due to user request",
             ));
         }
-        self.registry.set_current_query(&session_id, query);
         let _current_query = CurrentQueryGuard {
             registry: &self.registry,
             session_id: &session_id,
@@ -196,13 +194,9 @@ impl SimpleQueryHandler for NodusQueryHandler {
         let _otel_span = nodus_telemetry::start_span("pgwire.simple_query");
 
         // Times the whole statement regardless of which branch returns.
-        let _timer = QueryTimer {
-            start: std::time::Instant::now(),
-            sql: query,
-            session_id: &session_id,
-            metrics: &self.metrics,
-            slow_log: &self.slow_log,
-        };
+        let _timer =
+            self.query_logging
+                .time_query(&self.registry, &session_id, query, &self.metrics);
 
         // The authenticated principal was stashed in connection metadata by the
         // startup handler; carry it into the execution context for authorization.
@@ -219,7 +213,7 @@ impl SimpleQueryHandler for NodusQueryHandler {
             Ok(stmts) if !stmts.is_empty() => stmts,
             Ok(_) => return Ok(vec![Response::Execution(Tag::new("OK"))]),
             Err(e) => {
-                error!("Failed to parse SQL: {}", e);
+                error!("Failed to parse SQL");
                 self.metrics.query_errors_total.inc();
                 let err = ErrorInfo::new(
                     "ERROR".to_owned(),
@@ -253,7 +247,7 @@ impl SimpleQueryHandler for NodusQueryHandler {
             let plan = match nodus_executor::plan_statement(&stmt, &[]) {
                 Ok(plan) => plan,
                 Err(e) => {
-                    error!("Failed to plan SQL: {}", e);
+                    error!("Failed to plan SQL");
                     self.metrics.query_errors_total.inc();
                     // A batch stops at its first failure, after the
                     // statements before it report, as PostgreSQL's does.
@@ -409,19 +403,14 @@ impl NodusQueryHandler {
                 "canceling statement due to user request",
             ));
         }
-        self.registry.set_current_query(&session_id, query);
         let _current_query = CurrentQueryGuard {
             registry: &self.registry,
             session_id: &session_id,
         };
         let _otel_span = nodus_telemetry::start_span("pgwire.simple_query");
-        let _timer = QueryTimer {
-            start: Instant::now(),
-            sql: query,
-            session_id: &session_id,
-            metrics: &self.metrics,
-            slow_log: &self.slow_log,
-        };
+        let _timer =
+            self.query_logging
+                .time_query(&self.registry, &session_id, query, &self.metrics);
 
         ensure_session_started(client, self.executor.as_ref())?;
 

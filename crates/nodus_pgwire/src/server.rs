@@ -25,10 +25,10 @@ use pgwire::tokio::process_socket;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{error, info, warn};
 
-use crate::NodusQueryHandler;
 use crate::copy::NodusCopyHandler;
 use crate::extended_query::NodusExtendedQueryHandler;
 use crate::startup::NodusStartupHandler;
+use crate::{NodusQueryHandler, QueryLogging};
 
 /// Shared, connection-independent server state. Built once; cloned (by Arc) into
 /// every connection's handler factory.
@@ -36,7 +36,7 @@ pub(crate) struct NodusShared {
     pub(crate) executor: Arc<dyn nodus_executor::Executor>,
     pub(crate) metrics: nodus_monitoring::Metrics,
     pub(crate) registry: Arc<SessionRegistry>,
-    pub(crate) slow_log: Arc<nodus_monitoring::SlowQueryLog>,
+    pub(crate) query_logging: QueryLogging,
     pub(crate) authenticator: Arc<PasswordAuthenticator>,
     pub(crate) param_provider: Arc<DefaultServerParameterProvider>,
     /// The extended-query and COPY handlers are stateless across connections
@@ -69,7 +69,7 @@ impl PgWireServerHandlers for NodusHandlers {
             executor: self.shared.executor.clone(),
             metrics: self.shared.metrics.clone(),
             registry: self.shared.registry.clone(),
-            slow_log: self.shared.slow_log.clone(),
+            query_logging: self.shared.query_logging.clone(),
         })
     }
 
@@ -167,7 +167,7 @@ pub async fn start_pgwire_server(
     metrics: nodus_monitoring::Metrics,
     registry: Arc<SessionRegistry>,
     authenticator: Arc<PasswordAuthenticator>,
-    slow_log: Arc<nodus_monitoring::SlowQueryLog>,
+    query_logging: impl Into<QueryLogging>,
     tls: Option<Arc<tokio_rustls::TlsAcceptor>>,
     require_tls: bool,
     max_connections: usize,
@@ -181,17 +181,18 @@ pub async fn start_pgwire_server(
     param_provider.server_version = "18.0".to_string();
     let param_provider = Arc::new(param_provider);
 
+    let query_logging = query_logging.into();
     let shared = Arc::new(NodusShared {
         executor: executor.clone(),
         metrics: metrics.clone(),
         registry: registry.clone(),
-        slow_log: slow_log.clone(),
+        query_logging: query_logging.clone(),
         authenticator,
         param_provider,
         extended_query_handler: Arc::new(NodusExtendedQueryHandler {
             executor: executor.clone(),
             metrics: metrics.clone(),
-            slow_log,
+            query_logging,
             registry: registry.clone(),
             cursors: RwLock::new(HashMap::new()),
         }),
@@ -253,7 +254,7 @@ pub async fn start_pgwire_server(
                                 conn: conn.clone(),
                             };
                             if let Err(e) = process_socket(socket, tls_acceptor, handlers).await {
-                                error!("Socket error: {}", e);
+                                error!(kind = ?e.kind(), "Socket error");
                             }
 
                             // Release the session the startup handler registered.

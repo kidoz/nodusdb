@@ -98,7 +98,7 @@ pub(crate) async fn stream_copy_out<C>(
     registry: &SessionRegistry,
     sql: &str,
     metrics: &nodus_monitoring::Metrics,
-    slow_log: &nodus_monitoring::SlowQueryLog,
+    query_logging: &crate::QueryLogging,
 ) -> PgWireResult<()>
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -110,14 +110,7 @@ where
     let plan = transaction_plan(client, plan)?;
     let session_id = session_id_from_client(client);
     let _span = nodus_telemetry::start_span("pgwire.copy_out");
-    let _timer = crate::QueryTimer {
-        start: std::time::Instant::now(),
-        sql,
-        session_id: &session_id,
-        metrics,
-        slow_log,
-    };
-    registry.set_current_query(&session_id, sql);
+    let _timer = query_logging.time_query(registry, &session_id, sql, metrics);
     let _guard = CurrentQueryGuard {
         registry,
         session_id: &session_id,

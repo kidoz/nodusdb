@@ -30,7 +30,7 @@ use pgwire::messages::extendedquery::{
 };
 use pgwire::messages::response::{CommandComplete, EmptyQueryResponse, ReadyForQuery};
 use postgres_types::{FromSqlOwned, Json};
-use tracing::{error, info};
+use tracing::error;
 use uuid::Uuid;
 
 use crate::client_meta::*;
@@ -38,14 +38,14 @@ use crate::encoding::*;
 use crate::type_map::*;
 use crate::wire_format::*;
 use crate::{
-    CurrentQueryGuard, METADATA_COPY_EXTENDED, METADATA_COPY_ROWS, METADATA_COPY_STMT, QueryTimer,
+    CurrentQueryGuard, METADATA_COPY_EXTENDED, METADATA_COPY_ROWS, METADATA_COPY_STMT,
     execute_off_reactor,
 };
 
 pub struct NodusExtendedQueryHandler {
     pub executor: Arc<dyn nodus_executor::Executor>,
     pub metrics: nodus_monitoring::Metrics,
-    pub slow_log: Arc<nodus_monitoring::SlowQueryLog>,
+    pub(crate) query_logging: crate::QueryLogging,
     pub(crate) registry: Arc<SessionRegistry>,
     pub(crate) cursors: RwLock<HashMap<String, PortalCursor>>,
 }
@@ -220,18 +220,13 @@ impl NodusExtendedQueryHandler {
                 "canceling statement due to user request",
             ));
         }
-        self.registry.set_current_query(&session_id, raw_sql);
         let _current_query = CurrentQueryGuard {
             registry: &self.registry,
             session_id: &session_id,
         };
-        let _timer = QueryTimer {
-            start: std::time::Instant::now(),
-            sql: raw_sql,
-            session_id: &session_id,
-            metrics: &self.metrics,
-            slow_log: &self.slow_log,
-        };
+        let _timer =
+            self.query_logging
+                .time_query(&self.registry, &session_id, raw_sql, &self.metrics);
 
         let principal_id = principal_id_from_client(client);
         let ctx = self.execution_context(client, session_id.clone(), principal_id);
@@ -486,8 +481,8 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
 
         if is_copy_from_stdin(&portal.statement.statement) {
             let session_id = session_id_from_client(client);
-            self.registry
-                .set_current_query(&session_id, &portal.statement.statement);
+            self.query_logging
+                .observe(&self.registry, &session_id, &portal.statement.statement);
             client.metadata_mut().extend([
                 (METADATA_COPY_ROWS.to_owned(), "0".to_owned()),
                 (METADATA_COPY_EXTENDED.to_owned(), "1".to_owned()),
@@ -520,7 +515,7 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
                 &self.registry,
                 &portal.statement.statement,
                 &self.metrics,
-                &self.slow_log,
+                &self.query_logging,
             )
             .await;
             if result.is_err() {
@@ -818,7 +813,6 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let raw_sql = &portal.statement.statement;
-        info!("Received extended query: {}", raw_sql);
         self.metrics.queries_total.inc();
 
         let session_id = session_id_from_client(client);
@@ -838,19 +832,14 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
                 "canceling statement due to user request",
             ));
         }
-        self.registry.set_current_query(&session_id, raw_sql);
         let _current_query = CurrentQueryGuard {
             registry: &self.registry,
             session_id: &session_id,
         };
 
-        let _timer = QueryTimer {
-            start: std::time::Instant::now(),
-            sql: raw_sql,
-            session_id: &session_id,
-            metrics: &self.metrics,
-            slow_log: &self.slow_log,
-        };
+        let _timer =
+            self.query_logging
+                .time_query(&self.registry, &session_id, raw_sql, &self.metrics);
 
         let principal_id = principal_id_from_client(client);
 
@@ -1078,7 +1067,7 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
             Ok(mut stmts) if !stmts.is_empty() => stmts.remove(0),
             Ok(_) => return Ok(Response::Execution(Tag::new("OK"))),
             Err(e) => {
-                error!("Failed to parse SQL: {}", e);
+                error!("Failed to parse SQL");
                 self.metrics.query_errors_total.inc();
                 let err = ErrorInfo::new(
                     "ERROR".to_owned(),
@@ -1091,7 +1080,7 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
         let plan = match nodus_executor::plan_statement(&stmt, &params) {
             Ok(plan) => plan,
             Err(e) => {
-                error!("Failed to plan SQL: {}", e);
+                error!("Failed to plan SQL");
                 self.metrics.query_errors_total.inc();
                 return Err(planning_error(&e.to_string()));
             }

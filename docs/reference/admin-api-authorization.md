@@ -60,6 +60,17 @@ or restores its grants. Removing the user or revoking that grant disables new
 bootstrap password logins while the server is running; the existing startup
 bootstrap still creates/grants the administrator when the server restarts.
 
+Set `admin.password` (or `NODUS_ADMIN__PASSWORD`) to use a known bootstrap
+password. When it is unset, the server generates a random password at startup
+and keeps it out of the logs.
+
+Statement tracing at debug level, `/api/v1/sessions`, and `/api/v1/queries`
+use the same SQL display text. With the default `observability.log_redaction = true`,
+it shows keywords and punctuation, masks literals and identifiers, and omits
+comments. Setting it to `false` exposes ordinary SQL text to these diagnostics.
+In either mode, SQL containing the text `password` (case-insensitive) is shown
+as `[password statement]`, and SQL over 16 KiB is shown as `[large SQL statement]`.
+
 Ordinary passwords remain bound to immutable principal IDs. Deleting a user or
 replacing it with a same-name user does not transfer its password. Existing SQL
 sessions also keep their original IDs and subsequent privileged operations must

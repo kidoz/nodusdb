@@ -2,6 +2,8 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 mod numeric_literals;
+mod query_display;
+pub use query_display::query_for_display;
 
 #[derive(Debug)]
 pub struct SessionState {
