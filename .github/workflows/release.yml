@@ -41,10 +41,11 @@ jobs:
           mkdir -p dist
           cp target/release/nodus_server dist/
           cp target/release/nodus_cli dist/nodusctl
+          cp LICENSE NOTICE dist/
 
       - name: Generate checksums
         working-directory: dist
-        run: sha256sum nodus_server nodusctl > SHA256SUMS
+        run: sha256sum nodus_server nodusctl LICENSE NOTICE > SHA256SUMS
 
       - name: Generate binary SBOM
         uses: anchore/sbom-action@v0
@@ -128,6 +129,8 @@ jobs:
           files: |
             dist/nodus_server
             dist/nodusctl
+            dist/LICENSE
+            dist/NOTICE
             dist/SHA256SUMS
             dist/SHA256SUMS.cosign.bundle
             dist/sbom.spdx.json

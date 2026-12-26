@@ -25,6 +25,7 @@ RUN groupadd --system --gid 10001 nodus \
 COPY --from=builder /src/target/release/nodus_server /usr/local/bin/nodus_server
 COPY --from=builder /src/target/release/nodus_cli /usr/local/bin/nodusctl
 COPY --from=frontend-builder /src/frontend/dist /frontend/dist
+COPY LICENSE NOTICE /usr/share/doc/nodusdb/
 COPY deploy/nodus.example.toml /etc/nodus/nodus.toml
 COPY deploy/docker/entrypoint.sh /usr/local/bin/nodus-entrypoint
 

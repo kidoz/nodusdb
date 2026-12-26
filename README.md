@@ -5,7 +5,7 @@
 
 ![Language](https://img.shields.io/badge/Language-Rust-orange.svg)
 ![Edition](https://img.shields.io/badge/Edition-2024-blue.svg)
-![License](https://img.shields.io/badge/License-MIT-green.svg)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
 
 A PostgreSQL-wire-compatible distributed SQL database written in Rust.
 
@@ -122,3 +122,9 @@ CI also builds and lints the frontend using Node.js 24.
 See [run the test suites](docs/how-to/run-the-test-suites.md) for which suite to
 run when, and [prepare a change for review](docs/how-to/prepare-a-change-for-review.md)
 before handing work over.
+
+## License
+
+NodusDB is licensed under the [Apache License, Version 2.0](LICENSE).
+See [NOTICE](NOTICE) for attribution. Section 6 of the license covers use of
+the NodusDB name and trademarks.
