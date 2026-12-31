@@ -311,7 +311,7 @@ impl MemExecutor {
             comment: None,
             data: Vec::new(),
         };
-        let now = chrono::Utc::now();
+        let now = nodus_temporal::UtcTimestamp::now();
         self.catalog_writer.create_table(CreateTableRequest {
             id: TableId::new(),
             database_id: db.id,

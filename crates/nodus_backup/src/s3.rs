@@ -4,8 +4,8 @@ use crate::{BackupRepository, ByteRange, ObjectMetadata, PutOptions, RepositoryC
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::Utc;
 use futures_util::StreamExt;
+use nodus_temporal::UtcTimestamp;
 use object_store::{ObjectStore, ObjectStoreExt, aws::AmazonS3Builder, path::Path as ObjPath};
 use std::sync::Arc;
 
@@ -109,7 +109,7 @@ impl BackupRepository for S3BackupRepository {
         Ok(ObjectMetadata {
             key: key.to_string(),
             size,
-            last_modified: Utc::now(),
+            last_modified: UtcTimestamp::now(),
         })
     }
 
@@ -139,7 +139,7 @@ impl BackupRepository for S3BackupRepository {
             out.push(ObjectMetadata {
                 key: meta.location.to_string(),
                 size: meta.size,
-                last_modified: meta.last_modified,
+                last_modified: meta.last_modified.into(),
             });
         }
         Ok(out)

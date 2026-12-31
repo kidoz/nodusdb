@@ -1,11 +1,11 @@
-use chrono::{DateTime, Utc};
 use nodus_catalog::{AuditEventId, PrincipalId, ResourceRef};
+use nodus_temporal::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub id: AuditEventId,
-    pub time: DateTime<Utc>,
+    pub time: UtcTimestamp,
     pub actor: PrincipalId,
     pub action: String,
     pub resource: Option<ResourceRef>,
@@ -52,8 +52,8 @@ pub struct AuditQuery {
     pub actor: Option<PrincipalId>,
     pub action: Option<String>,
     pub result: Option<String>,
-    pub since: Option<DateTime<Utc>>,
-    pub until: Option<DateTime<Utc>>,
+    pub since: Option<UtcTimestamp>,
+    pub until: Option<UtcTimestamp>,
     pub limit: Option<usize>,
 }
 
@@ -260,7 +260,7 @@ mod tests {
     fn event(actor: PrincipalId, action: &str, result: &str) -> AuditEvent {
         AuditEvent {
             id: AuditEventId::new(),
-            time: Utc::now(),
+            time: UtcTimestamp::now(),
             actor,
             action: action.into(),
             resource: None,

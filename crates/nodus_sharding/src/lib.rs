@@ -49,7 +49,7 @@ fn new_shard(
     start_key: Vec<u8>,
     end_key: Vec<u8>,
 ) -> ShardDescriptor {
-    let now = chrono::Utc::now();
+    let now = nodus_temporal::UtcTimestamp::now();
     ShardDescriptor {
         id: ShardId::new(),
         name,
@@ -330,8 +330,8 @@ fn sort_key(start_key: &[u8]) -> (u8, Vec<u8>) {
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use chrono::Utc;
     use nodus_meta::MemMetaStore;
+    use nodus_temporal::UtcTimestamp;
 
     /// Asserts the shards form a contiguous, non-overlapping cover from
     /// -infinity to +infinity — i.e. no key lost or duplicated.
@@ -363,8 +363,8 @@ mod tests {
             id: ShardId::new(),
             name: "shard1".into(),
             version: 1,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: UtcTimestamp::now(),
+            updated_at: UtcTimestamp::now(),
             state: DescriptorState::Public,
             table_id,
             start_key: vec![], // -inf
@@ -375,8 +375,8 @@ mod tests {
             id: ShardId::new(),
             name: "shard2".into(),
             version: 1,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: UtcTimestamp::now(),
+            updated_at: UtcTimestamp::now(),
             state: DescriptorState::Public,
             table_id,
             start_key: vec![10],

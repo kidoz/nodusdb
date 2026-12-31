@@ -10,7 +10,7 @@ use crate::{
     UpdatePrincipalRequest,
 };
 use anyhow::Result;
-use chrono::Utc;
+use nodus_temporal::UtcTimestamp;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ pub struct MemoryCatalog {
     memberships: RwLock<Vec<crate::RoleMembershipEdge>>,
     catalog_version: RwLock<u64>,
     last_raft_mutation: RwLock<Option<(u64, u64, u64)>>,
-    mutation_time: Option<chrono::DateTime<Utc>>,
+    mutation_time: Option<UtcTimestamp>,
     /// Durable backing store; `None` for a purely in-memory catalog.
     store: Option<std::sync::Arc<dyn CatalogStore>>,
 }
@@ -184,8 +184,8 @@ impl MemoryCatalog {
         *self.last_raft_mutation.write() = state.last_raft_mutation;
     }
 
-    fn mutation_time(&self) -> chrono::DateTime<Utc> {
-        self.mutation_time.unwrap_or_else(Utc::now)
+    fn mutation_time(&self) -> UtcTimestamp {
+        self.mutation_time.unwrap_or_else(UtcTimestamp::now)
     }
 
     fn increment_version(&self) -> u64 {
@@ -357,8 +357,8 @@ impl CatalogReader for MemoryCatalog {
             id: Uuid::new_v4(),
             name: "default".into(),
             version: 1,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: UtcTimestamp::now(),
+            updated_at: UtcTimestamp::now(),
             state: DescriptorState::Public,
             active_version: 1,
         })
@@ -472,7 +472,7 @@ impl CatalogWriter for MemoryCatalog {
         if let Some(timestamp) = timestamp {
             let Some(time) = i64::try_from(timestamp)
                 .ok()
-                .and_then(chrono::DateTime::from_timestamp_micros)
+                .and_then(UtcTimestamp::from_timestamp_micros)
             else {
                 return Ok(Err("invalid catalog mutation timestamp".into()));
             };

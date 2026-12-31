@@ -207,7 +207,7 @@ async fn split_survives_meta_leader_loss_mid_copy() {
     // A table with one full-range shard placed on node 1.
     let table = TableId::new();
     let source = nodus_catalog::ShardId::new();
-    let now = chrono::Utc::now();
+    let now = nodus_temporal::UtcTimestamp::now();
     let source_descriptor = nodus_catalog::ShardDescriptor {
         id: source,
         name: "shard-0".into(),

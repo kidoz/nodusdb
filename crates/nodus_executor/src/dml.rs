@@ -5,9 +5,9 @@ use crate::aggregates::*;
 use crate::*;
 use anyhow::Result;
 use bytes::Bytes;
-use chrono::Utc;
 use nodus_catalog::{ColumnDescriptor, DescriptorState};
 use nodus_storage_api::{KeyRange, KvEngine};
+use nodus_temporal::UtcTimestamp;
 
 /// A synthetic rowid for index-less tables: a nanosecond timestamp plus a
 /// process-monotonic counter, zero-padded so lexical order equals insertion
@@ -1182,7 +1182,7 @@ impl MemExecutor {
             }
             anyhow::bail!("table name \"{target}\" specified more than once");
         }
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         columns.extend(
             out.columns
                 .iter()
@@ -1239,7 +1239,7 @@ impl MemExecutor {
                 .run_subplan(ctx, plan, &[], names)
                 .unwrap_or_else(|| QueryOutput::default());
             let inner_names: Vec<String> = out.columns.clone();
-            let now = Utc::now();
+            let now = UtcTimestamp::now();
             let inner_columns: Vec<ColumnDescriptor> = inner_names
                 .iter()
                 .zip(

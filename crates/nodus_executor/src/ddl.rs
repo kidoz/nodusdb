@@ -6,10 +6,10 @@ use crate::error_fields::DbError;
 use crate::*;
 use anyhow::Result;
 use bytes::Bytes;
-use chrono::Utc;
 use nodus_audit::{AuditEvent, AuditSink};
 use nodus_authz::{Action, AuthzContext, AuthzEngine, AuthzRequest};
 use nodus_catalog::{ColumnDescriptor, CreateTableRequest, DescriptorState};
+use nodus_temporal::UtcTimestamp;
 
 impl MemExecutor {
     /// `CREATE TABLE`; with `materialized_query`, the table a materialized
@@ -308,8 +308,8 @@ impl MemExecutor {
                 id: nodus_catalog::ColumnId::new(),
                 name: c.name.clone(),
                 version: 1,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: UtcTimestamp::now(),
+                updated_at: UtcTimestamp::now(),
                 state: DescriptorState::Public,
                 data_type: c.data_type.clone(),
                 nullable: c.nullable,
@@ -448,8 +448,8 @@ impl MemExecutor {
                         .unwrap_or_else(|| format!("{table_only}_{}_key", col.name))
                 },
                 version: 1,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: UtcTimestamp::now(),
+                updated_at: UtcTimestamp::now(),
                 state: DescriptorState::Public,
                 index_type: if primary {
                     nodus_catalog::IndexType::Primary
@@ -498,8 +498,8 @@ impl MemExecutor {
                 id: nodus_catalog::IndexId::new(),
                 name,
                 version: 1,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: UtcTimestamp::now(),
+                updated_at: UtcTimestamp::now(),
                 state: DescriptorState::Public,
                 index_type: nodus_catalog::IndexType::Unique,
                 index_state: nodus_catalog::IndexState::Ready,
@@ -632,8 +632,8 @@ impl MemExecutor {
                 id: nodus_catalog::IndexId::new(),
                 name,
                 version: 1,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: UtcTimestamp::now(),
+                updated_at: UtcTimestamp::now(),
                 state: DescriptorState::Public,
                 index_type: index.index_type.clone(),
                 index_state: nodus_catalog::IndexState::Ready,
@@ -1656,8 +1656,8 @@ impl MemExecutor {
                 id: nodus_catalog::ColumnId::new(),
                 name: cname.clone(),
                 version: 1,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: UtcTimestamp::now(),
+                updated_at: UtcTimestamp::now(),
                 state: DescriptorState::Public,
                 data_type: out
                     .types
@@ -2122,8 +2122,8 @@ impl MemExecutor {
             id: nodus_catalog::IndexId::new(),
             name,
             version: 1,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: UtcTimestamp::now(),
+            updated_at: UtcTimestamp::now(),
             state: DescriptorState::Public,
             unique: index_type != nodus_catalog::IndexType::LocalSecondary,
             constraint,

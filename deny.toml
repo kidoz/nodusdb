@@ -30,6 +30,10 @@ ignore = [
     # PemObject trait in rustls-pki-types. Tracked as a follow-up; the
     # tls_handshake compatibility test gates that change.
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile has no safe upgrade; migration to rustls-pki-types PemObject is a tracked follow-up" },
+    # Jiff handles new UTC instants and pgwire TIME. Keep Chrono for legacy
+    # metadata and SQL date and timestamp ranges. OpenRaft, object_store,
+    # pg_interval and Arrow also depend on it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono remains necessary for SQL and legacy metadata compatibility and upstream dependencies. Recheck both graphs before removal" },
 ]
 
 [licenses]

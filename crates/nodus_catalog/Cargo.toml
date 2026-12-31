@@ -14,7 +14,7 @@ nodus_common = { path = "../nodus_common" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
-chrono.workspace = true
+nodus_temporal = { path = "../nodus_temporal" }
 tracing.workspace = true
 
 [lints]

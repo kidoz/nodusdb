@@ -50,7 +50,7 @@ nodus_storage_mem = { version = "0.1.0", path = "../nodus_storage_mem" }
 serde.workspace = true
 nodus_storage_wal = { version = "0.1.0", path = "../nodus_storage_wal" }
 reqwest = { workspace = true, features = ["json", "rustls"] }
-chrono.workspace = true
+nodus_temporal = { path = "../nodus_temporal" }
 base64 = "0.23.1"
 axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 

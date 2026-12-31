@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
-chrono.workspace = true
+nodus_temporal = { path = "../nodus_temporal" }
 
 [lints]
 workspace = true

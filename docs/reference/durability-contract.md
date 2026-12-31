@@ -246,6 +246,10 @@ truncation and trailing bytes. Valid v2 entries remain readable in both
 upgrade directions. Changing this layout requires a new format version and
 a gated writer. WAL framing retains its little-endian 32-bit fields.
 
+UTC metadata timestamps retain their JSON `Z` suffix and zero, three, six
+or nine fractional digits. The reader preserves legacy leap seconds and
+extended years. Transaction and MVCC timestamps remain integer clocks.
+
 ## Manifest recovery
 
 An existing `MANIFEST` is authoritative. Startup must read and decode it before

@@ -19,6 +19,7 @@ the answer is usually an existing crate.
 | --- | --- |
 | `nodus_catalog` | Database, schema, table, index, and role descriptors; catalog reader/writer/store. |
 | `nodus_meta` | Durable cluster metadata: shard maps, placements, and the records the migration protocol writes. |
+| `nodus_temporal` | UTC metadata timestamps, compatibility with existing JSON records and PostgreSQL `TIME` formatting. Transaction clocks remain integers. |
 | `nodus_index` | Secondary index maintenance and backfill. |
 
 ## Storage

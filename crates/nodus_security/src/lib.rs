@@ -1,8 +1,8 @@
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use nodus_catalog::{
     CatalogReader, DatabaseId, DescriptorState, PrincipalId, PrincipalType, ResourceRef, RoleId,
 };
+use nodus_temporal::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -35,7 +35,7 @@ pub struct SessionInfo {
     pub session_id: String,
     pub principal_id: PrincipalId,
     pub current_query: Option<String>,
-    pub started_at: DateTime<Utc>,
+    pub started_at: UtcTimestamp,
     pub cancelled: bool,
 }
 
@@ -44,7 +44,7 @@ struct SessionEntry {
     database_id: Option<DatabaseId>,
     current_query: Option<String>,
     active_query: bool,
-    started_at: DateTime<Utc>,
+    started_at: UtcTimestamp,
     terminate: Arc<AtomicBool>,
     query_cancel: Arc<AtomicBool>,
     backend_key: Option<(i32, i32)>,
@@ -75,7 +75,7 @@ impl SessionRegistry {
                 database_id: session.database_id,
                 current_query: None,
                 active_query: false,
-                started_at: Utc::now(),
+                started_at: UtcTimestamp::now(),
                 terminate: terminate.clone(),
                 query_cancel: Arc::new(AtomicBool::new(false)),
                 backend_key: None,

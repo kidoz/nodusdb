@@ -1,8 +1,8 @@
 //! OID, type, and descriptor helpers shared by the synthesized catalog views.
 use crate::{MemExecutor, Value, parse_object_name};
 use anyhow::Result;
-use chrono::Utc;
 use nodus_catalog::ColumnDescriptor;
+use nodus_temporal::UtcTimestamp;
 
 impl MemExecutor {
     /// Builds a column descriptor for a synthesized pg_catalog table.
@@ -11,8 +11,8 @@ impl MemExecutor {
             id: nodus_catalog::ColumnId::new(),
             name: name.into(),
             version: 1,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: UtcTimestamp::now(),
+            updated_at: UtcTimestamp::now(),
             state: nodus_catalog::DescriptorState::Public,
             data_type: data_type.into(),
             nullable: true,

@@ -16,11 +16,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
-use chrono::Utc;
 use nodus_catalog::{
     CatalogReader, ColumnDescriptor, CreateTableRequest, DescriptorState, TableDescriptor,
     TableDescriptorChange, TableId,
 };
+use nodus_temporal::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::error_fields::DbError;
@@ -1268,7 +1268,7 @@ impl MemExecutor {
                 }
             }
         }
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         self.catalog_writer.create_table(CreateTableRequest {
             id,
             database_id: db.id,

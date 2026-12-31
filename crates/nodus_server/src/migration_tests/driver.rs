@@ -731,7 +731,7 @@ async fn v3_driver_merge_moves_the_exact_multiset() {
 async fn v3_driver_init_publishes_the_first_shard_without_a_copy() {
     let (_dir, fx) = new_mem_fixture().await;
     let table = TableId::new();
-    let now = chrono::Utc::now();
+    let now = nodus_temporal::UtcTimestamp::now();
     let shard = nodus_catalog::ShardDescriptor {
         id: nodus_catalog::ShardId::new(),
         name: "shard-0".into(),

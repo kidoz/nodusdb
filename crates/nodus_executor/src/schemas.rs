@@ -12,12 +12,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Result;
-use chrono::Utc;
 use nodus_authz::Action;
 use nodus_catalog::{
     ColumnDescriptor, CreateTableRequest, DescriptorState, ResourceRef, SchemaDescriptor,
     TableConstraint, TableDescriptor, TableDescriptorChange, TableId,
 };
+use nodus_temporal::UtcTimestamp;
 
 use crate::ddl::{Dependent, RelationKind};
 use crate::error_fields::DbError;
@@ -980,7 +980,7 @@ impl MemExecutor {
         let meta = match meta {
             Some(meta) => meta,
             None => {
-                let now = Utc::now();
+                let now = UtcTimestamp::now();
                 self.catalog_writer.create_table(CreateTableRequest {
                     id: TableId::new(),
                     database_id: schema.database_id,

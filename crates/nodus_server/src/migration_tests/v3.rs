@@ -13,7 +13,7 @@ use nodus_raftstore::migration::coordinator::{
 use std::collections::{BTreeMap, HashMap};
 
 fn shard(table: TableId, name: &str, start_key: &[u8], end_key: &[u8]) -> ShardDescriptor {
-    let now = chrono::Utc::now();
+    let now = nodus_temporal::UtcTimestamp::now();
     ShardDescriptor {
         id: ShardId::new(),
         name: name.into(),

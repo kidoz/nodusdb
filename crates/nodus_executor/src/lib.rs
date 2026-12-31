@@ -3,7 +3,6 @@
 
 use anyhow::Result;
 use bytes::Bytes;
-use chrono::Utc;
 use nodus_audit::{AuditEvent, AuditSink};
 use nodus_authz::{Action, AuthzContext, AuthzDecision, AuthzEngine, AuthzRequest};
 use nodus_catalog::{
@@ -11,6 +10,7 @@ use nodus_catalog::{
     DescriptorState, IndexId, MemoryCatalog, PrincipalId, ResourceRef, RoleId, TableId,
 };
 use nodus_storage_api::{IntentOperation, IntentReplacement, KeyRange, KvEngine, Timestamp, TxnId};
+use nodus_temporal::UtcTimestamp;
 use nodus_txn::TxnManager;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -2193,7 +2193,7 @@ impl MemExecutor {
         // Record every authorization decision to the audit trail.
         self.audit.record_or_log(AuditEvent {
             id: AuditEventId::new(),
-            time: Utc::now(),
+            time: UtcTimestamp::now(),
             actor: ctx.principal_id,
             action: action.to_privilege().to_string(),
             resource: Some(resource),

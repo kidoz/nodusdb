@@ -3,6 +3,7 @@ members = [
     "crates/nodus_server",
     "crates/nodus_cli",
     "crates/nodus_common",
+    "crates/nodus_temporal",
     "crates/nodus_config",
     "crates/nodus_error",
     "crates/nodus_monitoring",
@@ -66,6 +67,7 @@ tokio-postgres = "0.7.18"
 async-trait = "0.1.92"
 futures-util = "0.3.34"
 uuid = { version = "1.29.0", features = ["v4", "v5", "serde"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 chrono = { version = "0.4.45", features = ["serde"] }
 bytes = "1.12.1"
 parking_lot = "0.13.0"

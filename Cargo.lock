@@ -2439,14 +2439,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ac703058abac89e5c39b0b879dce2b6b14a4ba36600c7e7e3d0c60a6883ef3c"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
+ "jiff-core 0.1.2",
+ "jiff-static 0.2.39",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
  "windows-link",
+]
+
+[[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core 1.1.1",
+ "jiff-static 1.1.1",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
 ]
 
 [[package]]
@@ -2460,15 +2474,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.39"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dc32470c67eb7d0e9ccb74303fa925313dc04cecb1aa048beaa6f391e36a93d"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.2",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core 1.1.1",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -2871,8 +2906,8 @@ name = "nodus_audit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "nodus_catalog",
+ "nodus_temporal",
  "serde",
  "serde_json",
  "tracing",
@@ -2894,12 +2929,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
- "chrono",
  "futures-util",
  "nodus_catalog",
  "nodus_storage_api",
  "nodus_storage_mem",
  "nodus_storage_wal",
+ "nodus_temporal",
  "object_store",
  "serde",
  "serde_json",
@@ -2914,8 +2949,8 @@ name = "nodus_catalog"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "nodus_common",
+ "nodus_temporal",
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
@@ -3038,6 +3073,7 @@ dependencies = [
  "nodus_storage_api",
  "nodus_storage_lsm",
  "nodus_storage_mem",
+ "nodus_temporal",
  "nodus_txn",
  "num-bigint 0.5.1",
  "num-traits",
@@ -3220,9 +3256,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
- "chrono",
  "hmac",
  "nodus_catalog",
+ "nodus_temporal",
  "serde",
  "sha2",
  "subtle",
@@ -3239,7 +3275,6 @@ dependencies = [
  "axum-server",
  "base64 0.23.1",
  "bytes",
- "chrono",
  "hex",
  "nodus_audit",
  "nodus_authz",
@@ -3262,6 +3297,7 @@ dependencies = [
  "nodus_storage_mem",
  "nodus_storage_wal",
  "nodus_telemetry",
+ "nodus_temporal",
  "nodus_txn",
  "nodus_web_console",
  "openraft",
@@ -3287,10 +3323,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "chrono",
  "nodus_catalog",
  "nodus_meta",
  "nodus_storage_api",
+ "nodus_temporal",
 ]
 
 [[package]]
@@ -3379,6 +3415,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nodus_temporal"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "jiff 1.1.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nodus_testkit"
 version = "0.1.0"
 dependencies = [
@@ -3413,7 +3459,7 @@ name = "nodus_upgrade"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
+ "nodus_temporal",
  "serde",
 ]
 
@@ -5066,7 +5112,7 @@ dependencies = [
  "hex",
  "indexmap 1.9.3",
  "indexmap 2.14.2",
- "jiff",
+ "jiff 0.2.39",
  "schemars 0.9.0",
  "schemars 1.2.3",
  "serde_core",

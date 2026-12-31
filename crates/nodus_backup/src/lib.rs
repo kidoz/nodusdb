@@ -5,16 +5,16 @@ pub use s3::{S3BackupRepository, S3Config};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
 use nodus_storage_api::{KvEngine, TxnId};
 use nodus_storage_wal::{FileWalEngine, WalRecord, WalRecordV1};
+use nodus_temporal::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectMetadata {
     pub key: String,
     pub size: u64,
-    pub last_modified: DateTime<Utc>,
+    pub last_modified: UtcTimestamp,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -106,7 +106,7 @@ impl BackupRepository for MemBackupRepository {
         Ok(ObjectMetadata {
             key: key.to_string(),
             size,
-            last_modified: Utc::now(),
+            last_modified: UtcTimestamp::now(),
         })
     }
 
@@ -126,7 +126,7 @@ impl BackupRepository for MemBackupRepository {
                 res.push(ObjectMetadata {
                     key: k.clone(),
                     size: v.len() as u64,
-                    last_modified: Utc::now(),
+                    last_modified: UtcTimestamp::now(),
                 });
             }
         }
@@ -250,7 +250,7 @@ impl FsBackupRepository {
                 out.push(ObjectMetadata {
                     key,
                     size: meta.len(),
-                    last_modified: Utc::now(),
+                    last_modified: UtcTimestamp::now(),
                 });
             }
         }
@@ -306,7 +306,7 @@ impl BackupRepository for FsBackupRepository {
         Ok(ObjectMetadata {
             key: key.to_string(),
             size,
-            last_modified: Utc::now(),
+            last_modified: UtcTimestamp::now(),
         })
     }
 
@@ -390,7 +390,7 @@ pub struct EncryptionMetadata {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RestoreValidationStatus {
-    pub validated_at: DateTime<Utc>,
+    pub validated_at: UtcTimestamp,
     pub level: String,
     pub passed: bool,
     pub message: Option<String>,
@@ -401,7 +401,7 @@ pub struct ProtectedTimestamp {
     pub id: String,
     pub lower_bound_ts: u64,
     pub upper_bound_ts: u64,
-    pub created_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -433,7 +433,7 @@ pub struct WalArchiveIndex {
     /// first segment, or a segment archived before lineage was recorded.
     #[serde(default)]
     pub predecessor: Option<u64>,
-    pub archived_at: DateTime<Utc>,
+    pub archived_at: UtcTimestamp,
     pub upload_state: WalArchiveUploadState,
 }
 
@@ -460,7 +460,7 @@ pub struct PitrRestorePlan {
     pub replay_start_ts: u64,
     pub replay_end_ts: u64,
     pub wal_segments: Vec<PitrRestoreWalSegment>,
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: UtcTimestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -508,8 +508,8 @@ pub struct BackupManifest {
     pub timeline_id: String,
     pub backup_type: BackupType,
     pub parent_backup_id: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: UtcTimestamp,
+    pub completed_at: Option<UtcTimestamp>,
     pub snapshot_ts: u64,
     pub backup_ts: u64,
     pub catalog_version: u64,
@@ -640,7 +640,7 @@ struct ManifestTemplate {
     cluster_id: String,
     backup_type: BackupType,
     parent_backup_id: Option<String>,
-    started_at: DateTime<Utc>,
+    started_at: UtcTimestamp,
     backup_ts: u64,
     catalog_version: u64,
     cluster_version: u64,
@@ -907,7 +907,7 @@ impl BackupOrchestrator {
             id: format!("backup-{backup_id}"),
             lower_bound_ts,
             upper_bound_ts,
-            created_at: Utc::now(),
+            created_at: UtcTimestamp::now(),
         }
     }
 
@@ -952,7 +952,7 @@ impl BackupOrchestrator {
         let recovery_generation =
             recovery::object_generation(&objects)?.map(|generation| generation.id.to_string());
         let backup_id = backup_id.to_string();
-        let started_at = Utc::now();
+        let started_at = UtcTimestamp::now();
         let (files, checksums) = self.upload_objects(&backup_id, &objects).await?;
 
         let pending = self.manifest_template(ManifestTemplate {
@@ -977,7 +977,7 @@ impl BackupOrchestrator {
         self.verify_manifest_files(&pending).await?;
 
         let mut completed = pending;
-        completed.completed_at = Some(Utc::now());
+        completed.completed_at = Some(UtcTimestamp::now());
         completed.status = BackupStatus::Completed;
         self.put_final_manifest(&completed).await?;
         self.verify(&backup_id).await?;
@@ -1063,7 +1063,7 @@ impl BackupOrchestrator {
         self.backup_requested
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let backup_id = backup_id.to_string();
-        let started_at = Utc::now();
+        let started_at = UtcTimestamp::now();
 
         if objects.is_empty() {
             anyhow::bail!("incremental backup requires at least one changed object");
@@ -1111,7 +1111,7 @@ impl BackupOrchestrator {
         self.verify_manifest_files(&pending).await?;
 
         let mut completed = pending;
-        completed.completed_at = Some(Utc::now());
+        completed.completed_at = Some(UtcTimestamp::now());
         completed.status = BackupStatus::Completed;
         self.put_final_manifest(&completed).await?;
         self.verify(&backup_id).await?;
@@ -1218,7 +1218,7 @@ impl BackupOrchestrator {
             replay_start_ts: base.snapshot_ts,
             replay_end_ts: target_ts,
             wal_segments,
-            generated_at: Utc::now(),
+            generated_at: UtcTimestamp::now(),
         })
     }
 
@@ -1945,7 +1945,7 @@ impl BackupOrchestrator {
             record_txn_ids,
             committed_txns,
             predecessor,
-            archived_at: Utc::now(),
+            archived_at: UtcTimestamp::now(),
             upload_state: WalArchiveUploadState::Completed,
         };
 
@@ -2480,7 +2480,7 @@ mod tests {
             timeline_id: DEFAULT_TIMELINE_ID.to_string(),
             backup_type: BackupType::Full,
             parent_backup_id: None,
-            started_at: Utc::now(),
+            started_at: UtcTimestamp::now(),
             completed_at: None,
             snapshot_ts: 0,
             backup_ts: 0,
@@ -2535,7 +2535,7 @@ mod tests {
             timeline_id: DEFAULT_TIMELINE_ID.to_string(),
             backup_type: BackupType::Full,
             parent_backup_id: None,
-            started_at: Utc::now(),
+            started_at: UtcTimestamp::now(),
             completed_at: None,
             snapshot_ts: 1,
             backup_ts: 1,
@@ -2584,8 +2584,8 @@ mod tests {
             timeline_id: DEFAULT_TIMELINE_ID.to_string(),
             backup_type: BackupType::Full,
             parent_backup_id: None,
-            started_at: Utc::now(),
-            completed_at: Some(Utc::now()),
+            started_at: UtcTimestamp::now(),
+            completed_at: Some(UtcTimestamp::now()),
             snapshot_ts: 1,
             backup_ts: 1,
             catalog_version: 1,
@@ -3117,8 +3117,8 @@ mod tests {
             timeline_id: DEFAULT_TIMELINE_ID.to_string(),
             backup_type: BackupType::Full,
             parent_backup_id: None,
-            started_at: Utc::now(),
-            completed_at: Some(Utc::now()),
+            started_at: UtcTimestamp::now(),
+            completed_at: Some(UtcTimestamp::now()),
             snapshot_ts: 1,
             backup_ts: 1,
             catalog_version: 1,
@@ -3905,7 +3905,7 @@ mod tests {
                 checksum: checksum(&wal),
                 size: wal.len() as u64,
             }],
-            generated_at: Utc::now(),
+            generated_at: UtcTimestamp::now(),
         };
         let segments = vec![PitrWalSegmentBytes {
             segment_id: "1.log".into(),

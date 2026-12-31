@@ -6,9 +6,9 @@ use crate::aggregates::*;
 use crate::*;
 use anyhow::Result;
 use bytes::Bytes;
-use chrono::Utc;
 use nodus_catalog::{ColumnDescriptor, DescriptorState};
 use nodus_storage_api::{KeyRange, KvEngine};
+use nodus_temporal::UtcTimestamp;
 
 /// The keys a hash join hashes: each side's key over its own row (a bare
 /// column or a value computed per row), the conditions one side applies
@@ -461,8 +461,8 @@ impl MemExecutor {
                     id: nodus_catalog::ColumnId::new(),
                     name: c.clone(),
                     version: 1,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
+                    created_at: UtcTimestamp::now(),
+                    updated_at: UtcTimestamp::now(),
                     state: nodus_catalog::DescriptorState::Public,
                     data_type: ty,
                     nullable: true,
@@ -1124,7 +1124,7 @@ impl MemExecutor {
             if let Some(plan) = &join.semi_subquery {
                 let out = self.execute_logical_inner(ctx, (**plan).clone())?;
                 let inner_names: Vec<String> = out.columns.clone();
-                let now = Utc::now();
+                let now = UtcTimestamp::now();
                 let inner_desc: Vec<ColumnDescriptor> = inner_names
                     .iter()
                     .zip(
@@ -1363,7 +1363,7 @@ impl MemExecutor {
                         (out.columns, out.types)
                     }
                 };
-                let now = Utc::now();
+                let now = UtcTimestamp::now();
                 let lateral_cols: Vec<ColumnDescriptor> = header
                     .0
                     .iter()
@@ -1444,7 +1444,7 @@ impl MemExecutor {
                 // Headers are row-independent; derive them once.
                 let (hdr_names, hdr_types, _) =
                     self.eval_table_function(ctx, spec, &[], &col_names)?;
-                let now = Utc::now();
+                let now = UtcTimestamp::now();
                 let fn_cols: Vec<ColumnDescriptor> = hdr_names
                     .iter()
                     .zip(&hdr_types)
@@ -1511,8 +1511,8 @@ impl MemExecutor {
                         id: nodus_catalog::ColumnId::new(),
                         name: c.clone(),
                         version: 1,
-                        created_at: chrono::Utc::now(),
-                        updated_at: chrono::Utc::now(),
+                        created_at: UtcTimestamp::now(),
+                        updated_at: UtcTimestamp::now(),
                         state: nodus_catalog::DescriptorState::Public,
                         data_type: ty,
                         nullable: true,
@@ -3957,8 +3957,8 @@ fn tableoid_column() -> ColumnDescriptor {
         id: nodus_catalog::ColumnId::new(),
         name: "tableoid".to_string(),
         version: 1,
-        created_at: chrono::Utc::now(),
-        updated_at: chrono::Utc::now(),
+        created_at: UtcTimestamp::now(),
+        updated_at: UtcTimestamp::now(),
         state: nodus_catalog::DescriptorState::Public,
         data_type: "OID".to_string(),
         nullable: false,

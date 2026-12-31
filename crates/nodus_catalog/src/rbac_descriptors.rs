@@ -1,6 +1,6 @@
 //! RBAC descriptors: principals, roles, grants, row policies, column masks.
 use crate::*;
-use chrono::{DateTime, Utc};
+use nodus_temporal::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,8 +17,8 @@ pub struct PrincipalDescriptor {
     pub id: PrincipalId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub principal_type: PrincipalType,
     pub database_id: Option<DatabaseId>, // for DatabaseRole
@@ -70,8 +70,8 @@ pub struct RoleMembershipDescriptor {
     pub id: RoleMembershipId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub role_id: RoleId,
     pub member_id: PrincipalId,
@@ -95,8 +95,8 @@ pub struct GrantDescriptor {
     pub id: GrantId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub principal_id: PrincipalId,
     pub resource: ResourceRef,
@@ -114,8 +114,8 @@ pub struct DefaultGrantDescriptor {
     pub id: DefaultGrantId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub schema_id: SchemaId,
     pub principal_id: PrincipalId,
@@ -127,8 +127,8 @@ pub struct RowPolicyDescriptor {
     pub id: PolicyId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub table_id: TableId,
     pub expression: String,
@@ -139,8 +139,8 @@ pub struct ColumnMaskDescriptor {
     pub id: MaskId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub column_id: ColumnId,
     pub expression: String,

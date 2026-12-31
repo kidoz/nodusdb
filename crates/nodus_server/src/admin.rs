@@ -228,7 +228,7 @@ async fn require_token(
         }
         state.audit_sink.record_or_log(AuditEvent {
             id: AuditEventId::new(),
-            time: chrono::Utc::now(),
+            time: nodus_temporal::UtcTimestamp::now(),
             actor: principal_id,
             action: format!("{action:?}"),
             resource: Some(nodus_catalog::ResourceRef::System),
@@ -2178,7 +2178,7 @@ async fn shards_init(State(state): State<AdminState>, Path(table): Path<String>)
         )
             .into_response();
     }
-    let now = chrono::Utc::now();
+    let now = nodus_temporal::UtcTimestamp::now();
     let destination = nodus_catalog::ShardDescriptor {
         id: ShardId::new(),
         name: "shard-0".into(),

@@ -578,7 +578,7 @@ impl MemExecutor {
             Response::Done { rows: 0 } if seen => Ok(Some(())),
             _ => anyhow::bail!("invalid Iceberg inspection response"),
         })?;
-        let now = Utc::now();
+        let now = nodus_temporal::UtcTimestamp::now();
         let columns = descriptor
             .fields
             .iter()

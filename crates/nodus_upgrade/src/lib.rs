@@ -1,7 +1,7 @@
 //! Legacy in-memory upgrade model retained for library examples/tests. Production
 //! snapshot compatibility uses `nodus_raftstore::upgrade` and its durable authority;
 //! this coordinator must never authorize persisted or network format changes.
-use chrono::{DateTime, Utc};
+use nodus_temporal::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -33,7 +33,7 @@ pub struct ClusterVersionInfo {
 pub struct UpgradeState {
     pub phase: UpgradePhase,
     pub target_version: Option<String>,
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<UtcTimestamp>,
     pub feature_gates: HashMap<String, bool>,
 }
 
@@ -124,7 +124,7 @@ impl UpgradeCoordinator for DefaultUpgradeCoordinator {
         let mut state = self.state.write().unwrap();
         state.phase = UpgradePhase::RollingNodes;
         state.target_version = Some(target_version);
-        state.started_at = Some(Utc::now());
+        state.started_at = Some(UtcTimestamp::now());
         for v in state.feature_gates.values_mut() {
             *v = false;
         }

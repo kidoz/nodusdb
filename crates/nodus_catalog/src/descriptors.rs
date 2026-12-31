@@ -1,5 +1,5 @@
 //! Schema descriptors and the typed-id newtypes shared across the catalog.
-use chrono::{DateTime, Utc};
+use nodus_temporal::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
 use uuid::Uuid;
@@ -57,8 +57,8 @@ pub struct DatabaseDescriptor {
     pub id: DatabaseId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub owner_role_id: Option<RoleId>,
 }
@@ -69,8 +69,8 @@ pub struct SchemaDescriptor {
     pub database_id: DatabaseId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub owner_role_id: Option<RoleId>,
     pub managed_access: bool,
@@ -84,8 +84,8 @@ pub struct TableDescriptor {
     pub schema_id: SchemaId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     /// The relation's owner (`OWNER TO`); defaulted so descriptors
     /// persisted before ownership decode (to the bootstrap superuser).
@@ -268,8 +268,8 @@ pub struct ColumnDescriptor {
     pub id: ColumnId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub data_type: String, // Simplified for MVP
     pub nullable: bool,
@@ -327,8 +327,8 @@ pub struct IndexDescriptor {
     pub id: IndexId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub index_type: IndexType,
     pub index_state: IndexState,
@@ -373,8 +373,8 @@ pub struct IndexBackfillDescriptor {
     pub id: Uuid,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub index_id: IndexId,
 }
@@ -384,8 +384,8 @@ pub struct ShardDescriptor {
     pub id: ShardId,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub table_id: TableId,
     pub start_key: Vec<u8>,
@@ -397,8 +397,8 @@ pub struct ZoneConfig {
     pub id: Uuid,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
 }
 
@@ -407,8 +407,8 @@ pub struct ClusterDescriptor {
     pub id: Uuid,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
 }
 
@@ -417,8 +417,8 @@ pub struct ClusterVersion {
     pub id: Uuid,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub active_version: u64,
 }
@@ -428,8 +428,8 @@ pub struct FeatureGate {
     pub id: Uuid,
     pub name: String,
     pub version: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: UtcTimestamp,
+    pub updated_at: UtcTimestamp,
     pub state: DescriptorState,
     pub enabled: bool,
 }
