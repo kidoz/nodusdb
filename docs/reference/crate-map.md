@@ -20,7 +20,6 @@ the answer is usually an existing crate.
 | `nodus_catalog` | Database, schema, table, index, and role descriptors; catalog reader/writer/store. |
 | `nodus_meta` | Durable cluster metadata: shard maps, placements, and the records the migration protocol writes. |
 | `nodus_temporal` | UTC metadata timestamps, compatibility with existing JSON records and PostgreSQL `TIME` formatting. Transaction clocks remain integers. |
-| `nodus_index` | Legacy standalone index codec/backfill crate — currently unused by the SQL executor. The executor maintains `i:` secondary-index keys itself, and those keys route to the `shard-meta` Raft group rather than per-table data groups. |
 
 ## Storage
 
@@ -39,7 +38,6 @@ the answer is usually an existing crate.
 | --- | --- |
 | `nodus_raftstore` | The `openraft` storage and network adapter, Raft snapshots, and the migration protocol's participant commands. |
 | `nodus_sharding` | Shard routing: routing snapshots, key and range location, split/merge/rebalance planning. |
-| `nodus_upgrade` | Legacy in-memory upgrade model — unused by production crates. Durable upgrade state, feature gates, and cluster finalization live in `nodus_raftstore::upgrade` and `nodus_server::raft_upgrade`. |
 
 ## Security
 

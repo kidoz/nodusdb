@@ -3094,20 +3094,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nodus_index"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "nodus_catalog",
- "nodus_storage_api",
- "nodus_storage_mem",
- "nodus_txn",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "nodus_integration_tests"
 version = "0.1.0"
 dependencies = [
@@ -3415,15 +3401,6 @@ dependencies = [
  "nodus_storage_api",
  "serde",
  "tracing",
-]
-
-[[package]]
-name = "nodus_upgrade"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "nodus_temporal",
- "serde",
 ]
 
 [[package]]

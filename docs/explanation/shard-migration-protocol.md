@@ -250,8 +250,7 @@ This section defines how the dormant protocol becomes a complete, safe shard
 migration feature. It is the agreed design; the implementation lands behind the
 existing fences and each operation is enabled only after its fault matrix
 passes. The design uses the durable [upgrade authority](upgrade-authority.md)
-for activation; the legacy in-memory `nodus_upgrade` model never authorizes
-persisted or network format changes.
+to authorize persisted and network format changes.
 
 ### Version and command matrix
 
