@@ -130,6 +130,19 @@ Sequence functions check privileges when executed. `nextval` requires USAGE
 or UPDATE, `setval` requires UPDATE and `currval` and `lastval` require USAGE
 or SELECT. The pgwire metadata probes leave sequence values unchanged.
 
+## Large objects
+
+New large objects record the effective role as their owner. Access to page
+data, descriptors and deletion requires that owner, its inherited privileges
+or a system administrator. The metadata catalog still lists the objects.
+Per-object GRANT and REVOKE are unsupported.
+
+Version 2 of the large-object metadata JSON retains the size and display OID
+and adds a version and the owner's immutable principal ID. A legacy record
+with only a display OID is accessible to system administrators. Older writers
+can discard the owner ID on resize. Upgrade all SQL nodes before relying on
+owner checks or creating objects for ordinary roles.
+
 ## SQL privilege delegation
 
 A role with `CREATEROLE` can create ordinary login and group roles. Only a

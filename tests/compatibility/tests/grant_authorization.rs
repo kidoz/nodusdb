@@ -422,3 +422,38 @@ async fn schema_usage_and_database_temp_are_independent() {
     assert!(user.batch_execute(select).await.is_err());
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_object_pages_and_functions_respect_ownership() {
+    let (server, admin, owner) = fixture().await;
+    let other = connect(&server, "recipient").await;
+    owner
+        .batch_execute("SELECT lo_from_bytea(90001, 'abc'::bytea)")
+        .await
+        .unwrap();
+    for sql in [
+        "SELECT lo_get(90001)",
+        "SELECT lo_put(90001,0,'x'::bytea)",
+        "SELECT lo_open(90001,262144)",
+        "SELECT lo_unlink(90001)",
+    ] {
+        let err = other.batch_execute(sql).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "42501", "{sql} {err:?}");
+    }
+    let count = "SELECT count(*) FROM pg_largeobject WHERE loid=90001";
+    for (client, n) in [(&other, 0), (&owner, 1), (&admin, 1)] {
+        assert_eq!(
+            client.query_one(count, &[]).await.unwrap().get::<_, i64>(0),
+            n
+        );
+    }
+    admin
+        .batch_execute("SELECT lo_put(90001,3,'d'::bytea)")
+        .await
+        .unwrap();
+    owner
+        .batch_execute("SELECT lo_unlink(90001)")
+        .await
+        .unwrap();
+    server.shutdown().await;
+}

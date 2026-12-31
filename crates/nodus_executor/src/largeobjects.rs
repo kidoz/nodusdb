@@ -25,8 +25,6 @@ pub(crate) const INV_READ: i64 = 0x40000;
 /// write's end are bounded by.
 const MAX_LARGE_OBJECT_SIZE: i64 = i32::MAX as i64 * PAGE_SIZE;
 
-/// The owner every large object gets: the bootstrap superuser.
-const SUPERUSER_OID: i64 = 10;
 /// The key the next large object's OID counts up from.
 const OID_COUNTER: &str = "lo_oid";
 
@@ -50,24 +48,74 @@ fn page_key(oid: i64, page: i64) -> String {
     format!("lo:{oid}:{page:07}")
 }
 
-/// An object's metadata: its size and owner.
-fn meta_text(size: i64) -> String {
-    format!("{{\"owner\":{SUPERUSER_OID},\"size\":{size}}}")
-}
-
-fn meta_size(meta: &str) -> i64 {
-    let Some(at) = meta.find("\"size\":") else {
-        return 0;
-    };
-    meta[at + 7..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .unwrap_or(0)
+// V1 stored only a display OID (10). It is never sufficient to establish
+// ownership. V2 adds an immutable principal ID and keeps the old fields.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Metadata {
+    owner: i64,
+    size: i64,
+    #[serde(default)]
+    owner_id: Option<nodus_catalog::PrincipalId>,
+    #[serde(default)]
+    version: Option<u8>,
 }
 
 impl MemExecutor {
+    fn lo_metadata(&self, session: &str, oid: i64) -> Result<Option<Metadata>> {
+        let Some(raw) = self.lo_read_key(session, &meta_key(oid))? else {
+            return Ok(None);
+        };
+        let meta: Metadata = serde_json::from_str(&raw)?;
+        anyhow::ensure!(
+            matches!(
+                (meta.version, meta.owner_id),
+                (None, None) | (Some(2), Some(_))
+            ) && (0..=MAX_LARGE_OBJECT_SIZE).contains(&meta.size),
+            "invalid large object metadata"
+        );
+        Ok(Some(meta))
+    }
+
+    fn lo_allowed(&self, meta: &Metadata) -> Result<bool> {
+        crate::session_env::with(|env| {
+            let env = env.ok_or_else(|| anyhow::anyhow!("large object requires a session"))?;
+            let (authz, principal) = env
+                .authz
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("large object authorization unavailable"))?;
+            if let Some(owner) = meta.owner_id {
+                let role = self.catalog_reader.get_principal_by_id(owner);
+                if role.is_ok_and(|r| r.database_id.is_none() || r.database_id == env.database_id)
+                    && self
+                        .catalog_reader
+                        .get_effective_principals(*principal)?
+                        .contains(&owner)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(authz
+                .authorize(nodus_authz::AuthzRequest {
+                    principal_id: *principal,
+                    active_roles: vec![],
+                    action: nodus_authz::Action::Ownership,
+                    resource: nodus_catalog::ResourceRef::System,
+                    context: nodus_authz::AuthzContext {
+                        database_id: env.database_id,
+                    },
+                })?
+                .allowed)
+        })
+    }
+
+    fn lo_resize(&self, session: &str, oid: i64, size: i64) -> Result<()> {
+        let mut meta = self
+            .lo_metadata(session, oid)?
+            .ok_or_else(|| anyhow::anyhow!("missing large object metadata"))?;
+        meta.size = size;
+        self.lo_write_key(session, &meta_key(oid), serde_json::to_string(&meta)?)
+    }
+
     /// A key as the session's transaction sees it: its own writes first,
     /// then the snapshot.
     fn lo_read_key(&self, session: &str, key: &str) -> Result<Option<String>> {
@@ -185,6 +233,12 @@ impl MemExecutor {
     pub(crate) fn large_object_pages_catalog(&self, session: &str) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
         for oid in self.lo_list(session)? {
+            let Some(meta) = self.lo_metadata(session, oid)? else {
+                continue;
+            };
+            if !self.lo_allowed(&meta)? {
+                continue;
+            }
             for (page, data) in self.lo_pages(session, oid)? {
                 rows.push(vec![Value::Int(oid), Value::Int(page), Value::Bytea(data)]);
             }
@@ -197,25 +251,26 @@ impl MemExecutor {
     pub(crate) fn large_object_metadata_catalog(&self, session: &str) -> Result<Vec<Vec<Value>>> {
         let mut rows = Vec::new();
         for oid in self.lo_list(session)? {
-            rows.push(vec![
-                Value::Int(oid),
-                Value::Int(SUPERUSER_OID),
-                Value::Null,
-            ]);
+            let Some(meta) = self.lo_metadata(session, oid)? else {
+                continue;
+            };
+            let owner = meta
+                .owner_id
+                .and_then(|id| self.catalog_reader.get_principal_by_id(id).ok())
+                .map_or(meta.owner, |role| Self::principal_oid(&role.name));
+            rows.push(vec![Value::Int(oid), Value::Int(owner), Value::Null]);
         }
         Ok(rows)
     }
 
-    /// An object's size, or `None` when it does not exist.
-    pub(crate) fn lo_size(&self, session: &str, oid: i64) -> Result<Option<i64>> {
-        Ok(self
-            .lo_read_key(session, &meta_key(oid))?
-            .map(|meta| meta_size(&meta)))
-    }
-
     fn lo_require(&self, session: &str, oid: i64) -> Result<i64> {
-        match self.lo_size(session, oid)? {
-            Some(size) => Ok(size),
+        match self.lo_metadata(session, oid)? {
+            Some(meta) if self.lo_allowed(&meta)? => Ok(meta.size),
+            Some(_) => Err(crate::error_fields::DbError::new(format!(
+                "permission denied for large object {oid}"
+            ))
+            .code("42501")
+            .into()),
             None => anyhow::bail!(
                 crate::error_fields::DbError::new(format!("large object {oid} does not exist"))
                     .code("42704")
@@ -241,7 +296,7 @@ impl MemExecutor {
         } else {
             oid
         };
-        if self.lo_size(session, oid)?.is_some() {
+        if self.lo_metadata(session, oid)?.is_some() {
             anyhow::bail!(
                 crate::error_fields::DbError::new(
                     "duplicate key value violates unique constraint \
@@ -252,7 +307,17 @@ impl MemExecutor {
                 .into_text()
             );
         }
-        self.lo_write_key(session, &meta_key(oid), meta_text(0))?;
+        let owner_id =
+            crate::session_env::with(|env| env.and_then(|e| e.authz.as_ref().map(|(_, id)| *id)))
+                .ok_or_else(|| anyhow::anyhow!("large object requires a session"))?;
+        let owner = self.catalog_reader.get_principal_by_id(owner_id)?;
+        let metadata = Metadata {
+            owner: Self::principal_oid(&owner.name),
+            size: 0,
+            owner_id: Some(owner_id),
+            version: Some(2),
+        };
+        self.lo_write_key(session, &meta_key(oid), serde_json::to_string(&metadata)?)?;
         Ok(oid)
     }
 
@@ -347,7 +412,7 @@ impl MemExecutor {
             }
         }
         if end > size {
-            self.lo_write_key(session, &meta_key(oid), meta_text(end))?;
+            self.lo_resize(session, oid, end)?;
         }
         Ok(())
     }
@@ -375,7 +440,7 @@ impl MemExecutor {
                 data.truncate((length - page * PAGE_SIZE) as usize);
                 self.lo_write_key(session, &page_key(oid, page), encode_hex(&data))?;
             }
-            self.lo_write_key(session, &meta_key(oid), meta_text(length))?;
+            self.lo_resize(session, oid, length)?;
         } else if length > size {
             self.lo_write_at(session, oid, size, &vec![0u8; (length - size) as usize])?;
         }
@@ -457,6 +522,7 @@ impl MemExecutor {
                     .into_text()
             );
         };
+        self.lo_require(session, descriptor.oid)?;
         use_it(descriptor)
     }
 
@@ -657,7 +723,13 @@ mod tests {
         let out =
             sql("select oid, lomowner, lomacl from pg_largeobject_metadata where oid = 90001")
                 .unwrap();
-        assert_eq!(rows(&out), ["90001|10|"]);
+        assert_eq!(
+            rows(&out),
+            [format!(
+                "90001|{}|",
+                crate::MemExecutor::principal_oid("admin")
+            )]
+        );
     }
 
     #[test]
