@@ -30,7 +30,9 @@ use openraft::{
 };
 use serde::{Deserialize, Serialize};
 
+mod apply_progress;
 pub mod backup;
+use apply_progress::ApplyProgress;
 mod catalog_apply;
 mod control_recovery;
 #[cfg(test)]
@@ -1189,9 +1191,10 @@ impl NodusRaftStore {
         sm: &StateMachine,
         cmd: &ShardCommand,
         log_id: LogId<u64>,
+        progress: &mut ApplyProgress<'_>,
     ) -> Result<ShardResponse, StorageError<u64>> {
         let (Some(writer), Some(kv)) = (&sm.catalog_writer, &sm.kv) else {
-            return self.apply_command(sm, cmd, log_id);
+            return self.apply_command(sm, cmd, log_id, progress);
         };
         let ShardCommand::TxnParticipantV1(txn_participant::CommandV1 {
             txn_id,
@@ -1199,7 +1202,7 @@ impl NodusRaftStore {
             ..
         }) = cmd
         else {
-            return self.apply_command(sm, cmd, log_id);
+            return self.apply_command(sm, cmd, log_id, progress);
         };
         if !matches!(decision.phase, txn_authority::PhaseV1::Committed { .. })
             || !kv
@@ -1207,12 +1210,12 @@ impl NodusRaftStore {
                 .iter()
                 .any(|key| key.as_ref() == nodus_storage_api::catalog::SQL_STATE_KEY)
         {
-            return self.apply_command(sm, cmd, log_id);
+            return self.apply_command(sm, cmd, log_id, progress);
         }
         let mut response = None;
         writer
             .publish_catalog_commit(&mut || {
-                let result = self.apply_command(sm, cmd, log_id)?;
+                let result = self.apply_command(sm, cmd, log_id, progress)?;
                 let committed = result.success;
                 response = Some(result);
                 if !committed {
@@ -1242,6 +1245,7 @@ impl NodusRaftStore {
         sm: &StateMachine,
         cmd: &ShardCommand,
         log_id: LogId<u64>,
+        progress: &mut ApplyProgress<'_>,
     ) -> Result<ShardResponse, StorageError<u64>> {
         tracing::debug!(command = cmd.metrics_kind(), "Raft applying command");
         if catalog_apply::reject_untracked(sm, cmd).map_err(|e| {
@@ -1266,11 +1270,13 @@ impl NodusRaftStore {
                         "resolution journal requires storage",
                     ))
                 })?;
-                txn_resolution::apply(kv.as_ref(), command, log_id.index).map_err(|e| {
-                    StorageIOError::write_state_machine(AnyError::error(format!(
-                        "resolution journal apply: {e}"
-                    )))
-                })?
+                txn_resolution::apply_entry(kv.as_ref(), command, log_id.index, progress).map_err(
+                    |e| {
+                        StorageIOError::write_state_machine(AnyError::error(format!(
+                            "resolution journal apply: {e}"
+                        )))
+                    },
+                )?
             };
 
             return Ok(response);
@@ -1284,13 +1290,18 @@ impl NodusRaftStore {
                     "participant protocol requires storage",
                 ))
             })?;
-            let response =
-                txn_participant::apply(kv.as_ref(), &self.snapshot_group, command, log_id.index)
-                    .map_err(|e| {
-                        StorageIOError::write_state_machine(AnyError::error(format!(
-                            "participant protocol apply: {e}"
-                        )))
-                    })?;
+            let response = txn_participant::apply_entry(
+                kv.as_ref(),
+                &self.snapshot_group,
+                command,
+                log_id.index,
+                progress,
+            )
+            .map_err(|e| {
+                StorageIOError::write_state_machine(AnyError::error(format!(
+                    "participant protocol apply: {e}"
+                )))
+            })?;
 
             return Ok(response);
         }
@@ -1306,11 +1317,13 @@ impl NodusRaftStore {
                         "transaction authority requires storage",
                     ))
                 })?;
-                txn_authority::apply(kv.as_ref(), command, log_id.index).map_err(|e| {
-                    StorageIOError::write_state_machine(AnyError::error(format!(
-                        "transaction authority apply: {e}"
-                    )))
-                })?
+                txn_authority::apply_entry(kv.as_ref(), command, log_id.index, progress).map_err(
+                    |e| {
+                        StorageIOError::write_state_machine(AnyError::error(format!(
+                            "transaction authority apply: {e}"
+                        )))
+                    },
+                )?
             };
 
             return Ok(response);
@@ -1320,22 +1333,25 @@ impl NodusRaftStore {
                 let kv = sm.kv.as_ref().ok_or_else(|| {
                     StorageIOError::write_state_machine(AnyError::error("upgrade requires storage"))
                 })?;
-                upgrade::apply(kv.as_ref(), sm, command, log_id.index).map_err(|e| {
-                    StorageIOError::write_state_machine(AnyError::error(format!(
-                        "upgrade apply: {e}"
-                    )))
-                })?
+                upgrade::apply_entry(kv.as_ref(), sm, command, log_id.index, progress).map_err(
+                    |e| {
+                        StorageIOError::write_state_machine(AnyError::error(format!(
+                            "upgrade apply: {e}"
+                        )))
+                    },
+                )?
             } else if let ShardCommand::UpgradeAdmissionV1(command) = cmd {
                 let kv = sm.kv.as_ref().ok_or_else(|| {
                     StorageIOError::write_state_machine(AnyError::error(
                         "admission requires storage",
                     ))
                 })?;
-                upgrade::admission::apply(kv.as_ref(), sm, command, log_id.index).map_err(|e| {
-                    StorageIOError::write_state_machine(AnyError::error(format!(
-                        "admission apply: {e}"
-                    )))
-                })?
+                upgrade::admission::apply_entry(kv.as_ref(), sm, command, log_id.index, progress)
+                    .map_err(|e| {
+                        StorageIOError::write_state_machine(AnyError::error(format!(
+                            "admission apply: {e}"
+                        )))
+                    })?
             } else {
                 ShardResponse { success: false, error: Some("legacy upgrade reports are not capability evidence; use the verified upgrade service".into()) }
             };
@@ -1383,15 +1399,18 @@ impl NodusRaftStore {
             })? {
                 return Ok(response);
             }
-            if let Some(response) =
-                migration::apply(kv.as_ref(), cmd, log_id.index, sm.meta_store.as_ref()).map_err(
-                    |e| {
-                        StorageIOError::write_state_machine(AnyError::error(format!(
-                            "migration apply: {e}"
-                        )))
-                    },
-                )?
-            {
+            if let Some(response) = migration::apply_entry(
+                kv.as_ref(),
+                cmd,
+                log_id.index,
+                sm.meta_store.as_ref(),
+                progress,
+            )
+            .map_err(|e| {
+                StorageIOError::write_state_machine(AnyError::error(format!(
+                    "migration apply: {e}"
+                )))
+            })? {
                 return Ok(response);
             }
         } else if cmd.requires_migration_protocol() {
@@ -1446,7 +1465,7 @@ impl NodusRaftStore {
                         error = apply_kv_result(
                             "CommitTxn",
                             txn_id,
-                            kv.commit(TxnId(tid), *commit_ts),
+                            progress.commit(kv.as_ref(), TxnId(tid), *commit_ts),
                         )?;
                     } else {
                         success = false;
@@ -1993,6 +2012,7 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
         let mut res = Vec::with_capacity(entries.len());
 
         for (position, entry) in entries.iter().enumerate() {
+            let mut published = false;
             match &entry.payload {
                 EntryPayload::Normal(cmd) => {
                     if let Some(response) = catalog_apply::apply_classic(&sm, cmd, entry.log_id)
@@ -2004,7 +2024,15 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
                     {
                         res.push(response);
                     } else {
-                        res.push(self.apply_with_catalog_projection(&sm, cmd, entry.log_id)?);
+                        let mut progress =
+                            ApplyProgress::new(self.meta.as_deref(), &sm, entry.log_id);
+                        res.push(self.apply_with_catalog_projection(
+                            &sm,
+                            cmd,
+                            entry.log_id,
+                            &mut progress,
+                        )?);
+                        published = progress.published;
                     }
                 }
                 EntryPayload::Membership(mem) => {
@@ -2024,7 +2052,9 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
             // the replay preconditions of an uncheckpointed entry. Only the
             // current entry may need its own idempotent replay on restart.
             // Blanks and membership only affect the checkpoint itself.
-            if matches!(entry.payload, EntryPayload::Normal(_)) || position + 1 == entry_count {
+            if !published
+                && (matches!(entry.payload, EntryPayload::Normal(_)) || position + 1 == entry_count)
+            {
                 #[cfg(test)]
                 crash_tests::cut("apply", entry.log_id.index);
                 self.persist_applied_at(&sm, Some(entry.log_id))?;

@@ -43,6 +43,10 @@ impl ClockAdvancingKvEngine {
 }
 
 impl KvEngine for ClockAdvancingKvEngine {
+    fn atomic_commit_batch(&self) -> bool {
+        self.inner.atomic_commit_batch()
+    }
+
     fn own_intent_value(&self, txn: TxnId, key: &[u8]) -> Result<Option<Bytes>> {
         self.inner.own_intent_value(txn, key)
     }

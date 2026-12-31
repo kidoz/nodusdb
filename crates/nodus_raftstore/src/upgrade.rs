@@ -435,11 +435,22 @@ fn transition(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn apply(
     kv: &dyn KvEngine,
     sm: &StateMachine,
     cmd: &CommandV1,
     index: u64,
+) -> Result<ShardResponse> {
+    apply_entry(kv, sm, cmd, index, &mut Default::default())
+}
+
+pub(crate) fn apply_entry(
+    kv: &dyn KvEngine,
+    sm: &StateMachine,
+    cmd: &CommandV1,
+    index: u64,
+    progress: &mut crate::ApplyProgress<'_>,
 ) -> Result<ShardResponse> {
     ensure!(
         sm.meta_store.is_some(),
@@ -501,7 +512,7 @@ pub(crate) fn apply(
         Bytes::from_static(KEY),
         Bytes::from(serde_json::to_vec(&next)?),
     )?;
-    kv.commit(txn, index)?;
+    progress.commit(kv, txn, index)?;
     tracing::info!(revision=index, phase=?next.phase, cluster_version=next.cluster_version, "upgrade authority committed");
     Ok(ShardResponse {
         success: true,

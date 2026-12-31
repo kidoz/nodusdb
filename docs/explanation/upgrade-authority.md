@@ -14,8 +14,9 @@ The meta group replicates `UpgradeControlV1` operations with an expected state
 revision, exact applied membership (including its log ID), a fresh UUID challenge,
 and capability reports. Start, refresh, finalize and rollback commit a version 1
 JSON record at `\x01upgrade/v1/state`. Its revision is the applying log index.
-KV/WAL commit precedes acknowledgement; replay after an interrupted applied-pointer
-write recognizes the already committed revision. Storage errors stop apply;
+On LSM the authority record commits with the applied pointer before
+acknowledgement. Replay of older separate writes recognizes an already
+committed revision. Storage errors stop apply;
 validation errors return a failed command result. Startup and snapshots reject
 corrupt/unknown authority records, and snapshot installation cannot lower the
 revision or finalized level or omit an existing authority record.

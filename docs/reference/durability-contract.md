@@ -410,8 +410,23 @@ existing manifest format and does not require upgrade finalization.
 
 The apply worker persists progress after each normal command before applying
 another command. This keeps a rejected intent from being replayed after a later
-command releases its blocker. A crash between an individual command and its
-progress record can still replay that command, so its effects must be idempotent.
+command releases its blocker.
+
+On engines that support atomic batch commits, the final publication of a
+transaction commit and the applied pointer share a batch. This covers legacy
+commits, epoch commits and batches, tracked prepares, authority decisions
+with their resolution records, and committed participant resolution. Upgrade
+records, member admission and backup job updates also publish with the
+applied pointer. A backup plan includes terminal history eviction. LSM
+records the batch in one WAL frame. The pointer has its own internal transaction
+and timestamp. Startup discards an unpublished pointer without aborting the
+user transaction. Crash tests stop a child immediately before and after the
+batch to verify both outcomes.
+
+Other operations, including individual intent writes, aborts and standalone
+catalog updates, can still replay after a crash between their effects and
+the progress record. These paths and engines using separate progress writes
+require idempotent replay.
 Conflict truncation removes the suffix from the highest index down. Startup
 rejects gaps between retained unapplied entries or after the applied index.
 Recover a replica with a gap from a healthy member.

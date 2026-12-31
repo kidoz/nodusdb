@@ -70,7 +70,8 @@ async fn crash_preserves_conditional_apply_and_log_prefix() {
     }
     for (point, applied, end) in [
         ("apply-2", 1, 5),
-        ("apply-3", 2, 5),
+        ("staged-3", 2, 5),
+        ("published-3", 3, 5),
         ("truncate-5", 1, 4),
         ("truncate-3", 1, 2),
     ] {
@@ -96,7 +97,13 @@ async fn crash_preserves_conditional_apply_and_log_prefix() {
             recovered.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
             (1..=end).collect::<Vec<_>>()
         );
-        if point.starts_with("apply") {
+        if !point.starts_with("truncate") {
+            assert_eq!(
+                kv.get(b"k", u64::MAX).unwrap().as_deref(),
+                (applied >= 3).then_some(b"one".as_slice())
+            );
+            assert_eq!(kv.pending_intent_keys(a).is_empty(), applied >= 3);
+            assert!(!kv.has_pending_intents(b"\0raft\0").unwrap());
             let results = store
                 .apply_to_state_machine(&recovered[applied as usize..])
                 .await

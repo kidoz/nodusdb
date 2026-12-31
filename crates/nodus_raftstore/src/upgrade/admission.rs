@@ -401,11 +401,12 @@ fn transition(
     Ok(next)
 }
 
-pub(crate) fn apply(
+pub(crate) fn apply_entry(
     kv: &dyn KvEngine,
     sm: &StateMachine,
     cmd: &CommandV1,
     index: u64,
+    progress: &mut crate::ApplyProgress<'_>,
 ) -> Result<ShardResponse> {
     ensure!(sm.meta_store.is_some(), "admission belongs to meta group");
     let mut identity = KEY.to_vec();
@@ -431,7 +432,7 @@ pub(crate) fn apply(
     let bytes = serde_json::to_vec(&next)?;
     decode(&bytes)?;
     kv.write_intent(txn, Bytes::from_static(KEY), Bytes::from(bytes))?;
-    kv.commit(txn, index)?;
+    progress.commit(kv, txn, index)?;
     tracing::info!(revision=index,operation=%cmd.operation_id,pending=?next.pending,"member admission committed");
     Ok(ShardResponse {
         success: true,

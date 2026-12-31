@@ -8,6 +8,7 @@ pub(super) fn apply(
     decision: &DecisionV1,
     old: Option<&RecordV1>,
     index: u64,
+    progress: &mut crate::ApplyProgress<'_>,
 ) -> Result<ShardResponse> {
     // A malformed message is rejected. Corrupt existing storage was already
     // rejected as a fatal error by the caller's durable read.
@@ -75,7 +76,7 @@ pub(super) fn apply(
                 Bytes::from(key(cmd.txn_id)),
                 encode(&next)?,
             )?;
-            kv.commit(TxnId(cmd.txn_id), commit_ts)?;
+            progress.commit(kv, TxnId(cmd.txn_id), commit_ts)?;
         }
         PhaseV1::Aborted => {
             if old.is_none() && !kv.pending_intent_keys(TxnId(cmd.txn_id)).is_empty() {

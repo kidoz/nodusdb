@@ -1345,6 +1345,10 @@ impl Default for LsmKvEngine {
 }
 
 impl KvEngine for LsmKvEngine {
+    fn atomic_commit_batch(&self) -> bool {
+        true
+    }
+
     fn sealed_wal_segments(&self) -> Result<Vec<u64>> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         let _checkpoint = self.flush_compact_lock.lock().unwrap();

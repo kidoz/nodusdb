@@ -131,7 +131,13 @@ fn validate(job: &JobV1) -> Result<()> {
     Ok(())
 }
 
-fn save(kv: &dyn KvEngine, job: &JobV1, index: u64) -> Result<()> {
+fn save(
+    kv: &dyn KvEngine,
+    job: &JobV1,
+    index: u64,
+    evictions: &[JobV1],
+    progress: &mut crate::ApplyProgress<'_>,
+) -> Result<()> {
     let payload = serde_json::to_vec(job)?;
     let bytes = nodus_common::versioned::encode(1, &payload);
     let txn = nodus_storage_api::TxnId(Uuid::new_v5(
@@ -140,7 +146,10 @@ fn save(kv: &dyn KvEngine, job: &JobV1, index: u64) -> Result<()> {
     ));
     kv.abort(txn)?;
     kv.write_intent(txn, Bytes::from(key(job.job_id)), Bytes::from(bytes))?;
-    kv.commit(txn, index)?;
+    for old in evictions {
+        kv.delete_intent(txn, Bytes::from(key(old.job_id)))?;
+    }
+    progress.commit(kv, txn, index)?;
     Ok(())
 }
 
@@ -180,6 +189,15 @@ pub fn protected_gc_watermark(kv: &dyn KvEngine) -> Result<Option<u64>> {
 }
 
 pub fn apply(kv: &dyn KvEngine, command: &CommandV1, index: u64) -> Result<ShardResponse> {
+    apply_entry(kv, command, index, &mut Default::default())
+}
+
+pub(crate) fn apply_entry(
+    kv: &dyn KvEngine,
+    command: &CommandV1,
+    index: u64,
+    progress: &mut crate::ApplyProgress<'_>,
+) -> Result<ShardResponse> {
     match command {
         CommandV1::Plan(job) => {
             validate(job)?;
@@ -194,7 +212,8 @@ pub fn apply(kv: &dyn KvEngine, command: &CommandV1, index: u64) -> Result<Shard
                     reject("backup job id reused with different content")
                 });
             }
-            for other in list_jobs(kv)? {
+            let mut terminal = list_jobs(kv)?;
+            for other in &terminal {
                 if other.phase == PhaseV1::Exporting {
                     return Ok(reject("another backup job is in flight"));
                 }
@@ -204,25 +223,13 @@ pub fn apply(kv: &dyn KvEngine, command: &CommandV1, index: u64) -> Result<Shard
             if crate::migration::active_journal_table(kv)?.is_some() {
                 return Ok(reject("a migration is in flight; backup waits"));
             }
-            save(kv, job, index)?;
-            // Bound retained terminal history; eviction is a real MVCC
-            // tombstone, so readers never see a partial value.
-            let mut terminal: Vec<JobV1> = list_jobs(kv)?
-                .into_iter()
-                .filter(|j| j.phase != PhaseV1::Exporting)
-                .collect();
-            if terminal.len() > MAX_TERMINAL_JOBS {
+            // No exporting job remains. Publish history eviction, the new job
+            // and the applied pointer together so replay cannot skip eviction.
+            let count = terminal.len().saturating_sub(MAX_TERMINAL_JOBS);
+            if count > 0 {
                 terminal.sort_by_key(|j| j.updated_at_ms);
-                for evicted in terminal.iter().take(terminal.len() - MAX_TERMINAL_JOBS) {
-                    let txn = nodus_storage_api::TxnId(Uuid::new_v5(
-                        &Uuid::NAMESPACE_OID,
-                        &[b"backup-evict".as_slice(), evicted.job_id.as_bytes()].concat(),
-                    ));
-                    kv.abort(txn)?;
-                    kv.delete_intent(txn, Bytes::from(key(evicted.job_id)))?;
-                    kv.commit(txn, index)?;
-                }
             }
+            save(kv, job, index, &terminal[..count], progress)?;
             Ok(accepted())
         }
         CommandV1::Heartbeat { job, at_ms } => {
@@ -234,7 +241,7 @@ pub fn apply(kv: &dyn KvEngine, command: &CommandV1, index: u64) -> Result<Shard
             }
             if *at_ms > record.updated_at_ms {
                 record.updated_at_ms = *at_ms;
-                save(kv, &record, index)?;
+                save(kv, &record, index, &[], progress)?;
             }
             Ok(accepted())
         }
@@ -246,7 +253,7 @@ pub fn apply(kv: &dyn KvEngine, command: &CommandV1, index: u64) -> Result<Shard
                 PhaseV1::Completed => Ok(accepted()),
                 PhaseV1::Exporting => {
                     record.phase = PhaseV1::Completed;
-                    save(kv, &record, index)?;
+                    save(kv, &record, index, &[], progress)?;
                     Ok(accepted())
                 }
                 PhaseV1::Failed | PhaseV1::Cancelled => {
@@ -265,7 +272,7 @@ pub fn apply(kv: &dyn KvEngine, command: &CommandV1, index: u64) -> Result<Shard
                 PhaseV1::Exporting => {
                     record.phase = PhaseV1::Failed;
                     record.error = Some(reason.clone());
-                    save(kv, &record, index)?;
+                    save(kv, &record, index, &[], progress)?;
                     Ok(accepted())
                 }
             }
@@ -278,7 +285,7 @@ pub fn apply(kv: &dyn KvEngine, command: &CommandV1, index: u64) -> Result<Shard
                 PhaseV1::Cancelled => Ok(accepted()),
                 PhaseV1::Exporting => {
                     record.phase = PhaseV1::Cancelled;
-                    save(kv, &record, index)?;
+                    save(kv, &record, index, &[], progress)?;
                     Ok(accepted())
                 }
                 _ => Ok(reject("a terminated backup job cannot be cancelled")),

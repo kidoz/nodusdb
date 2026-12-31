@@ -226,7 +226,17 @@ pub fn pending_page(
     Ok(page)
 }
 
+#[cfg(test)]
 pub(crate) fn apply(kv: &dyn KvEngine, cmd: &CommandV1, index: u64) -> Result<ShardResponse> {
+    apply_entry(kv, cmd, index, &mut Default::default())
+}
+
+pub(crate) fn apply_entry(
+    kv: &dyn KvEngine,
+    cmd: &CommandV1,
+    index: u64,
+    publication: &mut crate::ApplyProgress<'_>,
+) -> Result<ShardResponse> {
     let accepted = || ShardResponse {
         success: true,
         error: None,
@@ -298,7 +308,7 @@ pub(crate) fn apply(kv: &dyn KvEngine, cmd: &CommandV1, index: u64) -> Result<Sh
             )?;
         }
     }
-    kv.commit(txn, index)?;
+    publication.commit(kv, txn, index)?;
     Ok(accepted())
 }
 

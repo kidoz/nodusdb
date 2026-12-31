@@ -587,6 +587,7 @@ fn apply_commit_batch(
     kv: &dyn KvEngine,
     epoch: u64,
     commits: &[EpochCommitV1],
+    progress: &mut crate::ApplyProgress<'_>,
 ) -> Result<ShardResponse> {
     if !epoch_is_open(kv, epoch)? {
         return Ok(reject(
@@ -600,7 +601,7 @@ fn apply_commit_batch(
         .iter()
         .map(|commit| (TxnId(commit.txn_id), commit.commit_ts))
         .collect();
-    match kv.commit_batch(commits) {
+    match progress.commit_batch(kv, commits) {
         Ok(()) | Err(nodus_storage_api::KvError::IntentNotFound(_)) => Ok(accepted()),
         Err(e) => Err(e.into()),
     }
@@ -608,11 +609,22 @@ fn apply_commit_batch(
 
 /// Handles protocol commands and rejects legacy mutations after a fence epoch
 /// exists. Returns None only when the ordinary apply path may handle a command.
+#[cfg(test)]
 pub(crate) fn apply(
     kv: &dyn KvEngine,
     cmd: &ShardCommand,
     index: u64,
     meta: Option<&std::sync::Arc<dyn nodus_meta::MetaStore>>,
+) -> Result<Option<ShardResponse>> {
+    apply_entry(kv, cmd, index, meta, &mut Default::default())
+}
+
+pub(crate) fn apply_entry(
+    kv: &dyn KvEngine,
+    cmd: &ShardCommand,
+    index: u64,
+    meta: Option<&std::sync::Arc<dyn nodus_meta::MetaStore>>,
+    progress: &mut crate::ApplyProgress<'_>,
 ) -> Result<Option<ShardResponse>> {
     match cmd {
         ShardCommand::MigrationV1(command) => {
@@ -640,7 +652,7 @@ pub(crate) fn apply(
             return coordinator::v3::apply_v3(kv, command, index, meta).map(Some);
         }
         ShardCommand::BackupJobV1(command) => {
-            return crate::backup::apply(kv, command, index).map(Some);
+            return crate::backup::apply_entry(kv, command, index, progress).map(Some);
         }
         ShardCommand::UpdateShardMapConditional {
             table,
@@ -680,7 +692,7 @@ pub(crate) fn apply(
             return apply_write_batch(kv, *epoch, *txn_id, operations).map(Some);
         }
         ShardCommand::EpochCommitBatchV1 { epoch, commits } => {
-            return apply_commit_batch(kv, *epoch, commits).map(Some);
+            return apply_commit_batch(kv, *epoch, commits, progress).map(Some);
         }
         ShardCommand::EpochWriteV1 { epoch, mutation } => {
             if !epoch_is_open(kv, *epoch)? {
@@ -712,7 +724,7 @@ pub(crate) fn apply(
                     Ok(())
                 }
                 EpochMutationV1::Commit { txn_id, commit_ts } => {
-                    match kv.commit(TxnId(*txn_id), *commit_ts) {
+                    match progress.commit(kv, TxnId(*txn_id), *commit_ts) {
                         Err(nodus_storage_api::KvError::IntentNotFound(_)) => Ok(()), // idempotent replay
                         result => result,
                     }

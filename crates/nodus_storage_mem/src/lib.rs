@@ -34,6 +34,10 @@ impl Default for MemKvEngine {
 }
 
 impl KvEngine for MemKvEngine {
+    fn atomic_commit_batch(&self) -> bool {
+        true
+    }
+
     fn scan_limited(
         &self,
         range: KeyRange,

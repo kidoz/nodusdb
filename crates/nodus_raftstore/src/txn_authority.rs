@@ -337,7 +337,17 @@ pub(crate) fn catalog_writers_drained(kv: &dyn KvEngine) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(test)]
 pub(crate) fn apply(kv: &dyn KvEngine, cmd: &CommandV1, index: u64) -> Result<ShardResponse> {
+    apply_entry(kv, cmd, index, &mut Default::default())
+}
+
+pub(crate) fn apply_entry(
+    kv: &dyn KvEngine,
+    cmd: &CommandV1,
+    index: u64,
+    progress: &mut crate::ApplyProgress<'_>,
+) -> Result<ShardResponse> {
     if matches!(
         cmd.operation,
         OperationV1::Begin { .. } | OperationV1::BeginCatalogAware { .. }
@@ -381,7 +391,7 @@ pub(crate) fn apply(kv: &dyn KvEngine, cmd: &CommandV1, index: u64) -> Result<Sh
         if matches!(next.phase, PhaseV1::Committed { .. } | PhaseV1::Aborted) {
             crate::txn_resolution::enqueue(kv, &next, write_id, index)?;
         }
-        kv.commit(write_id, index)?;
+        progress.commit(kv, write_id, index)?;
     }
     Ok(ShardResponse {
         success: true,

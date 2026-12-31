@@ -187,6 +187,14 @@ fn encode(record: &RecordV1) -> Result<Bytes> {
 }
 
 fn save(kv: &dyn KvEngine, record: &RecordV1, index: u64) -> Result<()> {
+    save_entry(kv, record, index, &mut Default::default())
+}
+fn save_entry(
+    kv: &dyn KvEngine,
+    record: &RecordV1,
+    index: u64,
+    progress: &mut crate::ApplyProgress<'_>,
+) -> Result<()> {
     let record_key = key(record.txn_id);
     let txn = TxnId(Uuid::new_v5(
         &Uuid::NAMESPACE_OID,
@@ -194,7 +202,7 @@ fn save(kv: &dyn KvEngine, record: &RecordV1, index: u64) -> Result<()> {
     ));
     kv.abort(txn)?;
     kv.write_intent(txn, Bytes::from(record_key), encode(record)?)?;
-    kv.commit(txn, index)?;
+    progress.commit(kv, txn, index)?;
     Ok(())
 }
 
@@ -213,16 +221,27 @@ fn accepted() -> ShardResponse {
 }
 
 /// Called only under the participant's exclusive Raft state-machine lock.
+#[cfg(test)]
 pub(crate) fn apply(
     kv: &dyn KvEngine,
     group: &str,
     cmd: &CommandV1,
     index: u64,
 ) -> Result<ShardResponse> {
+    apply_entry(kv, group, cmd, index, &mut Default::default())
+}
+
+pub(crate) fn apply_entry(
+    kv: &dyn KvEngine,
+    group: &str,
+    cmd: &CommandV1,
+    index: u64,
+    progress: &mut crate::ApplyProgress<'_>,
+) -> Result<ShardResponse> {
     // Durable read/validation errors must stop apply, never turn into absence.
     let old = read(kv, cmd.txn_id)?;
     if let OperationV1::Resolve { decision } = &cmd.operation {
-        return resolution::apply(kv, group, cmd, decision, old.as_ref(), index);
+        return resolution::apply(kv, group, cmd, decision, old.as_ref(), index, progress);
     }
     let identity = RecordV1 {
         txn_id: cmd.txn_id,
@@ -394,7 +413,7 @@ pub(crate) fn apply(
             record.phase = PhaseV1::Prepared {
                 keys_hash: *keys_hash,
             };
-            save(kv, &record, index)?;
+            save_entry(kv, &record, index, progress)?;
             Ok(accepted())
         }
         OperationV1::Resolve { .. } => unreachable!("resolution handled above"),

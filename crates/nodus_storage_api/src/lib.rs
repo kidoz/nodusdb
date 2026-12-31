@@ -320,6 +320,12 @@ pub trait KvEngine: Send + Sync {
         self.replace_intent(txn_id, key, IntentReplacement::Clear)
     }
     fn commit(&self, txn_id: TxnId, commit_ts: Timestamp) -> KvResult<()>;
+    /// True only when a batch is published as one indivisible unit, including
+    /// after recovery. Wrappers must preserve this guarantee before opting in.
+    fn atomic_commit_batch(&self) -> bool {
+        false
+    }
+
     /// Commits transactions in sequence unless the engine provides an atomic
     /// batch implementation.
     fn commit_batch(&self, commits: Vec<(TxnId, Timestamp)>) -> KvResult<()> {
@@ -476,6 +482,10 @@ impl NamespacedKvEngine {
 }
 
 impl KvEngine for NamespacedKvEngine {
+    fn atomic_commit_batch(&self) -> bool {
+        self.inner.atomic_commit_batch()
+    }
+
     fn own_intent_value(&self, txn: TxnId, key: &[u8]) -> Result<Option<Bytes>> {
         self.inner
             .own_intent_value(self.namespaced_txn(txn), &self.physical_key(key))
