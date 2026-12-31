@@ -131,6 +131,26 @@ checks current authorization, so revoking a grant option prevents later
 delegation through an already prepared statement. Audit events record the final
 allow or deny decision, including authorization through grant options.
 
+### Updatable views and role DDL authorization
+
+An automatically updatable view checks privileges on both the view and its base
+table:
+
+- View `UPDATE` and `DELETE` require `UPDATE` or `DELETE` on the view, plus
+  `SELECT` and `UPDATE` (or `DELETE`) on the base table. All checks run before
+  base rows are scanned, even when the view selects only plain columns. View
+  `RETURNING` also requires `SELECT` on the view.
+- View `INSERT` requires `INSERT` on the view and `INSERT` on the base table it
+  writes. `ON CONFLICT DO UPDATE` also requires `UPDATE` on the base table;
+  `ON CONFLICT DO NOTHING` does not. View `RETURNING` requires `SELECT` on the
+  view.
+
+On plain tables, `INSERT ... ON CONFLICT DO UPDATE` requires both `INSERT` and
+`UPDATE` on the target table (`DO NOTHING` requires only `INSERT`). `RETURNING`
+on `INSERT`, `UPDATE`, `DELETE`, and `MERGE` requires `SELECT` on the target
+table in addition to the statement's write privileges; statements without
+`RETURNING` do not add that `SELECT` requirement.
+
 ## Route privileges
 
 | Route prefix | Required action |

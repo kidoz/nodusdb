@@ -469,6 +469,55 @@ impl MemExecutor {
         on_conflict: Option<crate::plan_types::OnConflictClause>,
         (default_cells, overriding, alias): (Vec<Vec<bool>>, Option<&str>, Option<&str>),
     ) -> Result<QueryOutput> {
+        self.exec_insert_buffered(
+            ctx,
+            table_name,
+            columns,
+            values_list,
+            returning,
+            on_conflict,
+            (default_cells, overriding, alias),
+            true,
+        )
+    }
+
+    /// View `INSERT` fetches written base rows internally even without a user
+    /// `RETURNING`; the view path checks `SELECT` on the view itself instead.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exec_view_insert_into_base(
+        &self,
+        ctx: &ExecutionContext,
+        table_name: String,
+        columns: Vec<String>,
+        values_list: Vec<Vec<Value>>,
+        returning: Returning,
+        on_conflict: Option<crate::plan_types::OnConflictClause>,
+        (default_cells, overriding): (Vec<Vec<bool>>, Option<&str>),
+    ) -> Result<QueryOutput> {
+        self.exec_insert_buffered(
+            ctx,
+            table_name,
+            columns,
+            values_list,
+            returning,
+            on_conflict,
+            (default_cells, overriding, None),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_insert_buffered(
+        &self,
+        ctx: &ExecutionContext,
+        table_name: String,
+        columns: Vec<String>,
+        values_list: Vec<Vec<Value>>,
+        returning: Returning,
+        on_conflict: Option<crate::plan_types::OnConflictClause>,
+        (default_cells, overriding, alias): (Vec<Vec<bool>>, Option<&str>, Option<&str>),
+        check_returning_select: bool,
+    ) -> Result<QueryOutput> {
         self.begin_insert_buffering(&ctx.session_id);
         let result = self.exec_insert_inner(
             ctx,
@@ -478,6 +527,7 @@ impl MemExecutor {
             returning,
             on_conflict,
             (default_cells, overriding, alias),
+            check_returning_select,
         );
         let flushed = self.finish_insert_buffering(&ctx.session_id);
         match result {
@@ -492,6 +542,7 @@ impl MemExecutor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exec_insert_inner(
         &self,
         ctx: &ExecutionContext,
@@ -501,6 +552,7 @@ impl MemExecutor {
         returning: Returning,
         on_conflict: Option<crate::plan_types::OnConflictClause>,
         (default_cells, overriding, alias): (Vec<Vec<bool>>, Option<&str>, Option<&str>),
+        check_returning_select: bool,
     ) -> Result<QueryOutput> {
         use crate::plan_types::OnConflictClause;
         let (db_name, schema_name, table_only) = parse_object_name(&table_name)?;
@@ -521,6 +573,12 @@ impl MemExecutor {
             );
         }
         self.authorize(ctx, Action::Insert, ResourceRef::Table(tbl.id))?;
+        if matches!(on_conflict, Some(OnConflictClause::DoUpdate { .. })) {
+            self.authorize(ctx, Action::Update, ResourceRef::Table(tbl.id))?;
+        }
+        if check_returning_select && !returning.is_empty() {
+            self.authorize(ctx, Action::Select, ResourceRef::Table(tbl.id))?;
+        }
         let scope = self.target_scope(ctx, &tbl, (&table_name, alias), None, &[], false)?;
         let returning = scope.returning_positions(&returning, false)?;
 
@@ -818,6 +876,9 @@ impl MemExecutor {
             );
         }
         self.authorize(ctx, Action::Update, ResourceRef::Table(tbl.id))?;
+        if !returning.is_empty() {
+            self.authorize(ctx, Action::Select, ResourceRef::Table(tbl.id))?;
+        }
         Self::reject_materialized_view(&tbl)?;
         for (col, _) in &assignments {
             Self::assignment_target(&tbl, col)?;
@@ -948,6 +1009,9 @@ impl MemExecutor {
             );
         }
         self.authorize(ctx, Action::Delete, ResourceRef::Table(tbl.id))?;
+        if !returning.is_empty() {
+            self.authorize(ctx, Action::Select, ResourceRef::Table(tbl.id))?;
+        }
         Self::reject_materialized_view(&tbl)?;
         let scope = self.target_scope(
             ctx,
@@ -2140,4 +2204,247 @@ struct TargetMatch {
     row: Vec<Value>,
     projected: Vec<Value>,
     joined: Vec<Value>,
+}
+
+#[cfg(test)]
+mod rbac_security_fix_tests {
+    use crate::{ExecutionContext, Executor, MemExecutor, Value};
+    use nodus_catalog::{
+        CatalogReader, CatalogWriter, CreateRoleRequest, GrantPrivilegeRequest, PrincipalId,
+        PrincipalType, ResourceRef, RoleAttributes,
+    };
+    use std::sync::Arc;
+
+    struct Env {
+        exec: Arc<MemExecutor>,
+        catalog: Arc<nodus_catalog::MemoryCatalog>,
+        admin: ExecutionContext,
+    }
+
+    fn ctx_for(principal: PrincipalId) -> ExecutionContext {
+        ExecutionContext {
+            session_id: "test".to_string(),
+            principal_id: principal,
+            active_roles: Vec::new(),
+            authz_catalog_version: 1,
+            ..Default::default()
+        }
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let audit = Arc::new(nodus_audit::MemoryAuditSink::new());
+            let (exec, catalog) = MemExecutor::shared(audit);
+            let admin = catalog
+                .create_role(CreateRoleRequest {
+                    id: PrincipalId::new(),
+                    name: "nodus".into(),
+                    principal_type: PrincipalType::User,
+                    database_id: None,
+                    attributes: RoleAttributes {
+                        superuser: true,
+                        can_login: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            catalog
+                .grant_privilege(GrantPrivilegeRequest {
+                    id: nodus_catalog::GrantId::new(),
+                    principal_id: admin.id,
+                    resource: ResourceRef::System,
+                    privilege: "ALL".into(),
+                    grantable: false,
+                    grantor: None,
+                })
+                .unwrap();
+            Self {
+                exec,
+                catalog,
+                admin: ctx_for(admin.id),
+            }
+        }
+
+        fn run(&self, ctx: &ExecutionContext, sql: &str) -> anyhow::Result<crate::QueryOutput> {
+            let mut stmts = nodus_sql::parse_sql(sql)?;
+            let plan = crate::plan_statement(&stmts.remove(0), &[])?;
+            self.exec.execute_logical(ctx, plan)
+        }
+
+        fn user(&self, name: &str) -> ExecutionContext {
+            let p = self
+                .catalog
+                .create_role(CreateRoleRequest {
+                    id: PrincipalId::new(),
+                    name: name.to_string(),
+                    principal_type: PrincipalType::User,
+                    database_id: None,
+                    attributes: RoleAttributes {
+                        can_login: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            ctx_for(p.id)
+        }
+
+        fn grant(&self, ctx: &ExecutionContext, table: &str, privs: &str) {
+            let desc = self.catalog.get_table("default", "public", table).unwrap();
+            for priv_name in privs.split(',').map(str::trim) {
+                self.catalog
+                    .grant_privilege(GrantPrivilegeRequest {
+                        id: nodus_catalog::GrantId::new(),
+                        principal_id: ctx.principal_id,
+                        resource: ResourceRef::Table(desc.id),
+                        privilege: priv_name.to_string(),
+                        grantable: false,
+                        grantor: None,
+                    })
+                    .unwrap();
+            }
+        }
+
+        fn assert_denied(&self, ctx: &ExecutionContext, sql: &str) {
+            let err = self.run(ctx, sql).unwrap_err();
+            let text = err.to_string();
+            let code_42501 = crate::error_fields::error_fields(&text)
+                .into_iter()
+                .any(|(k, v)| k == "code" && v == "42501");
+            assert!(
+                code_42501
+                    || crate::error_fields::error_message(&text).contains("permission denied"),
+                "expected permission denied for `{sql}`, got: {text}"
+            );
+        }
+
+        fn ints(&self, sql: &str) -> Vec<i64> {
+            self.run(&self.admin, sql)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| match r.values[0] {
+                    Value::Int(v) => v,
+                    ref other => panic!("expected int, got {other:?}"),
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn on_conflict_do_update_requires_update_privilege() {
+        let env = Env::new();
+        env.run(&env.admin, "CREATE TABLE ct (id int PRIMARY KEY, v int)")
+            .unwrap();
+        env.run(&env.admin, "INSERT INTO ct VALUES (1, 10)")
+            .unwrap();
+
+        let u = env.user("inserter_only");
+        env.grant(&u, "ct", "INSERT");
+
+        env.run(
+            &u,
+            "INSERT INTO ct (id, v) VALUES (1, 88) ON CONFLICT (id) DO NOTHING",
+        )
+        .unwrap();
+        assert_eq!(env.ints("SELECT v FROM ct WHERE id = 1"), vec![10]);
+
+        env.assert_denied(
+            &u,
+            "INSERT INTO ct (id, v) VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        );
+        assert_eq!(env.ints("SELECT v FROM ct WHERE id = 1"), vec![10]);
+
+        env.grant(&u, "ct", "UPDATE");
+        env.run(
+            &u,
+            "INSERT INTO ct (id, v) VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        )
+        .unwrap();
+        assert_eq!(env.ints("SELECT v FROM ct WHERE id = 1"), vec![99]);
+    }
+
+    #[test]
+    fn returning_requires_select_privilege_on_base_table() {
+        let env = Env::new();
+        env.run(&env.admin, "CREATE TABLE rt (id int PRIMARY KEY, v int)")
+            .unwrap();
+        env.run(&env.admin, "INSERT INTO rt VALUES (1, 10)")
+            .unwrap();
+
+        let u = env.user("writer_no_select");
+        env.grant(&u, "rt", "INSERT, UPDATE, DELETE");
+
+        env.run(&u, "INSERT INTO rt VALUES (2, 20)").unwrap();
+        env.assert_denied(&u, "INSERT INTO rt VALUES (3, 30) RETURNING *");
+        assert_eq!(env.ints("SELECT id FROM rt ORDER BY id"), vec![1, 2]);
+
+        env.run(&u, "UPDATE rt SET v = 21 WHERE id = 2").unwrap();
+        env.assert_denied(&u, "UPDATE rt SET v = 22 WHERE id = 2 RETURNING *");
+        assert_eq!(env.ints("SELECT v FROM rt WHERE id = 2"), vec![21]);
+
+        env.run(&u, "DELETE FROM rt WHERE id = 2").unwrap();
+        env.assert_denied(&u, "DELETE FROM rt WHERE id = 1 RETURNING *");
+        assert_eq!(env.ints("SELECT id FROM rt ORDER BY id"), vec![1]);
+
+        env.grant(&u, "rt", "SELECT");
+        assert_eq!(
+            env.run(&u, "INSERT INTO rt VALUES (4, 40) RETURNING v")
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert_eq!(
+            env.run(&u, "UPDATE rt SET v = 41 WHERE id = 4 RETURNING v")
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert_eq!(
+            env.run(&u, "DELETE FROM rt WHERE id = 4 RETURNING v")
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn merge_returning_requires_select_on_target() {
+        let env = Env::new();
+        env.run(&env.admin, "CREATE TABLE mt (id int PRIMARY KEY, v int)")
+            .unwrap();
+        env.run(&env.admin, "INSERT INTO mt VALUES (1, 10)")
+            .unwrap();
+        env.run(&env.admin, "CREATE TABLE ms (id int, v int)")
+            .unwrap();
+        env.run(&env.admin, "INSERT INTO ms VALUES (1, 50)")
+            .unwrap();
+
+        let u = env.user("merger");
+        env.grant(&u, "ms", "SELECT");
+        env.grant(&u, "mt", "UPDATE");
+
+        env.run(
+            &u,
+            "MERGE INTO mt USING ms ON mt.id = ms.id WHEN MATCHED THEN UPDATE SET v = ms.v",
+        )
+        .unwrap();
+        assert_eq!(env.ints("SELECT v FROM mt WHERE id = 1"), vec![50]);
+
+        env.assert_denied(
+            &u,
+            "MERGE INTO mt USING ms ON mt.id = ms.id WHEN MATCHED THEN UPDATE SET v = ms.v RETURNING *",
+        );
+
+        env.grant(&u, "mt", "SELECT");
+        let out = env
+            .run(
+                &u,
+                "MERGE INTO mt USING ms ON mt.id = ms.id WHEN MATCHED THEN UPDATE SET v = ms.v RETURNING *",
+            )
+            .unwrap();
+        assert_eq!(out.rows.len(), 1);
+    }
 }

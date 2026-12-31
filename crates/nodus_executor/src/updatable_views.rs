@@ -490,6 +490,9 @@ impl MemExecutor {
         (default_cells, overriding): (Vec<Vec<bool>>, Option<&str>),
     ) -> Result<QueryOutput> {
         self.authorize(ctx, Action::Insert, ResourceRef::Table(wv.view.id))?;
+        if !returning.is_empty() {
+            self.authorize(ctx, Action::Select, ResourceRef::Table(wv.view.id))?;
+        }
         // `ON CONFLICT DO UPDATE` runs on the view's table: its targets and
         // the expressions' view columns become the table's columns.
         let on_conflict = match on_conflict {
@@ -574,14 +577,14 @@ impl MemExecutor {
             },
             other => other,
         });
-        let written = self.exec_insert(
+        let written = self.exec_view_insert_into_base(
             ctx,
             base_name,
             base_columns,
             values_list,
             Returning::columns(vec!["*".to_string()]),
             on_conflict,
-            (default_cells, overriding, None),
+            (default_cells, overriding),
         )?;
         let rows: Vec<Vec<Value>> = written.rows.into_iter().map(|r| r.values).collect();
         for row in &rows {
@@ -618,6 +621,11 @@ impl MemExecutor {
         returning: Returning,
     ) -> Result<QueryOutput> {
         self.authorize(ctx, Action::Update, ResourceRef::Table(wv.view.id))?;
+        self.authorize(ctx, Action::Select, ResourceRef::Table(wv.base.id))?;
+        self.authorize(ctx, Action::Update, ResourceRef::Table(wv.base.id))?;
+        if !returning.is_empty() {
+            self.authorize(ctx, Action::Select, ResourceRef::Table(wv.view.id))?;
+        }
         let targets = assignments
             .iter()
             .map(|(col, _)| Self::view_column(&wv, col, ViewCommand::Update))
@@ -714,6 +722,11 @@ impl MemExecutor {
         returning: Returning,
     ) -> Result<QueryOutput> {
         self.authorize(ctx, Action::Delete, ResourceRef::Table(wv.view.id))?;
+        self.authorize(ctx, Action::Select, ResourceRef::Table(wv.base.id))?;
+        self.authorize(ctx, Action::Delete, ResourceRef::Table(wv.base.id))?;
+        if !returning.is_empty() {
+            self.authorize(ctx, Action::Select, ResourceRef::Table(wv.view.id))?;
+        }
         let scope = self.target_scope(
             ctx,
             &wv.view,
@@ -777,5 +790,217 @@ fn quote_name(name: &str) -> String {
         name.to_string()
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+#[cfg(test)]
+mod rbac_security_fix_tests {
+    use crate::{ExecutionContext, Executor, MemExecutor, Value};
+    use nodus_catalog::{
+        CatalogReader, CatalogWriter, CreateRoleRequest, GrantPrivilegeRequest, PrincipalId,
+        PrincipalType, ResourceRef, RoleAttributes,
+    };
+    use std::sync::Arc;
+
+    struct Env {
+        exec: Arc<MemExecutor>,
+        catalog: Arc<nodus_catalog::MemoryCatalog>,
+        admin: ExecutionContext,
+    }
+
+    fn ctx_for(principal: PrincipalId) -> ExecutionContext {
+        ExecutionContext {
+            session_id: "test".to_string(),
+            principal_id: principal,
+            active_roles: Vec::new(),
+            authz_catalog_version: 1,
+            ..Default::default()
+        }
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let audit = Arc::new(nodus_audit::MemoryAuditSink::new());
+            let (exec, catalog) = MemExecutor::shared(audit);
+            let admin = catalog
+                .create_role(CreateRoleRequest {
+                    id: PrincipalId::new(),
+                    name: "nodus".into(),
+                    principal_type: PrincipalType::User,
+                    database_id: None,
+                    attributes: RoleAttributes {
+                        superuser: true,
+                        can_login: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            catalog
+                .grant_privilege(GrantPrivilegeRequest {
+                    id: nodus_catalog::GrantId::new(),
+                    principal_id: admin.id,
+                    resource: ResourceRef::System,
+                    privilege: "ALL".into(),
+                    grantable: false,
+                    grantor: None,
+                })
+                .unwrap();
+            Self {
+                exec,
+                catalog,
+                admin: ctx_for(admin.id),
+            }
+        }
+
+        fn run(&self, ctx: &ExecutionContext, sql: &str) -> anyhow::Result<crate::QueryOutput> {
+            let mut stmts = nodus_sql::parse_sql(sql)?;
+            let plan = crate::plan_statement(&stmts.remove(0), &[])?;
+            self.exec.execute_logical(ctx, plan)
+        }
+
+        fn user(&self, name: &str) -> ExecutionContext {
+            let p = self
+                .catalog
+                .create_role(CreateRoleRequest {
+                    id: PrincipalId::new(),
+                    name: name.to_string(),
+                    principal_type: PrincipalType::User,
+                    database_id: None,
+                    attributes: RoleAttributes {
+                        can_login: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            ctx_for(p.id)
+        }
+
+        fn grant(&self, ctx: &ExecutionContext, table: &str, privs: &str) {
+            let desc = self.catalog.get_table("default", "public", table).unwrap();
+            for priv_name in privs.split(',').map(str::trim) {
+                self.catalog
+                    .grant_privilege(GrantPrivilegeRequest {
+                        id: nodus_catalog::GrantId::new(),
+                        principal_id: ctx.principal_id,
+                        resource: ResourceRef::Table(desc.id),
+                        privilege: priv_name.to_string(),
+                        grantable: false,
+                        grantor: None,
+                    })
+                    .unwrap();
+            }
+        }
+
+        fn assert_denied(&self, ctx: &ExecutionContext, sql: &str) {
+            let err = self.run(ctx, sql).unwrap_err();
+            let text = err.to_string();
+            let code_42501 = crate::error_fields::error_fields(&text)
+                .into_iter()
+                .any(|(k, v)| k == "code" && v == "42501");
+            assert!(
+                code_42501
+                    || crate::error_fields::error_message(&text).contains("permission denied"),
+                "expected permission denied for `{sql}`, got: {text}"
+            );
+        }
+
+        fn base_names(&self) -> Vec<String> {
+            self.run(&self.admin, "SELECT name FROM bv ORDER BY id")
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|r| match &r.values[0] {
+                    Value::Text(s) => s.clone(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn view_update_requires_base_select_and_update() {
+        let env = Env::new();
+        env.run(
+            &env.admin,
+            "CREATE TABLE bv (id int PRIMARY KEY, name text)",
+        )
+        .unwrap();
+        env.run(&env.admin, "INSERT INTO bv VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        env.run(&env.admin, "CREATE VIEW vv AS SELECT id, name FROM bv")
+            .unwrap();
+
+        let u = env.user("view_updater");
+        env.grant(&u, "vv", "UPDATE");
+        env.grant(&u, "bv", "UPDATE");
+        env.assert_denied(&u, "UPDATE vv SET name = 'x' WHERE id = 1");
+
+        env.grant(&u, "bv", "SELECT");
+        env.run(&u, "UPDATE vv SET name = 'x' WHERE id = 1")
+            .unwrap();
+        assert_eq!(env.base_names(), vec!["x", "b"]);
+
+        let u2 = env.user("view_updater_no_base_upd");
+        env.grant(&u2, "vv", "UPDATE");
+        env.grant(&u2, "bv", "SELECT");
+        env.assert_denied(&u2, "UPDATE vv SET name = 'y' WHERE id = 1");
+        env.grant(&u2, "bv", "UPDATE");
+        env.run(&u2, "UPDATE vv SET name = 'y' WHERE id = 1")
+            .unwrap();
+        assert_eq!(env.base_names(), vec!["y", "b"]);
+    }
+
+    #[test]
+    fn view_delete_requires_base_select_and_delete() {
+        let env = Env::new();
+        env.run(
+            &env.admin,
+            "CREATE TABLE bv (id int PRIMARY KEY, name text)",
+        )
+        .unwrap();
+        env.run(&env.admin, "INSERT INTO bv VALUES (1, 'a'), (2, 'b')")
+            .unwrap();
+        env.run(&env.admin, "CREATE VIEW vv AS SELECT id, name FROM bv")
+            .unwrap();
+
+        let u = env.user("view_deleter");
+        env.grant(&u, "vv", "DELETE");
+        env.assert_denied(&u, "DELETE FROM vv WHERE id = 1");
+
+        env.grant(&u, "bv", "DELETE");
+        env.assert_denied(&u, "DELETE FROM vv WHERE id = 1");
+
+        env.grant(&u, "bv", "SELECT");
+        env.run(&u, "DELETE FROM vv WHERE id = 1").unwrap();
+        assert_eq!(env.base_names(), vec!["b"]);
+
+        let u2 = env.user("base_deleter_only");
+        env.grant(&u2, "bv", "SELECT, DELETE");
+        env.assert_denied(&u2, "DELETE FROM vv WHERE id = 2");
+        assert_eq!(env.base_names(), vec!["b"]);
+    }
+
+    #[test]
+    fn view_insert_returning_requires_view_select_only_when_requested() {
+        let env = Env::new();
+        env.run(&env.admin, "CREATE TABLE bi (id int PRIMARY KEY, v text)")
+            .unwrap();
+        env.run(&env.admin, "CREATE VIEW vi AS SELECT id, v FROM bi")
+            .unwrap();
+
+        let u = env.user("view_inserter");
+        env.grant(&u, "vi", "INSERT");
+        env.grant(&u, "bi", "INSERT");
+        env.run(&u, "INSERT INTO vi (id, v) VALUES (1, 'a')")
+            .unwrap();
+
+        env.assert_denied(&u, "INSERT INTO vi (id, v) VALUES (2, 'b') RETURNING *");
+        env.assert_denied(&u, "SELECT * FROM vi");
+
+        env.grant(&u, "vi", "SELECT");
+        let out = env
+            .run(&u, "INSERT INTO vi (id, v) VALUES (2, 'b') RETURNING *")
+            .unwrap();
+        assert_eq!(out.rows.len(), 1);
     }
 }
