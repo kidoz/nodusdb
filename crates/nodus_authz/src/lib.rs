@@ -26,6 +26,10 @@ pub enum Action {
     ManageShards,
     ManageNode,
     ManageCluster,
+    Truncate,
+    References,
+    Ownership,
+    Temporary,
 }
 
 impl Action {
@@ -38,6 +42,10 @@ impl Action {
             Action::Insert => "INSERT",
             Action::Update => "UPDATE",
             Action::Delete => "DELETE",
+            Action::Truncate => "TRUNCATE",
+            Action::References => "REFERENCES",
+            Action::Ownership => "OWNERSHIP",
+            Action::Temporary => "TEMP",
             Action::CreateDatabase | Action::CreateSchema | Action::CreateTable => "CREATE",
             Action::ManageGrants => "GRANT",
             Action::ViewSessions => "VIEW_SESSIONS",
@@ -55,11 +63,14 @@ impl Action {
     pub fn from_privilege(s: &str) -> Option<Action> {
         match s.to_uppercase().as_str() {
             "CONNECT" => Some(Action::Connect),
+            "TEMP" | "TEMPORARY" => Some(Action::Temporary),
             "USAGE" => Some(Action::Usage),
             "SELECT" => Some(Action::Select),
             "INSERT" => Some(Action::Insert),
             "UPDATE" => Some(Action::Update),
             "DELETE" => Some(Action::Delete),
+            "TRUNCATE" => Some(Action::Truncate),
+            "REFERENCES" => Some(Action::References),
             "CREATE_DATABASE" => Some(Action::CreateDatabase),
             "CREATE_SCHEMA" => Some(Action::CreateSchema),
             "CREATE_TABLE" => Some(Action::CreateTable),

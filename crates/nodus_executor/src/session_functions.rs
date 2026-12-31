@@ -92,10 +92,13 @@ pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
             let (user, rest) = split_user(args, 3);
             match table_resource(&text(&rest[0])) {
                 Ok(resource) => privilege(user, resource, &text(&rest[1]), |p| match p {
-                    "SELECT" | "REFERENCES" => Some(Action::Select),
+                    "SELECT" => Some(Action::Select),
+                    "REFERENCES" => Some(Action::References),
                     "INSERT" => Some(Action::Insert),
-                    "UPDATE" | "TRIGGER" | "MAINTAIN" | "USAGE" => Some(Action::Update),
-                    "DELETE" | "TRUNCATE" => Some(Action::Delete),
+                    "UPDATE" | "TRIGGER" | "MAINTAIN" => Some(Action::Update),
+                    "USAGE" => Some(Action::Usage),
+                    "DELETE" => Some(Action::Delete),
+                    "TRUNCATE" => Some(Action::Truncate),
                     _ => None,
                 }),
                 Err(e) => raise(e),
@@ -112,7 +115,8 @@ pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
                     "column \"{column}\" of relation \"{table}\" does not exist"
                 )),
                 (Ok(resource), _) => privilege(user, resource, &text(&rest[2]), |p| match p {
-                    "SELECT" | "REFERENCES" => Some(Action::Select),
+                    "SELECT" => Some(Action::Select),
+                    "REFERENCES" => Some(Action::References),
                     "INSERT" => Some(Action::Insert),
                     "UPDATE" => Some(Action::Update),
                     _ => None,
