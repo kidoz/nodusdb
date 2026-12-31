@@ -8,9 +8,11 @@
 //! half-written file, a mismatched key) leaves the previous certificate in
 //! place.
 
+use anyhow::Context;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use tokio_rustls::rustls::pki_types::pem::PemObject;
 
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
@@ -53,14 +55,13 @@ impl ReloadableCertResolver {
     fn build(cert_path: &PathBuf, key_path: &PathBuf) -> anyhow::Result<Arc<CertifiedKey>> {
         let cert_bytes = std::fs::read(cert_path)?;
         let certs: Vec<CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut cert_bytes.as_slice()).collect::<Result<_, _>>()?;
+            CertificateDer::pem_slice_iter(&cert_bytes).collect::<Result<_, _>>()?;
         if certs.is_empty() {
             anyhow::bail!("no certificates found in {}", cert_path.display());
         }
         let key_bytes = std::fs::read(key_path)?;
-        let key: PrivateKeyDer<'static> =
-            rustls_pemfile::private_key(&mut key_bytes.as_slice())?
-                .ok_or_else(|| anyhow::anyhow!("no private key found in {}", key_path.display()))?;
+        let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(&key_bytes)
+            .with_context(|| format!("reading private key from {}", key_path.display()))?;
         let provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
         let certified = CertifiedKey::from_der(certs, key, &provider)?;
         Ok(Arc::new(certified))
@@ -132,6 +133,15 @@ mod tests {
         write_self_signed(&cert_path, &key_path);
         let resolver = ReloadableCertResolver::load(&cert_path, &key_path).unwrap();
         let before = resolver.current_leaf_der();
+
+        // A mismatched or malformed key must not replace the live chain.
+        let other_cert = dir.path().join("other.crt");
+        write_self_signed(&other_cert, &key_path);
+        assert!(resolver.reload().is_err());
+        assert_eq!(before, resolver.current_leaf_der());
+        std::fs::write(&key_path, b"not a private key").unwrap();
+        assert!(resolver.reload().is_err());
+        assert_eq!(before, resolver.current_leaf_der());
 
         // A truncated/half-written certificate file must not clobber the live one.
         std::fs::write(&cert_path, b"not a pem").unwrap();

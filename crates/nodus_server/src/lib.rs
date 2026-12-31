@@ -1,4 +1,6 @@
 #![allow(clippy::collapsible_if)]
+use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
+
 mod admin;
 mod backup_coordinator;
 pub mod migration_coordinator;
@@ -450,16 +452,18 @@ fn load_tls_config(
 
     ensure_crypto_provider();
 
+    let provider = crypto_provider();
     let client_auth = if let Some(ca_path) = &tls.client_ca_path {
         let ca_bytes = std::fs::read(ca_path)?;
         let mut root_cert_store = RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut ca_bytes.as_slice()) {
+        for cert in CertificateDer::pem_slice_iter(&ca_bytes) {
             root_cert_store.add(cert?)?;
         }
         if tls.require_client_auth {
-            WebPkiClientVerifier::builder(root_cert_store.into()).build()?
+            WebPkiClientVerifier::builder_with_provider(root_cert_store.into(), provider.clone())
+                .build()?
         } else {
-            WebPkiClientVerifier::builder(root_cert_store.into())
+            WebPkiClientVerifier::builder_with_provider(root_cert_store.into(), provider.clone())
                 .allow_unauthenticated()
                 .build()?
         }
@@ -468,7 +472,8 @@ fn load_tls_config(
     };
 
     let resolver = ReloadableCertResolver::load(cert_path, key_path)?;
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(client_auth)
         .with_cert_resolver(resolver.clone());
     Ok(Some((Arc::new(config), resolver)))
@@ -478,6 +483,11 @@ fn load_tls_config(
 /// Idempotent: a no-op once one is present.
 fn ensure_crypto_provider() {
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// The aws-lc-rs crypto provider used to build every rustls config explicitly.
+fn crypto_provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Builds the TLS server config for the dedicated Raft listener: presents this
@@ -506,15 +516,18 @@ fn load_raft_tls_config(
 
     ensure_crypto_provider();
 
+    let provider = crypto_provider();
     let ca_bytes = std::fs::read(ca_path)?;
     let mut roots = RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut ca_bytes.as_slice()) {
+    for cert in CertificateDer::pem_slice_iter(&ca_bytes) {
         roots.add(cert?)?;
     }
-    let client_auth = WebPkiClientVerifier::builder(roots.into()).build()?;
+    let client_auth =
+        WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone()).build()?;
 
     let resolver = ReloadableCertResolver::load(cert_path, key_path)?;
-    let config = ServerConfig::builder()
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(client_auth)
         .with_cert_resolver(resolver.clone());
     Ok(Some((Arc::new(config), resolver)))
