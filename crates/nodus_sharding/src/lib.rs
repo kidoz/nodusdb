@@ -4,7 +4,7 @@ use nodus_meta::{MetaStore, ShardMap};
 #[cfg(test)]
 use nodus_storage_api::KeyRange;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 mod routing;
 pub use routing::{CatalogShardRouter, RoutingSnapshot, ShardRouter};
@@ -65,7 +65,9 @@ fn new_shard(
 
 pub struct ShardOrchestrator {
     meta: Arc<dyn MetaStore>,
-    /// ShardId -> node id. Placement lives here since the descriptor has none.
+    // Serializes local writers only. Other coordinators still need a Raft CAS.
+    mutation: Mutex<()>,
+    // Last good result for the infallible display helpers only.
     placements: RwLock<HashMap<ShardId, String>>,
 }
 
@@ -74,13 +76,21 @@ impl ShardOrchestrator {
         let loaded_placements = meta.get_shard_placements().unwrap_or_default();
         Self {
             meta,
+            mutation: Mutex::new(()),
             placements: RwLock::new(loaded_placements),
         }
     }
 
-    fn save_placements(&self) -> Result<()> {
-        let p = self.placements.read().unwrap();
-        self.meta.update_shard_placements(&p)
+    fn save_placements(&self, placements: HashMap<ShardId, String>) -> Result<()> {
+        self.meta.update_shard_placements(&placements)?;
+        *self.placements.write().unwrap_or_else(|e| e.into_inner()) = placements;
+        Ok(())
+    }
+
+    fn begin_change(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.mutation
+            .lock()
+            .map_err(|_| anyhow::anyhow!("shard change interrupted"))
     }
 
     /// Creates an initial single shard covering the whole key space for a table.
@@ -161,7 +171,7 @@ impl ShardOrchestrator {
         Ok(SplitPlan {
             source_id: shard_id,
             split_key,
-            source_node: self.placements.read().unwrap().get(&shard_id).cloned(),
+            source_node: self.meta.get_shard_placements()?.get(&shard_id).cloned(),
             left,
             right,
             new_map: map,
@@ -172,14 +182,18 @@ impl ShardOrchestrator {
     /// routing flip) and updates placements so the children inherit the source's
     /// node and the source is dropped.
     pub fn commit_split(&self, plan: &SplitPlan) -> Result<()> {
+        let _guard = self.begin_change()?;
+        let mut p = self.meta.get_shard_placements()?;
+        anyhow::ensure!(
+            p.get(&plan.source_id) == plan.source_node.as_ref(),
+            "source placement changed during split"
+        );
         self.meta.update_shard_map(plan.new_map.clone())?;
-        if let Some(node) = &plan.source_node {
-            let mut p = self.placements.write().unwrap();
+        if let Some(node) = p.remove(&plan.source_id) {
             p.insert(plan.left.id, node.clone());
-            p.insert(plan.right.id, node.clone());
-            p.remove(&plan.source_id);
+            p.insert(plan.right.id, node);
         }
-        self.save_placements()
+        self.save_placements(p)
     }
 
     /// Splits `shard_id` at `split_key` (metadata only — see [`Self::plan_split`]
@@ -236,7 +250,7 @@ impl ShardOrchestrator {
         Ok(MergePlan {
             left_id,
             right_id,
-            source_node: self.placements.read().unwrap().get(&left_id).cloned(),
+            source_node: self.meta.get_shard_placements()?.get(&left_id).cloned(),
             merged,
             new_map: map,
         })
@@ -246,15 +260,18 @@ impl ShardOrchestrator {
     /// routing flip) and updates placements so the merged shard inherits the
     /// sources' node and both sources are dropped.
     pub fn commit_merge(&self, plan: &MergePlan) -> Result<()> {
+        let _guard = self.begin_change()?;
+        let mut p = self.meta.get_shard_placements()?;
+        anyhow::ensure!(
+            p.get(&plan.left_id) == plan.source_node.as_ref(),
+            "source placement changed during merge"
+        );
         self.meta.update_shard_map(plan.new_map.clone())?;
-        let mut p = self.placements.write().unwrap();
-        if let Some(node) = &plan.source_node {
-            p.insert(plan.merged.id, node.clone());
+        if let Some(node) = p.remove(&plan.left_id) {
+            p.insert(plan.merged.id, node);
         }
-        p.remove(&plan.left_id);
         p.remove(&plan.right_id);
-        drop(p);
-        self.save_placements()
+        self.save_placements(p)
     }
 
     /// Merges two adjacent shards (metadata only — see [`Self::plan_merge`] and a
@@ -268,29 +285,31 @@ impl ShardOrchestrator {
 
     /// Assigns a shard's replica/leader placement to `node`.
     pub fn move_shard(&self, shard_id: ShardId, node: &str) -> Result<()> {
-        self.placements
-            .write()
-            .unwrap()
-            .insert(shard_id, node.to_string());
-        self.save_placements()?;
-        Ok(())
+        let _guard = self.begin_change()?;
+        let mut p = self.meta.get_shard_placements()?;
+        p.insert(shard_id, node.to_string());
+        self.save_placements(p)
     }
 
     pub fn placement(&self, shard_id: ShardId) -> Option<String> {
-        self.placements.read().unwrap().get(&shard_id).cloned()
+        self.placements().remove(&shard_id)
     }
 
-    /// A snapshot of all shard placements (`ShardId -> node id`), read from
-    /// the authoritative (replicated) store — the in-process mirror is
-    /// maintained by legacy mutators and can lag Raft-applied conditional
-    /// publishes, so it is only a fallback for a store read error.
+    /// Read the replicated projection. Reconciliation must propagate failures.
+    pub fn try_placements(&self) -> Result<HashMap<ShardId, String>> {
+        let p = self.meta.get_shard_placements()?;
+        *self.placements.write().unwrap_or_else(|e| e.into_inner()) = p.clone();
+        Ok(p)
+    }
+
+    /// Best effort display only. May return a stale result on a read error.
     pub fn placements(&self) -> HashMap<ShardId, String> {
-        match self.meta.get_shard_placements() {
-            Ok(p) => p,
-            // A store read error degrades to the mirror (which every legacy
-            // mutator maintains), never to a clobbering empty map.
-            Err(_) => self.placements.read().unwrap().clone(),
-        }
+        self.try_placements().unwrap_or_else(|_| {
+            self.placements
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
     }
 
     /// Evenly distributes a table's shards across `nodes` (round-robin by start
@@ -300,8 +319,9 @@ impl ShardOrchestrator {
         if nodes.is_empty() {
             anyhow::bail!("cannot rebalance onto zero nodes");
         }
+        let _guard = self.begin_change()?;
         let map = self.meta.get_shard_map(table_id)?;
-        let mut shards = map.shards.clone();
+        let mut shards = map.shards;
         shards.sort_by_key(|s| sort_key(&s.start_key));
         let mut p = self.meta.get_shard_placements()?;
         let mut assigned = Vec::with_capacity(shards.len());
@@ -310,9 +330,7 @@ impl ShardOrchestrator {
             p.insert(shard.id, node.clone());
             assigned.push((shard.id, node));
         }
-        self.meta.update_shard_placements(&p)?;
-        // Keep the legacy mirror in sync for its remaining readers.
-        *self.placements.write().unwrap() = p;
+        self.save_placements(p)?;
         Ok(assigned)
     }
 }
@@ -465,6 +483,23 @@ mod tests {
         let pr = orch.placement(right);
         assert!(pl.is_some() && pr.is_some());
         assert_ne!(pl, pr, "two shards should spread across two nodes");
+    }
+
+    #[test]
+    fn concurrent_orchestrators_preserve_remote_placements_and_reject_stale_plans() {
+        let (meta, table, shard) = single_shard_table();
+        let a = ShardOrchestrator::new(meta.clone());
+        let b = ShardOrchestrator::new(meta.clone());
+        a.move_shard(shard, "n1").unwrap();
+        let split = b.plan_split(table, shard, vec![50]).unwrap();
+        assert_eq!(split.source_node.as_deref(), Some("n1"));
+        a.move_shard(shard, "n2").unwrap();
+        assert!(b.commit_split(&split).is_err());
+        assert_eq!(meta.get_shard_map(table).unwrap().shards[0].id, shard);
+        let other = ShardId::new();
+        b.move_shard(other, "n3").unwrap();
+        assert_eq!(a.placement(other).as_deref(), Some("n3"));
+        assert_eq!(b.placement(shard).as_deref(), Some("n2"));
     }
 
     #[test]

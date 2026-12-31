@@ -2582,7 +2582,14 @@ async fn shards_merge(
 /// Brings hosted Raft groups in line with current placements after an admin
 /// operation changed them, so a newly placed shard activates without a restart.
 async fn reconcile_shards(state: &AdminState) {
-    if let Err(e) = state.manager.reconcile(&state.shards.placements()).await {
+    let placements = match state.shards.try_placements() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("skipping shard reconcile after placement read failed: {e}");
+            return;
+        }
+    };
+    if let Err(e) = state.manager.reconcile(&placements).await {
         tracing::warn!("post-admin shard reconcile failed: {e}");
     }
 }
