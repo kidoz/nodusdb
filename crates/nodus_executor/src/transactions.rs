@@ -675,8 +675,10 @@ impl MemExecutor {
         self.advisory.end_transaction(&ctx.session_id);
         self.end_transaction_cursors(&ctx.session_id, txn.txn_id, false);
         self.end_transaction_large_objects(&ctx.session_id);
-        self.txn.abort_txn(txn.txn_id)?;
-        self.kv.abort(txn.txn_id)?;
+        let manager_abort = self.txn.abort_txn(txn.txn_id);
+        let storage_abort = self.kv.abort(txn.txn_id);
+        manager_abort?;
+        storage_abort?;
         Ok(QueryOutput::tag("ROLLBACK"))
     }
 
