@@ -42,7 +42,6 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::RootCertStore;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
-use tower_http::cors::{Any, CorsLayer};
 
 pub struct ServerHandle {
     #[cfg(any(test, feature = "test-utils"))]
@@ -1466,11 +1465,6 @@ pub async fn run_server_full(
         .await
     });
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
     // Background WAL archiver. A graceful shutdown runs one final flush/pass so
     // the active segment is archived once writers have stopped; otherwise the
     // last segment could exist only on the local node.
@@ -1549,8 +1543,6 @@ pub async fn run_server_full(
                 .with_state(raft_state.clone()),
         );
     }
-    let app = app.layer(cors);
-
     // Dedicated Raft peer listener (separate from admin/web), with mandatory
     // client-certificate mTLS when `cluster.tls` is enabled.
     let mut raft_tls_resolver: Option<Arc<ReloadableCertResolver>> = None;
