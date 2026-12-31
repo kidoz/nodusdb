@@ -172,6 +172,8 @@ TRUNCATE and REFERENCES require their respective privileges.
 NOINHERIT stops automatic privilege inheritance at that role. Membership still
 permits an explicit SET ROLE. This model uses the current role attribute for
 all its memberships. It does not store per-membership inheritance flags.
+Multi-target REVOKE, DROP ROLE and role membership grants validate the request
+before changing the catalog. Legacy publication can still fail between writes.
 
 Existing object wildcard grants remain readable and are not rewritten
 automatically. An owner or grant administrator can replace a legacy wildcard by

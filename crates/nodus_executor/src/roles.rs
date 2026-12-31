@@ -392,6 +392,7 @@ impl MemExecutor {
                 .code("42501")
                 .into());
         }
+        let mut planned = Vec::new();
         for name in &names {
             let principal = match self.role_named(name) {
                 Ok(principal) => principal,
@@ -420,14 +421,8 @@ impl MemExecutor {
             // it holds (memberships do not block a drop). PostgreSQL lists
             // the shared database first, then by the object's creation.
             let owner = nodus_catalog::RoleId(principal.id.0);
-            let schemas = self
-                .catalog_reader
-                .list_schemas("default")
-                .unwrap_or_default();
-            let tables = self
-                .catalog_reader
-                .list_all_tables("default")
-                .unwrap_or_default();
+            let schemas = self.catalog_reader.list_schemas("default")?;
+            let tables = self.catalog_reader.list_all_tables("default")?;
             let mut dependencies = Vec::new();
             for schema in &schemas {
                 if schema.owner_role_id == Some(owner) {
@@ -501,7 +496,12 @@ impl MemExecutor {
                 .detail(details.join("\n"))
                 .into());
             }
-            self.catalog_writer.drop_principal(principal.id)?;
+            if !planned.contains(&principal.id) {
+                planned.push(principal.id);
+            }
+        }
+        for id in planned {
+            self.catalog_writer.drop_principal(id)?;
         }
         Ok(crate::QueryOutput::tag("DROP ROLE"))
     }
@@ -572,6 +572,10 @@ impl MemExecutor {
             self.authorize(ctx, Action::ManageGrants, target.resource.clone())?;
             for privilege in &privileges {
                 self.check_privilege(privilege, target.kind)?;
+            }
+        }
+        for target in &targets {
+            for privilege in &privileges {
                 for role in &roles {
                     self.revoke_one(role, &target.resource, privilege, grant_option_for)?;
                 }
@@ -632,18 +636,31 @@ impl MemExecutor {
         for name in &members {
             resolved_members.push(self.resolve_grantee_name(ctx, name)?);
         }
+        // A GRANT adds the Cartesian product of roles and members. Any
+        // new cycle implies a path from a role back to some member in the
+        // original graph (including a zero-length path for a self grant).
+        let memberships = self.catalog_reader.list_role_memberships()?;
+        if grant {
+            for role in &resolved {
+                let effective = self.catalog_reader.get_member_principals(role.id)?;
+                for member in &resolved_members {
+                    if role.id == member.id || effective.contains(&member.id) {
+                        anyhow::bail!(
+                            "role \"{}\" is a member of role \"{}\"",
+                            role.name,
+                            member.name
+                        );
+                    }
+                }
+            }
+        }
         for role in &resolved {
             for member in &resolved_members {
+                let existing = memberships
+                    .iter()
+                    .find(|(r, m, ..)| *r == role.id && *m == member.id)
+                    .copied();
                 if grant {
-                    // A membership that would close a cycle: PostgreSQL
-                    // reports the pair as written. A membership that is
-                    // already there is no change, and no cycle.
-                    let existing = self
-                        .catalog_reader
-                        .list_role_memberships()?
-                        .into_iter()
-                        .find(|(r, m, ..)| *r == role.id && *m == member.id);
-                    let held = existing.is_some();
                     if let Some((_, _, admin, grantor)) = existing
                         && admin == admin_option
                     {
@@ -658,19 +675,6 @@ impl MemExecutor {
                             )),
                         );
                     }
-                    // The role's own closure: the member belongs to it
-                    // already when the role is a member of the member.
-                    let effective = self
-                        .catalog_reader
-                        .get_effective_principals(role.id)
-                        .unwrap_or_default();
-                    if !held && effective.contains(&member.id) {
-                        anyhow::bail!(
-                            "role \"{}\" is a member of role \"{}\"",
-                            role.name,
-                            member.name
-                        );
-                    }
                     self.catalog_writer
                         .add_role_member(nodus_catalog::AddRoleMemberRequest {
                             role_principal_id: role.id,
@@ -679,11 +683,6 @@ impl MemExecutor {
                             grantor: Some(self.effective_principal(ctx)),
                         })?;
                 } else {
-                    let memberships = self.catalog_reader.list_role_memberships()?;
-                    let existing = memberships
-                        .iter()
-                        .find(|(r, m, ..)| *r == role.id && *m == member.id)
-                        .copied();
                     if admin_only && let Some((_, _, true, grantor)) = existing {
                         self.catalog_writer.add_role_member(
                             nodus_catalog::AddRoleMemberRequest {
@@ -1335,6 +1334,26 @@ mod rbac_security_fix_tests {
                 })
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn later_role_errors_leave_earlier_items_untouched() {
+        let env = Env::new();
+        for name in ["first_role", "last_role", "receiver"] {
+            env.user(name, false);
+        }
+        env.run(&env.admin, "GRANT receiver TO last_role").unwrap();
+        let before = env.catalog.list_role_memberships().unwrap();
+        assert!(
+            env.run(&env.admin, "GRANT first_role,last_role TO receiver")
+                .is_err()
+        );
+        assert_eq!(env.catalog.list_role_memberships().unwrap(), before);
+        assert!(
+            env.run(&env.admin, "DROP ROLE first_role,missing_role")
+                .is_err()
+        );
+        assert!(env.exec.role_named("first_role").is_ok());
     }
 
     #[test]
