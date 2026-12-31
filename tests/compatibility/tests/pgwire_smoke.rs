@@ -589,6 +589,107 @@ async fn test_startup_parameters_and_ready_state_basics() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn temporal_bind_preserves_microseconds_offsets_and_nullable_arrays() {
+    let server = TestServer::start().await.expect("server starts");
+    let client = connect(&server).await;
+    client
+        .batch_execute("CREATE TABLE temporal_bind (t TIME, times TIME[], at_utc TIMESTAMPTZ)")
+        .await
+        .unwrap();
+    let time = NaiveTime::from_hms_micro_opt(23, 59, 59, 123400).unwrap();
+    let times = vec![Some(NaiveTime::MIN), None, Some(time)];
+    let at = chrono::DateTime::parse_from_rfc3339("1969-12-31T23:59:59.999999+02:30")
+        .unwrap()
+        .with_timezone(&Utc);
+    let insert = client
+        .prepare_typed(
+            "INSERT INTO temporal_bind VALUES ($1, $2, $3)",
+            &[Type::TIME, Type::TIME_ARRAY, Type::TIMESTAMPTZ],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(&insert, &[&time, &times, &at])
+        .await
+        .unwrap();
+    let row = client
+        .query_one("SELECT t, times, at_utc FROM temporal_bind", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, NaiveTime>(0), time);
+    assert_eq!(row.get::<_, Vec<Option<NaiveTime>>>(1), times);
+    assert_eq!(row.get::<_, chrono::DateTime<Utc>>(2), at);
+    let text = client
+        .simple_query("SELECT t FROM temporal_bind")
+        .await
+        .unwrap();
+    assert_eq!(rows_of(&text)[0].get(0), Some("23:59:59.1234"));
+}
+
+// Use raw PostgreSQL microseconds so the driver cannot wrap 24:00 to 00:00.
+#[derive(Debug, PartialEq, Clone, Copy)]
+struct TimeMicros(i64);
+
+impl tokio_postgres::types::ToSql for TimeMicros {
+    fn to_sql(
+        &self,
+        _: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.extend_from_slice(&self.0.to_be_bytes());
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+    tokio_postgres::types::accepts!(TIME);
+    tokio_postgres::types::to_sql_checked!();
+}
+
+impl<'a> tokio_postgres::types::FromSql<'a> for TimeMicros {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(i64::from_be_bytes(raw.try_into()?)))
+    }
+    tokio_postgres::types::accepts!(TIME);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_time_keeps_end_of_day_distinct_from_midnight() {
+    let server = TestServer::start().await.expect("server starts");
+    let client = connect(&server).await;
+    client
+        .batch_execute("CREATE TABLE day_boundary (t TIME, times TIME[])")
+        .await
+        .unwrap();
+    let end = TimeMicros(86_400_000_000);
+    let times = vec![
+        Some(TimeMicros(0)),
+        None,
+        Some(TimeMicros(end.0 - 1)),
+        Some(end),
+    ];
+    let insert = client
+        .prepare_typed(
+            "INSERT INTO day_boundary VALUES ($1, $2)",
+            &[Type::TIME, Type::TIME_ARRAY],
+        )
+        .await
+        .unwrap();
+    client.execute(&insert, &[&end, &times]).await.unwrap();
+    let text = client
+        .simple_query("SELECT t FROM day_boundary")
+        .await
+        .unwrap();
+    assert_eq!(rows_of(&text)[0].get(0), Some("24:00:00"));
+    let row = client
+        .query_one("SELECT t, times FROM day_boundary", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, TimeMicros>(0), end);
+    assert_eq!(row.get::<_, Vec<Option<TimeMicros>>>(1), times);
+    for invalid in [TimeMicros(-1), TimeMicros(end.0 + 1)] {
+        assert!(client.execute(&insert, &[&invalid, &times]).await.is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_declared_type_oids_binary_values_and_nulls() {
     let server = TestServer::start().await.expect("server starts");
     let client = connect(&server).await;

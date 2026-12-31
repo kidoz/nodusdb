@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use futures_util::{Sink, SinkExt, StreamExt, stream};
 use nodus_catalog::PrincipalId;
 use nodus_security::SessionRegistry;
@@ -927,8 +927,8 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
                     }
                     Type::TIME => {
                         let v = portal
-                            .parameter::<NaiveTime>(i, param_type)?
-                            .map(|v| v.format("%H:%M:%S%.f").to_string())
+                            .parameter::<PgTime>(i, param_type)?
+                            .map(PgTime::into_text)
                             .unwrap_or_default();
                         nodus_executor::Value::Text(v)
                     }
@@ -1028,11 +1028,9 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
                     }
                     Type::TIME_ARRAY => {
                         let v = portal
-                            .parameter::<Vec<Option<NaiveTime>>>(i, param_type)?
+                            .parameter::<Vec<Option<PgTime>>>(i, param_type)?
                             .unwrap_or_default();
-                        values_to_array(v, |time| {
-                            nodus_executor::Value::Text(time.format("%H:%M:%S%.f").to_string())
-                        })
+                        values_to_array(v, |time| nodus_executor::Value::Text(time.into_text()))
                     }
                     Type::TIMESTAMP_ARRAY => {
                         let v = portal

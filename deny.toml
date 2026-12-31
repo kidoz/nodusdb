@@ -59,12 +59,9 @@ allow = [
 ]
 
 # MPL-2.0 is file-level copyleft and acceptable for an unmodified dependency,
-# but scoped to the single crate that needs it: a new MPL-2.0 dependency
-# should fail the gate until reviewed. x509-certificate is used unmodified
-# via pgwire's certificate handling.
-[[licenses.exceptions]]
-name = "x509-certificate"
-allow = ["MPL-2.0"]
+# but is not allow-listed: a new MPL-2.0 dependency should fail the gate until
+# reviewed and added as a scoped per-crate exception here. pgwire 0.45 no
+# longer pulls x509-certificate, so no exception is currently granted.
 
 [bans]
 # The tree legitimately carries duplicate versions (base64, itertools,

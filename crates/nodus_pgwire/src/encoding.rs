@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use bytes::{BufMut, BytesMut};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use nodus_executor::numeric::Numeric;
+use nodus_temporal::Time;
 use pgwire::api::Type;
 use pgwire::api::results::{FieldFormat, FieldInfo};
 use pgwire::messages::data::DataRow;
@@ -204,11 +205,80 @@ pub(crate) fn parse_date(value: &nodus_executor::Value) -> std::io::Result<Naive
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-pub(crate) fn parse_time(value: &nodus_executor::Value) -> std::io::Result<NaiveTime> {
-    let s = value_to_string(value);
-    NaiveTime::parse_from_str(&s, "%H:%M:%S%.f")
-        .or_else(|_| NaiveTime::parse_from_str(&s, "%H:%M"))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+/// PostgreSQL permits the end of the day as a distinct value. Jiff's
+/// civil clock stops just before that endpoint.
+#[derive(Debug)]
+pub(crate) enum PgTime {
+    Clock(Time),
+    EndOfDay,
+}
+
+impl PgTime {
+    const END_MICROS: i64 = 86_400_000_000;
+
+    fn parse(text: &str) -> std::io::Result<Self> {
+        if text == "24:00:00" {
+            return Ok(Self::EndOfDay);
+        }
+        text.parse()
+            .map(Self::Clock)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    pub(crate) fn into_text(self) -> String {
+        match self {
+            Self::Clock(t) => nodus_temporal::format_time(t),
+            Self::EndOfDay => "24:00:00".to_owned(),
+        }
+    }
+}
+
+impl ToSql for PgTime {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        match self {
+            Self::Clock(t) => t.to_sql(ty, out),
+            Self::EndOfDay => {
+                out.put_i64(Self::END_MICROS);
+                Ok(IsNull::No)
+            }
+        }
+    }
+
+    postgres_types::accepts!(TIME);
+    postgres_types::to_sql_checked!();
+}
+
+impl<'a> postgres_types::FromSql<'a> for PgTime {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        match i64::from_be_bytes(raw.try_into()?) {
+            Self::END_MICROS => Ok(Self::EndOfDay),
+            0..Self::END_MICROS => Time::from_sql(ty, raw).map(Self::Clock),
+            _ => Err("binary TIME outside 00:00:00 through 24:00:00".into()),
+        }
+    }
+
+    postgres_types::accepts!(TIME);
+}
+
+impl<'a> pgwire::types::FromSqlText<'a> for PgTime {
+    fn from_sql_text(
+        _ty: &Type,
+        input: &'a [u8],
+        _format_options: &pgwire::types::format::FormatOptions,
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self::parse(std::str::from_utf8(input)?)?)
+    }
+}
+
+pub(crate) fn parse_time(value: &nodus_executor::Value) -> std::io::Result<PgTime> {
+    PgTime::parse(&value_to_string(value))
 }
 
 pub(crate) fn parse_timestamp(value: &nodus_executor::Value) -> std::io::Result<NaiveDateTime> {
@@ -471,7 +541,7 @@ pub(crate) fn optional_date(value: &nodus_executor::Value) -> std::io::Result<Op
     }
 }
 
-pub(crate) fn optional_time(value: &nodus_executor::Value) -> std::io::Result<Option<NaiveTime>> {
+pub(crate) fn optional_time(value: &nodus_executor::Value) -> std::io::Result<Option<PgTime>> {
     if matches!(value, nodus_executor::Value::Null) {
         Ok(None)
     } else {
