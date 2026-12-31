@@ -80,11 +80,11 @@ async fn copy_in_loads_ten_thousand_rows() {
             let id = round * 2000 + i;
             rows.push_str(&format!("{id}\tnote-{id}\n"));
         }
-        let mut sink = Box::pin(
+        let mut sink = std::pin::pin!(
             client
                 .copy_in::<_, bytes::Bytes>("COPY bulk (id, note) FROM STDIN")
                 .await
-                .unwrap(),
+                .unwrap()
         );
         sink.as_mut().send(bytes::Bytes::from(rows)).await.unwrap();
         let mut applied = applied_puts(&server).await;
@@ -138,11 +138,11 @@ async fn copy_in_late_constraint_failure_rolls_back_autocommit() {
 
     let mut rows = (0..500).map(|id| format!("{id}\n")).collect::<String>();
     rows.push_str("0\n");
-    let mut sink = Box::pin(
+    let mut sink = std::pin::pin!(
         client
             .copy_in::<_, bytes::Bytes>("COPY copy_atomic (id) FROM STDIN")
             .await
-            .unwrap(),
+            .unwrap()
     );
     sink.as_mut().send(bytes::Bytes::from(rows)).await.unwrap();
     sink.as_mut()
@@ -181,10 +181,10 @@ async fn copy_in_preserves_explicit_transaction_ownership() {
 
     let rows = (0..501).map(|id| format!("{id}\n")).collect::<String>();
     let txn = client.transaction().await.unwrap();
-    let mut sink = Box::pin(
+    let mut sink = std::pin::pin!(
         txn.copy_in::<_, bytes::Bytes>("COPY copy_explicit (id) FROM STDIN")
             .await
-            .unwrap(),
+            .unwrap()
     );
     sink.as_mut().send(bytes::Bytes::from(rows)).await.unwrap();
     assert_eq!(sink.as_mut().finish().await.unwrap(), 501);
@@ -202,10 +202,10 @@ async fn copy_in_preserves_explicit_transaction_ownership() {
         .unwrap();
     let mut rows = (0..500).map(|id| format!("{id}\n")).collect::<String>();
     rows.push_str("0\n");
-    let mut sink = Box::pin(
+    let mut sink = std::pin::pin!(
         txn.copy_in::<_, bytes::Bytes>("COPY copy_explicit (id) FROM STDIN")
             .await
-            .unwrap(),
+            .unwrap()
     );
     sink.as_mut().send(bytes::Bytes::from(rows)).await.unwrap();
     sink.as_mut()
@@ -258,11 +258,11 @@ async fn write_batching_handles_indexed_copy_and_concurrent_commits() {
     let rows = (0..600)
         .map(|id| format!("{id}\tnote-{id}\n"))
         .collect::<String>();
-    let mut sink = Box::pin(
+    let mut sink = std::pin::pin!(
         client
             .copy_in::<_, bytes::Bytes>("COPY batched (id, note) FROM STDIN")
             .await
-            .unwrap(),
+            .unwrap()
     );
     sink.as_mut().send(bytes::Bytes::from(rows)).await.unwrap();
     assert_eq!(sink.as_mut().finish().await.unwrap(), 600);

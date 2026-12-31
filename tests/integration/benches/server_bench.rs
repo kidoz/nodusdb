@@ -181,11 +181,11 @@ async fn preload(
         }
         use futures_util::SinkExt as _;
         let start = Instant::now();
-        let mut sink = Box::pin(
+        let mut sink = std::pin::pin!(
             client
                 .copy_in::<_, bytes::Bytes>("COPY bench (id, note) FROM STDIN")
                 .await
-                .unwrap(),
+                .unwrap()
         );
         sink.as_mut().send(bytes::Bytes::from(rows)).await.unwrap();
         sink.as_mut().finish().await.unwrap();

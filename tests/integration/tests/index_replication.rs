@@ -218,11 +218,11 @@ async fn create_index_after_snapshot_catchup_replicates_every_entry() {
     let rows = (1..=ROWS)
         .map(|id| format!("{id}\tvalue-{id}\n"))
         .collect::<String>();
-    let mut sink = Box::pin(
+    let mut sink = std::pin::pin!(
         client
             .copy_in::<_, bytes::Bytes>("COPY snapshot_index_regression (id, value) FROM STDIN")
             .await
-            .unwrap(),
+            .unwrap()
     );
     sink.as_mut().send(bytes::Bytes::from(rows)).await.unwrap();
     assert_eq!(sink.as_mut().finish().await.unwrap(), ROWS as u64);

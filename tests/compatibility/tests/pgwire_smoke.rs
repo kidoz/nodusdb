@@ -520,11 +520,11 @@ async fn test_copy_protocol_in_and_out_complete_cleanly() {
         .await
         .unwrap();
 
-    let mut sink = Box::pin(
+    let mut sink = std::pin::pin!(
         client
             .copy_in::<_, Bytes>("COPY copy_sink (id, label) FROM STDIN")
             .await
-            .unwrap(),
+            .unwrap()
     );
     sink.as_mut()
         .send(Bytes::from_static(b"1\talpha\n2\tbeta\n"))
