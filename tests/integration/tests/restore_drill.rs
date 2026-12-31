@@ -147,22 +147,22 @@ fn repository_from_uri(uri: &str) -> Result<Arc<dyn BackupRepository>> {
     Ok(Arc::new(FsBackupRepository::new(path)))
 }
 
-async fn wait_for_archive(repository_uri: &str, through_ts: u64) -> Result<()> {
+async fn wait_for_archive(repository_uri: &str, through_ts: u64) -> Result<u64> {
     let orchestrator = BackupOrchestrator::new(repository_from_uri(repository_uri)?);
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut last_error = None;
     loop {
         match orchestrator.load_wal_archive_indexes().await {
-            Ok(indexes)
-                if indexes.iter().any(|index| {
-                    index
-                        .last_commit_ts
-                        .is_some_and(|commit_ts| commit_ts >= through_ts)
-                }) =>
-            {
-                return Ok(());
+            Ok(indexes) => {
+                if let Some(last) = indexes
+                    .iter()
+                    .filter_map(|index| index.last_commit_ts)
+                    .max()
+                    && last >= through_ts
+                {
+                    return Ok(last);
+                }
             }
-            Ok(_) => {}
             Err(error) => last_error = Some(error.to_string()),
         }
         if Instant::now() >= deadline {
@@ -348,13 +348,15 @@ async fn execute_drill(repository_uri: &str, scenarios: &mut Vec<Value>) -> Resu
     client
         .simple_query("INSERT INTO restore_drill (id, val) VALUES (6, 'after-target')")
         .await?;
+    // The final commit can predate receipt of its acknowledgement. Use a
+    // lower bound here and prove the delete by replaying the archive tail.
+    let archive_through = now_micros();
     client
         .simple_query("DELETE FROM restore_drill WHERE id = 1")
         .await?;
-    let archive_through = now_micros();
     drop(client);
     source.shutdown().await;
-    wait_for_archive(repository_uri, archive_through).await?;
+    let archive_tail = wait_for_archive(repository_uri, archive_through).await?;
 
     let full_expected = vec![(1, "one".into()), (3, "three".into())];
     let incremental_expected = vec![
@@ -384,7 +386,7 @@ async fn execute_drill(repository_uri: &str, scenarios: &mut Vec<Value>) -> Resu
             &pitr_expected,
         ),
     ] {
-        let scenario = run_scenario(
+        let mut scenario = run_scenario(
             root.path(),
             repository_uri,
             name,
@@ -393,6 +395,26 @@ async fn execute_drill(repository_uri: &str, scenarios: &mut Vec<Value>) -> Resu
             expected,
         )
         .await?;
+        if name == "pitr" {
+            let tail = run_scenario(
+                root.path(),
+                repository_uri,
+                "archive_tail",
+                backup_id,
+                Some(archive_tail),
+                &[
+                    (2, "two-inc".into()),
+                    (4, "four-pitr".into()),
+                    (5, "five-pitr".into()),
+                    (6, "after-target".into()),
+                ],
+            )
+            .await?;
+            if tail["passed"] != true {
+                scenario["passed"] = Value::Bool(false);
+            }
+            scenario["archive_tail"] = tail;
+        }
         let passed = scenario["passed"] == true;
         scenarios.push(scenario);
         if !passed {
