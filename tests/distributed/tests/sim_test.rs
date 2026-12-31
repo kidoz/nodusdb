@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
     routing::{get, post},
 };
@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use tokio::time::{Duration, sleep};
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RegisterOp {
     Read(i32),
@@ -54,11 +54,19 @@ impl Model for RegisterModel {
     }
 }
 
-async fn read_val(State(state): State<RaftState>) -> Json<i32> {
+async fn read_val(
+    State(state): State<RaftState>,
+    Extension(store): Extension<NodusRaftStore>,
+) -> Result<Json<i32>, axum::http::StatusCode> {
     let raft = state.rafts.read().await.get("shard-meta").cloned().unwrap();
-    let sm = raft.with_raft_state(|rs| rs.clone()).await;
-    let _ = sm;
-    Json(0)
+    raft.ensure_linearizable()
+        .await
+        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)?;
+    let sm = store.state_machine.read().await;
+    let value = sm.kv.as_ref().unwrap().get(b"register", u64::MAX).unwrap();
+    Ok(Json(value.map_or(0, |bytes| {
+        std::str::from_utf8(&bytes).unwrap().parse().unwrap()
+    })))
 }
 
 async fn write_val(State(state): State<RaftState>, Json(val): Json<i32>) -> Json<bool> {
@@ -78,13 +86,16 @@ async fn write_val(State(state): State<RaftState>, Json(val): Json<i32>) -> Json
         shard_id: None,
     };
     let raft = state.rafts.read().await.get("shard-meta").cloned().unwrap();
-    if raft.client_write(cmd1).await.is_err() {
-        return Json(false);
+    for command in [cmd1, cmd2] {
+        if !raft
+            .client_write(command)
+            .await
+            .is_ok_and(|reply| reply.data.success)
+        {
+            return Json(false);
+        }
     }
-    match raft.client_write(cmd2).await {
-        Ok(_) => Json(true),
-        Err(_) => Json(false),
-    }
+    Json(true)
 }
 
 async fn init_cluster(
@@ -97,15 +108,14 @@ async fn init_cluster(
     }
 
     let raft = state.rafts.read().await.get("shard-meta").cloned().unwrap();
-    let _ = raft.initialize(nodes).await;
-    Json(true)
+    Json(raft.initialize(nodes).await.is_ok())
 }
 
 // A network interceptor that can simulate partitions
 pub struct FaultyNetwork {
     inner: NodusNetwork,
     partitioned: Arc<AtomicBool>,
-    target: u64,
+    isolate_link: bool,
 }
 
 impl RaftNetwork<NodusTypeConfig> for FaultyNetwork {
@@ -114,7 +124,7 @@ impl RaftNetwork<NodusTypeConfig> for FaultyNetwork {
         rpc: AppendEntriesRequest<NodusTypeConfig>,
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
-        if self.partitioned.load(Ordering::SeqCst) && self.target == 3 {
+        if self.partitioned.load(Ordering::SeqCst) && self.isolate_link {
             return Err(RPCError::Network(NetworkError::new(
                 &std::io::Error::other("Partitioned"),
             )));
@@ -130,7 +140,7 @@ impl RaftNetwork<NodusTypeConfig> for FaultyNetwork {
         InstallSnapshotResponse<u64>,
         RPCError<u64, BasicNode, RaftError<u64, openraft::error::InstallSnapshotError>>,
     > {
-        if self.partitioned.load(Ordering::SeqCst) && self.target == 3 {
+        if self.partitioned.load(Ordering::SeqCst) && self.isolate_link {
             return Err(RPCError::Network(NetworkError::new(
                 &std::io::Error::other("Partitioned"),
             )));
@@ -143,7 +153,7 @@ impl RaftNetwork<NodusTypeConfig> for FaultyNetwork {
         rpc: VoteRequest<u64>,
         option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
-        if self.partitioned.load(Ordering::SeqCst) && self.target == 3 {
+        if self.partitioned.load(Ordering::SeqCst) && self.isolate_link {
             return Err(RPCError::Network(NetworkError::new(
                 &std::io::Error::other("Partitioned"),
             )));
@@ -153,6 +163,7 @@ impl RaftNetwork<NodusTypeConfig> for FaultyNetwork {
 }
 
 pub struct FaultyNetworkFactory {
+    source: u64,
     inner: NodusNetworkFactory,
     partitioned: Arc<AtomicBool>,
 }
@@ -165,7 +176,7 @@ impl RaftNetworkFactory<NodusTypeConfig> for FaultyNetworkFactory {
         FaultyNetwork {
             inner,
             partitioned: self.partitioned.clone(),
-            target,
+            isolate_link: self.source == 3 || target == 3,
         }
     }
 }
@@ -188,10 +199,8 @@ async fn test_cluster_partition_linearizability() {
     let partitioned = Arc::new(AtomicBool::new(false));
 
     for i in 1..=3 {
-        let addr: SocketAddr =
-            format!("127.0.0.1:{}", 15430 + i + (std::process::id() % 1000) * 10)
-                .parse()
-                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
 
         let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
         let catalog = std::sync::Arc::new(nodus_catalog::MemoryCatalog::new());
@@ -202,8 +211,9 @@ async fn test_cluster_partition_linearizability() {
         let part_clone = partitioned.clone();
 
         tokio::spawn(async move {
-            let (log_store, state_machine) = openraft::storage::Adaptor::new(store);
+            let (log_store, state_machine) = openraft::storage::Adaptor::new(store.clone());
             let raft_network = FaultyNetworkFactory {
+                source: i as u64,
                 inner: NodusNetworkFactory::new(
                     "shard-meta".to_string(),
                     nodus_raftstore::network::RaftTransport::default(),
@@ -236,11 +246,8 @@ async fn test_cluster_partition_linearizability() {
             .route("/test/init", post(init_cluster))
             .route("/test/write", post(write_val))
             .route("/test/read", get(read_val))
+            .layer(Extension(store))
             .with_state(raft_state);
-
-            let listener = tokio::net::TcpListener::bind(addr)
-                .await
-                .expect("TcpListener bind failed");
 
             let res = axum::serve(listener, app).await;
             println!("Axum serve ended for node {}: {:?}", i, res);
@@ -248,84 +255,170 @@ async fn test_cluster_partition_linearizability() {
         nodes.push((i as u64, addr));
     }
 
-    sleep(Duration::from_millis(500)).await;
-
-    // 2. Initialize cluster
-    let client = reqwest::Client::new();
-
-    for _ in 0..50 {
-        if tokio::net::TcpStream::connect(&nodes[0].1).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
     let addrs: Vec<String> = nodes.iter().map(|(_, a)| a.to_string()).collect();
-    let req_res = client
+    let initialized = client
         .post(format!("http://{}/test/init", nodes[0].1))
         .json(&addrs)
         .send()
-        .await;
-    req_res.unwrap();
+        .await
+        .unwrap()
+        .json::<bool>()
+        .await
+        .unwrap();
+    assert!(initialized);
 
-    // Wait for election to complete
-    sleep(Duration::from_secs(2)).await;
+    // All three voters must have joined before isolating the third.
+    wait_for_leader(&client, &nodes).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = stores[&3].state_machine.read().await;
+            if state.last_membership.membership().voter_ids().count() == 3 {
+                break;
+            }
+            drop(state);
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("third voter never joined");
 
-    // 3. Inject a Network Partition!
-    println!("Injecting network partition...");
     partitioned.store(true, Ordering::SeqCst);
+    let leader = wait_for_leader(&client, &nodes[..2]).await;
+    let start = Instant::now();
+    let (write, concurrent_read) = tokio::join!(
+        observe(&client, leader, start, Some(42)),
+        observe(&client, leader, start, None)
+    );
+    assert!(
+        write.call_time < concurrent_read.return_time
+            && concurrent_read.call_time < write.return_time
+    );
+    let after_write = observe(&client, leader, start, None).await;
+    assert_eq!(after_write.op, RegisterOp::Read(42));
+    assert!(
+        stores[&3]
+            .state_machine
+            .read()
+            .await
+            .kv
+            .as_ref()
+            .unwrap()
+            .get(b"register", u64::MAX)
+            .unwrap()
+            .is_none()
+    );
 
-    // Send a write to the leader
-    let mut success = false;
-    for node in nodes.iter().take(3) {
-        let write_res = client
-            .post(format!("http://{}/test/write", node.1))
-            .json(&42)
+    partitioned.store(false, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = stores[&3].state_machine.read().await;
+            let value = state
+                .kv
+                .as_ref()
+                .unwrap()
+                .get(b"register", u64::MAX)
+                .unwrap();
+            if value.as_deref() == Some(b"42") {
+                break;
+            }
+            drop(state);
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("third voter did not apply the committed write after healing");
+    let healed = wait_for_leader(&client, &nodes).await;
+    let after_heal = observe(&client, healed, start, None).await;
+    let history = [write, concurrent_read, after_write, after_heal];
+    assert!(check_operations::<RegisterModel>(&history));
+}
+
+async fn wait_for_leader(client: &reqwest::Client, nodes: &[(u64, SocketAddr)]) -> SocketAddr {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            for (_, addr) in nodes {
+                if client
+                    .get(format!("http://{addr}/test/read"))
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+                {
+                    return *addr;
+                }
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no voter could serve a quorum read")
+}
+
+async fn observe(
+    client: &reqwest::Client,
+    leader: SocketAddr,
+    start: Instant,
+    write: Option<i32>,
+) -> Operation<RegisterModel> {
+    let call_time = start.elapsed().as_nanos() as i64;
+    let op = if let Some(value) = write {
+        // Never retry or omit an ambiguous write. Fail the trial if the response
+        // does not establish that both commands applied successfully.
+        let accepted = client
+            .post(format!("http://{leader}/test/write"))
+            .json(&value)
             .send()
             .await
+            .expect("indeterminate write outcome")
+            .error_for_status()
+            .unwrap()
+            .json::<bool>()
+            .await
             .unwrap();
-        if write_res.json::<bool>().await.unwrap() {
-            success = true;
-            break;
-        }
+        assert!(accepted, "write failed or outcome indeterminate");
+        RegisterOp::Write(value)
+    } else {
+        let value = client
+            .get(format!("http://{leader}/test/read"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        RegisterOp::Read(value)
+    };
+    Operation {
+        op,
+        client_id: Some(if write.is_some() { 1 } else { 2 }),
+        call_time,
+        return_time: start.elapsed().as_nanos() as i64,
+        metadata: None,
     }
-    // It should succeed if it has quorum (2 nodes)
-    assert!(success, "Write failed on all nodes");
+}
 
-    sleep(Duration::from_secs(1)).await;
-
-    // 4. Heal the partition
-    println!("Healing network partition...");
-    partitioned.store(false, Ordering::SeqCst);
-
-    sleep(Duration::from_secs(2)).await; // wait for replication to catch up
-
-    // Verify linearizability with porcupine!
-    println!("Verifying linearizability...");
-    let mut history: Vec<Operation<RegisterModel>> = vec![];
-
-    // Just a basic check that data actually replicated to node 3
-    let sm3 = stores.get(&3).unwrap().state_machine.read().await;
-    let kv = sm3.kv.as_ref().unwrap();
-    let val_bytes = kv.get(b"register", u64::MAX).unwrap().unwrap();
-    let val_str = String::from_utf8(val_bytes.to_vec()).unwrap();
-    assert_eq!(val_str, "42");
-
-    history.push(Operation {
-        op: RegisterOp::Write(42),
-        client_id: Some(1),
-        call_time: 0,
-        return_time: 1,
-        metadata: Some(()),
-    });
-    history.push(Operation {
-        op: RegisterOp::Read(42),
-        client_id: Some(2),
-        call_time: 2,
-        return_time: 3,
-        metadata: Some(()),
-    });
-
-    assert!(check_operations::<RegisterModel>(&history));
-    println!("Linearizability check passed!");
+#[test]
+fn rejects_stale_read_after_completed_write() {
+    let history = [
+        Operation {
+            op: RegisterOp::Write(42),
+            client_id: Some(1),
+            call_time: 0,
+            return_time: 1,
+            metadata: None,
+        },
+        Operation {
+            op: RegisterOp::Read(0),
+            client_id: Some(2),
+            call_time: 2,
+            return_time: 3,
+            metadata: None,
+        },
+    ];
+    assert!(!check_operations::<RegisterModel>(&history));
 }

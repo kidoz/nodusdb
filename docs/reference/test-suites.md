@@ -24,10 +24,12 @@ Where tests live and what each place is for. For the commands, see
 
 ## Notes on individual suites
 
-**`tests/distributed`.** The partition regression lives in `sim_test.rs`, but
-the name is historical: it runs on an ordinary Tokio runtime over real TCP, not
-under a deterministic simulator. Its operation history is hand-written and does
-not constitute a linearizability proof under concurrent traffic.
+**`tests/distributed`.** The partition regression in `sim_test.rs` uses Tokio
+and real TCP. It isolates one voter, records call and return times and observed
+values for reads and writes on the majority, then checks the history against
+a single-register model with Porcupine. A separate case verifies that the
+checker rejects a stale read. The test also checks that the isolated replica
+catches up after healing. Each run covers only the schedule it observed.
 
 `mixed_binary.rs` is a separate opt-in process test driven by
 `just test-mixed-binary`. It builds two full Git revisions and retains binary hashes,

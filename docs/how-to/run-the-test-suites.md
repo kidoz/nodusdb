@@ -59,12 +59,11 @@ just test-loom         # loom model-checked concurrency for the transaction mana
 just test-mixed-binary # pinned historical/current-reader processes (slow, opt-in)
 ```
 
-`just test-sim` is an alias for `just test-partition`. Despite the historical
-`sim_test.rs` filename, that test uses ordinary Tokio and real TCP; it is not a
-deterministic simulation, and its hand-written operation history does not prove
-linearizability under concurrent traffic. The recipe first asserts the expected
-test exists, then runs it, so a silently renamed or skipped test fails the job
-rather than passing vacuously.
+`just test-sim` is an alias for `just test-partition`. The test in `sim_test.rs`
+uses Tokio and real TCP, so the schedule can vary between runs. It checks the
+observed read and write history for linearizability during a partition and
+verifies catch-up after healing. The recipe checks the test name before it
+runs so a missing test fails the job.
 
 The [mixed-binary gate](test-mixed-binary-upgrades.md) builds two pinned production
 revisions and checks upgrade, snapshot, admission and rollback behavior. It is
