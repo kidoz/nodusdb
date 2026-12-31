@@ -80,14 +80,14 @@ num-traits = "0.2.19"
 unicode-normalization = "0.1.26"
 proptest = "1.12.0"
 criterion = "0.8.2"
-iceberg = "=0.10.1"
-iceberg-catalog-rest = "=0.10.1"
+iceberg = "=0.11.0"
+iceberg-catalog-rest = "=0.11.0"
 object_store = { version = "0.14.2", features = ["aws"] }
 typetag = "0.2.23"
-# Keep Arrow/Parquet on the major version exposed by iceberg 0.10.1.
-arrow-array = "58.4.1"
-arrow-schema = "58.4.1"
-arrow-ipc = "58.4.1"
+# Keep Arrow/Parquet on the major version exposed by iceberg 0.11.0.
+arrow-array = "58.4.2"
+arrow-schema = "58.4.2"
+arrow-ipc = "58.4.2"
 # The REST client currently exposes reqwest 0.12 in its custom-client API.
 iceberg-http = { package = "reqwest", version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 

@@ -24,7 +24,7 @@ nodus_monitoring = { path = "../nodus_monitoring" }
 nodus_iceberg = { path = "../nodus_iceberg", optional = true }
 arrow-array = { workspace = true, optional = true }
 arrow-schema = { workspace = true, optional = true }
-arrow-cast = { version = "=58.4.1", optional = true }
+arrow-cast = { version = "=58.4.2", optional = true }
 arrow-ipc = { workspace = true, optional = true }
 tempfile = { version = "3", optional = true }
 
@@ -39,7 +39,7 @@ nodus_config = { path = "../nodus_config" }
 iceberg.workspace = true
 arrow-array.workspace = true
 axum.workspace = true
-parquet = "58.4.1"
+parquet = "58.4.2"
 
 [lints]
 workspace = true

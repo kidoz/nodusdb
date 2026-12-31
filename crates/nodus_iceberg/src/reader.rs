@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::scan::ArrowRecordBatchStream;
 use iceberg::spec::{FormatVersion, ManifestContentType, ManifestList};
@@ -256,23 +256,41 @@ impl SnapshotReader {
                     ))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            // Iceberg 0.10.1 plans with the snapshot's schema even for current
+            // Iceberg 0.11.0 plans with the snapshot's schema even for current
             // reads. File membership remains snapshot-pinned, while Arrow must
             // resolve names, missing fields and promotions by the read schema's
             // field IDs. Do not rewrite the snapshot or its persisted metadata.
             let tasks = tasks
-                .map_ok(move |mut task| {
-                    observed.files.fetch_add(1, Ordering::Relaxed);
-                    observed
-                        .bytes
-                        .fetch_add(task.file_size_in_bytes, Ordering::Relaxed);
-                    // The upstream task predicate is bound to the snapshot's old
-                    // schema. Preserve only file pruning; SQL residuals use the
-                    // validated current schema and are evaluated by NodusDB.
-                    task.predicate = None;
-                    task.schema = schema.clone();
-                    task.project_field_ids = field_ids.clone();
-                    task
+                .map(move |task| {
+                    task.and_then(|task| {
+                        observed.files.fetch_add(1, Ordering::Relaxed);
+                        observed
+                            .bytes
+                            .fetch_add(task.file_size_in_bytes(), Ordering::Relaxed);
+                        // The upstream task predicate is bound to the snapshot's old
+                        // schema. Preserve only file pruning; SQL residuals use the
+                        // validated current schema and are evaluated by NodusDB.
+                        iceberg::scan::FileScanTask::builder()
+                            .with_file_size_in_bytes(task.file_size_in_bytes())
+                            .with_start(task.start())
+                            .with_length(task.length())
+                            .with_record_count(task.record_count())
+                            .with_first_row_id(task.first_row_id())
+                            .with_data_sequence_number(task.data_sequence_number())
+                            .with_data_file_path(task.data_file_path().to_owned())
+                            .with_data_file_format(task.data_file_format())
+                            .with_schema(schema.clone())
+                            .with_project_field_ids(field_ids.clone())
+                            .with_predicate(None)
+                            .with_deletes(task.deletes().to_vec())
+                            .with_partition(task.partition().cloned())
+                            .with_partition_spec(task.partition_spec().cloned())
+                            .with_name_mapping(task.name_mapping().cloned())
+                            .with_unified_partition_type(task.unified_partition_type().cloned())
+                            .with_case_sensitive(task.case_sensitive())
+                            .with_key_metadata(task.key_metadata().map(Box::from))
+                            .build()
+                    })
                 })
                 .boxed();
             self.table

@@ -29,7 +29,7 @@ tracing.workspace = true
 axum.workspace = true
 serde_json.workspace = true
 tempfile = "3"
-parquet = "58.4.1"
+parquet = "58.4.2"
 
 [lints]
 workspace = true
