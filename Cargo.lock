@@ -3218,6 +3218,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "hmac",
+ "nodus_authz",
  "nodus_catalog",
  "nodus_temporal",
  "serde",

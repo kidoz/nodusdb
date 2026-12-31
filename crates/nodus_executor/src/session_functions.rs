@@ -147,28 +147,17 @@ pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
             let database = text(&rest[0]);
             let catalog = session_env::with(|env| env.and_then(|e| e.catalog.clone()));
             match catalog.and_then(|c| c.get_database(&database).ok()) {
-                Some(found) => {
-                    // Every role may create temporary tables.
-                    let privileges = text(&rest[1]).to_ascii_uppercase();
-                    if privileges
-                        .split(',')
-                        .all(|p| matches!(p.trim(), "TEMP" | "TEMPORARY"))
-                    {
-                        Value::Bool(true)
-                    } else {
-                        privilege(
-                            user,
-                            ResourceRef::Database(found.id),
-                            &privileges,
-                            |p| match p {
-                                "CONNECT" => Some(Action::Connect),
-                                "CREATE" => Some(Action::CreateSchema),
-                                "TEMP" | "TEMPORARY" => Some(Action::Connect),
-                                _ => None,
-                            },
-                        )
-                    }
-                }
+                Some(found) => privilege(
+                    user,
+                    ResourceRef::Database(found.id),
+                    &text(&rest[1]),
+                    |p| match p {
+                        "CONNECT" => Some(Action::Connect),
+                        "CREATE" => Some(Action::CreateSchema),
+                        "TEMP" | "TEMPORARY" => Some(Action::Temporary),
+                        _ => None,
+                    },
+                ),
                 None => raise(format!("database \"{database}\" does not exist")),
             }
         }

@@ -369,3 +369,24 @@ async fn noinherit_preserves_membership_but_requires_set_role() {
     client.batch_execute(sql).await.unwrap();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn schema_usage_and_database_temp_are_independent() {
+    let (server, admin, user) = fixture().await;
+    admin.batch_execute("CREATE SCHEMA restricted; CREATE TABLE restricted.demo (id INT); GRANT SELECT ON restricted.demo TO delegator; REVOKE TEMP ON DATABASE \"default\" FROM PUBLIC").await.unwrap();
+    let select = "SELECT * FROM restricted.demo";
+    let temporary = "CREATE TEMP TABLE temp_test(id INT)";
+    for sql in [select, temporary] {
+        let err = user.batch_execute(sql).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "42501", "{err:?}");
+    }
+    admin.batch_execute("GRANT USAGE ON SCHEMA restricted TO delegator; GRANT TEMP ON DATABASE \"default\" TO delegator").await.unwrap();
+    user.batch_execute(select).await.unwrap();
+    user.batch_execute(temporary).await.unwrap();
+    admin
+        .batch_execute("REVOKE USAGE ON SCHEMA restricted FROM delegator")
+        .await
+        .unwrap();
+    assert!(user.batch_execute(select).await.is_err());
+    server.shutdown().await;
+}

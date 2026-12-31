@@ -18,6 +18,7 @@ hmac = "0.13.0"
 subtle = "2.6.1"
 base64 = "0.23.1"
 nodus_temporal = { path = "../nodus_temporal" }
+nodus_authz = { path = "../nodus_authz" }
 nodus_catalog = { path = "../nodus_catalog" }
 [lints]
 workspace = true

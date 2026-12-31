@@ -107,6 +107,25 @@ and `PUBLIC` grants remain applicable in every database. An existing session
 keeps its original principal and database identity; reconnect to pick up a
 replacement identity or a different database.
 
+## Container and sequence privileges
+
+New SQL connections require CONNECT on the selected database. Creating a
+temporary relation requires TEMP. Accessing a named persistent relation
+requires USAGE on its schema as well as the object privilege. The initial
+database grants PUBLIC the CONNECT and TEMP privileges and USAGE on the public
+schema. Starting the node again leaves revoked grants absent.
+
+**Before upgrading an existing store**, inspect the grants on the database
+and each schema. In particular, older stores may lack the PUBLIC grant on the
+public schema. Grant CONNECT, TEMP and schema USAGE to the intended roles.
+For example, to allow a reader to connect and resolve names in the public
+schema, an administrator can run the following SQL.
+
+```sql
+GRANT CONNECT ON DATABASE "default" TO reader;
+GRANT USAGE ON SCHEMA public TO reader;
+```
+
 ## SQL privilege delegation
 
 A role with `CREATEROLE` can create ordinary login and group roles. Only a

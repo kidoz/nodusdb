@@ -27,6 +27,12 @@ pub(crate) fn backend_pid(session_id: &str) -> i64 {
 impl MemExecutor {
     /// Creates the session's temporary schema when it has none yet.
     pub(crate) fn ensure_temp_schema(&self, ctx: &ExecutionContext) -> Result<()> {
+        let db = self.catalog_reader.get_database("default")?;
+        self.authorize(
+            ctx,
+            Action::Temporary,
+            ResourceRef::Database(ctx.database_id.unwrap_or(db.id)),
+        )?;
         let schema = crate::search_path::temp_schema_of(backend_pid(&ctx.session_id));
         self.temp_relations
             .lock()
@@ -36,7 +42,6 @@ impl MemExecutor {
         if self.catalog_reader.get_schema("default", &schema).is_ok() {
             return Ok(());
         }
-        let db = self.catalog_reader.get_database("default")?;
         self.catalog_writer
             .create_schema(nodus_catalog::CreateSchemaRequest {
                 id: nodus_catalog::SchemaId::new(),

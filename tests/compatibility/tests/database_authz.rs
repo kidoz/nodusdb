@@ -92,6 +92,15 @@ async fn database_scoped_credentials_and_grants_are_enforced() {
         .await
         .unwrap();
 
+    assert!(
+        connect(server.pgwire_addr.port(), "db1", "scoped", "scoped-secret")
+            .await
+            .is_err()
+    );
+    admin
+        .simple_query("GRANT CONNECT ON DATABASE db1 TO scoped")
+        .await
+        .unwrap();
     let scoped_client = connect(server.pgwire_addr.port(), "db1", "scoped", "scoped-secret")
         .await
         .unwrap();

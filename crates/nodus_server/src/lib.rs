@@ -431,15 +431,22 @@ fn bootstrap_catalog_commands(catalog: &dyn CatalogReader) -> Vec<nodus_raftstor
     };
 
     if catalog.get_schema("default", "public").is_err() {
+        let schema_id = nodus_catalog::SchemaId::new();
+        let fresh = !commands.is_empty();
         commands.push(nodus_raftstore::ShardCommand::CreateSchema(
             nodus_catalog::CreateSchemaRequest {
-                id: nodus_catalog::SchemaId::new(),
+                id: schema_id,
                 database_id: db_id,
                 name: "public".into(),
                 owner_role_id: None,
                 managed_access: false,
             },
         ));
+        if fresh {
+            let (role, grants) = nodus_catalog::initial_public_access(db_id, schema_id);
+            commands.push(nodus_raftstore::ShardCommand::CreateRole(role));
+            commands.extend(grants.map(nodus_raftstore::ShardCommand::GrantPrivilege));
+        }
     }
 
     commands
@@ -1241,42 +1248,6 @@ pub async fn run_server_full(
             Err(e) => anyhow::bail!("seed admin: {e}"),
         };
         tracing::debug!("Admin seeded");
-
-        // PostgreSQL's default ACL on a database: `PUBLIC` may connect and
-        // create temporary tables. Materialized here so `has_database_privilege`
-        // and `REVOKE ... FROM PUBLIC` behave as they do there.
-        if let Ok(database) = catalog.get_database("default") {
-            let public = match catalog.get_principal_by_name(nodus_catalog::PUBLIC_ROLE) {
-                Ok(public) => public,
-                Err(_) => catalog.create_role(CreateRoleRequest {
-                    id: nodus_catalog::PrincipalId(uuid::Uuid::new_v5(
-                        &uuid::Uuid::NAMESPACE_OID,
-                        b"nodus/bootstrap/public",
-                    )),
-                    name: nodus_catalog::PUBLIC_ROLE.to_string(),
-                    principal_type: nodus_catalog::PrincipalType::Public,
-                    database_id: None,
-                    attributes: Default::default(),
-                })?,
-            };
-            let resource = nodus_catalog::ResourceRef::Database(database.id);
-            let grants = catalog.get_grants_for_resource(resource.clone())?;
-            for privilege in ["CONNECT", "TEMP"] {
-                if !grants.iter().any(|grant| {
-                    grant.principal_id == public.id
-                        && grant.privilege.eq_ignore_ascii_case(privilege)
-                }) {
-                    catalog.grant_privilege(GrantPrivilegeRequest {
-                        id: nodus_catalog::GrantId::new(),
-                        principal_id: public.id,
-                        resource: resource.clone(),
-                        privilege: privilege.into(),
-                        grantable: false,
-                        grantor: None,
-                    })?;
-                }
-            }
-        }
 
         // Reopening an already seeded store must not rewrite the catalog over
         // committed or pending user DDL.
@@ -2761,7 +2732,15 @@ mod tests {
         let catalog = MemoryCatalog::new();
         let commands = bootstrap_catalog_commands(&catalog);
 
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 6);
+        assert!(
+            matches!(&commands[2], nodus_raftstore::ShardCommand::CreateRole(r) if r.principal_type == PrincipalType::Public)
+        );
+        for (command, privilege) in commands[3..].iter().zip(["CONNECT", "TEMP", "USAGE"]) {
+            assert!(
+                matches!(command, nodus_raftstore::ShardCommand::GrantPrivilege(g) if g.privilege == privilege)
+            );
+        }
         let db_id = match &commands[0] {
             nodus_raftstore::ShardCommand::CreateDatabase(req) => {
                 assert_eq!(req.name, "default");

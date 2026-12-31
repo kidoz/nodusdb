@@ -729,13 +729,18 @@ impl MemExecutor {
                 name: "default".into(),
                 owner_role_id: None,
             })?;
-            cat.create_schema(nodus_catalog::CreateSchemaRequest {
+            let schema = cat.create_schema(nodus_catalog::CreateSchemaRequest {
                 id: nodus_catalog::SchemaId::new(),
                 database_id: db.id,
                 name: "public".into(),
                 owner_role_id: None,
                 managed_access: false,
             })?;
+            let (role, grants) = nodus_catalog::initial_public_access(db.id, schema.id);
+            cat.create_role(role)?;
+            for grant in grants {
+                cat.grant_privilege(grant)?;
+            }
         }
 
         let txn = Arc::new(nodus_txn::MemTxnManager::new());
@@ -765,14 +770,20 @@ impl MemExecutor {
                 owner_role_id: None,
             })
             .unwrap();
-        cat.create_schema(nodus_catalog::CreateSchemaRequest {
-            id: nodus_catalog::SchemaId::new(),
-            database_id: db.id,
-            name: "public".into(),
-            owner_role_id: None,
-            managed_access: false,
-        })
-        .unwrap();
+        let schema = cat
+            .create_schema(nodus_catalog::CreateSchemaRequest {
+                id: nodus_catalog::SchemaId::new(),
+                database_id: db.id,
+                name: "public".into(),
+                owner_role_id: None,
+                managed_access: false,
+            })
+            .unwrap();
+        let (role, grants) = nodus_catalog::initial_public_access(db.id, schema.id);
+        cat.create_role(role).unwrap();
+        for grant in grants {
+            cat.grant_privilege(grant).unwrap();
+        }
 
         let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
         let txn = Arc::new(nodus_txn::MemTxnManager::new());
@@ -2170,6 +2181,18 @@ impl MemExecutor {
         action: Action,
         resource: ResourceRef,
     ) -> Result<()> {
+        if let ResourceRef::Table(id) = &resource {
+            let table = self.types_catalog.get_table_by_id(*id)?;
+            let schema = self.types_catalog.get_schema_by_id(table.schema_id)?;
+            if !crate::search_path::is_temp_schema(&schema.name) {
+                let container = ResourceRef::Schema(schema.id);
+                let check = self.authorization_request(ctx, Action::Usage, container.clone());
+                let decision = self.authz.authorize(check)?;
+                if !decision.allowed {
+                    return self.enforce_authorization(ctx, Action::Usage, container, decision);
+                }
+            }
+        }
         let request = self.authorization_request(ctx, action.clone(), resource.clone());
         let decision = self.authz.authorize(request)?;
         self.enforce_authorization(ctx, action, resource, decision)

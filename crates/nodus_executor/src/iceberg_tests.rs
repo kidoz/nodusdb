@@ -103,6 +103,7 @@ fn iceberg_registration_projection_types_authorization_and_read_only() {
             attributes: Default::default(),
         })
         .unwrap();
+    sql(&exec, &ctx, "GRANT USAGE ON SCHEMA public TO reader").unwrap();
     let user_ctx = ctx_for(user.id);
     assert!(
         sql(&exec, &user_ctx, "SELECT * FROM lake_events")

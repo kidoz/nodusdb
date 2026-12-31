@@ -404,8 +404,7 @@ impl PasswordAuthenticator {
     }
 
     /// Resolves a startup database and verifies that a database-scoped
-    /// principal is used only in that database. Global principals have no
-    /// database restriction.
+    /// principal is used only in that database. All logins require CONNECT.
     pub fn database_access(
         &self,
         principal_id: PrincipalId,
@@ -420,6 +419,19 @@ impl PasswordAuthenticator {
             .get_principal_by_id(principal_id)
             .map_err(|_| AuthError::InvalidCredentials(database.name.clone()))?;
         if principal.database_id.is_some_and(|id| id != database.id) {
+            return Err(AuthError::InvalidCredentials(database.name));
+        }
+        use nodus_authz::{Action, AuthzContext, AuthzEngine, AuthzRequest, DefaultAuthzEngine};
+        let decision = DefaultAuthzEngine::new(self.catalog.clone()).authorize(AuthzRequest {
+            principal_id,
+            active_roles: vec![],
+            action: Action::Connect,
+            resource: ResourceRef::Database(database.id),
+            context: AuthzContext {
+                database_id: Some(database.id),
+            },
+        });
+        if !decision.is_ok_and(|d| d.allowed) {
             return Err(AuthError::InvalidCredentials(database.name));
         }
         Ok(database.id)
