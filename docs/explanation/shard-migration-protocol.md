@@ -351,6 +351,13 @@ the new copy/cutover spine:
   journal bound resume so a coordinator restart continues from the last
   checkpoint instead of restarting the copy. GC is blocked below the protected
   timestamp for the duration (reader/backup retention coordination).
+  The driver reads up to 256 matching rows and one lookahead per checkpoint.
+  At finalized level 4 or higher, adjacent rows with one destination and
+  commit timestamp can share an intent batch up to 384 KiB of key and value
+  bytes. Each batch uses the first row's deterministic transaction ID. An
+  explicit write conflict falls back to the original per-row identities so
+  a resumed copy can finish older staged writes. Transport errors stop the
+  step without advancing the checkpoint.
 - **Validating**: destination and source key/version multisets are compared
   exactly (per-range counts and versioned digests); a mismatch cancels, never
   publishes.

@@ -45,7 +45,122 @@ pub struct ProductionBackendV3 {
     router: RaftRouter,
 }
 
+// Each destination transaction has exactly one MVCC commit timestamp.
+// Allow room for the JSON representation even for four-byte decimal octets.
+const COPY_PAYLOAD: usize = 384 * 1024;
+
+struct CopyChunk {
+    group: String,
+    version: u64,
+    bytes: usize,
+    rows: Vec<KvPair>,
+}
+
+fn push_copy_row(chunks: &mut Vec<CopyChunk>, group: String, row: KvPair, batching: bool) {
+    let bytes = row.key.len() + row.value.len();
+    if batching
+        && let Some(chunk) = chunks.last_mut()
+        && chunk.group == group
+        && chunk.version == row.version
+        && chunk.bytes + bytes <= COPY_PAYLOAD
+        && chunk.rows.len() < COPY_BATCH_ROWS
+    {
+        chunk.bytes += bytes;
+        chunk.rows.push(row);
+        return;
+    }
+    chunks.push(CopyChunk {
+        group,
+        version: row.version,
+        bytes,
+        rows: vec![row],
+    });
+}
+
+fn copy_id(operation: Uuid, key: &[u8]) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, &[operation.as_bytes(), key].concat())
+}
+
+// Joining a task only confirms that it ran. Propagate its application result
+// before freeing a concurrency slot or advancing the durable checkpoint.
+async fn finish_copy(copies: &mut tokio::task::JoinSet<Result<()>>) -> Result<()> {
+    copies
+        .join_next()
+        .await
+        .context("missing migration copy task")?
+        .context("migration copy task failed")?
+}
+
 impl ProductionBackendV3 {
+    async fn copy_chunk(&self, operation: Uuid, chunk: CopyChunk) -> Result<()> {
+        let CopyChunk {
+            group,
+            rows,
+            version,
+            ..
+        } = chunk;
+        if rows.len() > 1 {
+            // Keep the first key's legacy identity. A previous single-row
+            // driver can resume an interrupted batch at the same timestamp.
+            let txn_id = copy_id(operation, &rows[0].key);
+            let operations = rows
+                .iter()
+                .map(|row| migration::EpochIntentOperationV1::Put {
+                    key: row.key.to_vec(),
+                    value: row.value.to_vec(),
+                })
+                .collect();
+            let command = ShardCommand::EpochWriteBatchV1 {
+                epoch: 0,
+                txn_id,
+                operations,
+            };
+            let router = self.router.clone();
+            let destination = group.clone();
+            let vote =
+                tokio::task::spawn_blocking(move || router.submit_voting(&destination, command))
+                    .await??;
+            if vote.success {
+                return self.commit_copy(&group, txn_id, version).await;
+            }
+            // An earlier driver may have staged another key under its own
+            // per-row ID. Only a definitive write conflict permits fallback.
+            ensure!(
+                vote.error.as_deref() == Some("write conflict; retry transaction"),
+                "migration destination rejected copy: {:?}",
+                vote.error
+            );
+        }
+        for row in rows {
+            let txn_id = copy_id(operation, &row.key);
+            self.submit(
+                &group,
+                ShardCommand::EpochWriteV1 {
+                    epoch: 0,
+                    mutation: migration::EpochMutationV1::Put {
+                        txn_id,
+                        key: row.key.to_vec(),
+                        value: row.value.to_vec(),
+                    },
+                },
+            )
+            .await?;
+            self.commit_copy(&group, txn_id, version).await?;
+        }
+        Ok(())
+    }
+
+    async fn commit_copy(&self, group: &str, txn_id: Uuid, commit_ts: u64) -> Result<()> {
+        self.submit(
+            group,
+            ShardCommand::EpochWriteV1 {
+                epoch: 0,
+                mutation: migration::EpochMutationV1::Commit { txn_id, commit_ts },
+            },
+        )
+        .await
+    }
+
     pub fn new(manager: Arc<MultiRaftManager>, router: RaftRouter) -> Self {
         Self { manager, router }
     }
@@ -308,19 +423,15 @@ impl BackendV3 for ProductionBackendV3 {
         // The meta group is unnamespaced; data groups are namespaced views.
         // Either way only the table's row keys move — secondary-index entries
         // stay on meta permanently (routing never moves them).
-        let pairs: Vec<KvPair> = if source == META_SHARD {
-            self.manager
-                .base_kv()
-                .scan(range, ts)?
-                .collect::<Result<Vec<_>>>()?
+        let pairs = if source == META_SHARD {
+            self.manager.base_kv().scan(range, ts)?
         } else {
-            NamespacedKvEngine::new(self.manager.base_kv(), source)
-                .scan(range, ts)?
-                .collect::<Result<Vec<_>>>()?
+            NamespacedKvEngine::new(self.manager.base_kv(), source).scan(range, ts)?
         };
         let mut batch: Vec<KvPair> = Vec::new();
         let mut more = false;
         for row in pairs {
+            let row = row?;
             if !is_table_key(table, &row.key) {
                 continue;
             }
@@ -336,14 +447,9 @@ impl BackendV3 for ProductionBackendV3 {
             .as_ref()
             .ok_or_else(|| anyhow!("copy requires a destination map"))?;
         let checkpoint_cursor = batch.last().map(|row| row.key.to_vec()).unwrap_or(cursor);
-        let mut copies = tokio::task::JoinSet::<Result<()>>::new();
+        let mut chunks = Vec::new();
+        let batching = self.router.write_batch_enabled();
         for row in batch {
-            while copies.len() >= COPY_CONCURRENCY {
-                let _ = copies
-                    .join_next()
-                    .await
-                    .context("migration copy task failed")??;
-            }
             let shard = destination_map
                 .shards
                 .iter()
@@ -353,40 +459,22 @@ impl BackendV3 for ProductionBackendV3 {
                 })
                 .ok_or_else(|| anyhow!("destination map does not cover a copied key"))?;
             let group = v3::destination_group(shard.id);
-            if self.manager.get(&group).await.is_none() {
-                // A restarted (or newly elected) driver reloads the durable
-                // replica; formation itself is prepare_destination's job.
-                self.manager.get_or_create_data(&group).await?;
+            push_copy_row(&mut chunks, group, row, batching);
+        }
+        let mut copies = tokio::task::JoinSet::<Result<()>>::new();
+        for chunk in chunks {
+            while copies.len() >= COPY_CONCURRENCY {
+                finish_copy(&mut copies).await?;
+            }
+            if self.manager.get(&chunk.group).await.is_none() {
+                self.manager.get_or_create_data(&chunk.group).await?;
             }
             let backend = self.clone();
             let operation = record.plan.migration.operation_id;
-            copies.spawn(async move {
-                // Epoch discipline on the destination: fresh groups sit at epoch 0.
-                // The deterministic txn id makes a re-driven batch idempotent.
-                let txn_id = Uuid::new_v5(
-                    &Uuid::NAMESPACE_OID,
-                    &[operation.as_bytes(), row.key.as_ref()].concat(),
-                );
-                for mutation in [
-                    migration::EpochMutationV1::Put {
-                        txn_id,
-                        key: row.key.to_vec(),
-                        value: row.value.to_vec(),
-                    },
-                    migration::EpochMutationV1::Commit {
-                        txn_id,
-                        commit_ts: row.version,
-                    },
-                ] {
-                    backend
-                        .submit(&group, ShardCommand::EpochWriteV1 { epoch: 0, mutation })
-                        .await?;
-                }
-                Ok(())
-            });
+            copies.spawn(async move { backend.copy_chunk(operation, chunk).await });
         }
-        while let Some(result) = copies.join_next().await {
-            result??;
+        while !copies.is_empty() {
+            finish_copy(&mut copies).await?;
         }
         Ok(CheckpointV3 {
             cursor: checkpoint_cursor,
@@ -464,4 +552,40 @@ fn digest(entries: &[(Bytes, Bytes, u64)]) -> u64 {
         mix(value);
     }
     hash
+}
+
+#[test]
+fn copy_batches_require_compatible_readers_destination_timestamp_and_size() {
+    let row = |version, size| KvPair {
+        key: Bytes::from_static(b"k"),
+        value: Bytes::from(vec![0; size]),
+        version,
+    };
+    let mut chunks = Vec::new();
+    for (group, version, size) in [
+        ("a", 1, 1),
+        ("a", 1, 2),
+        ("a", 2, 3),
+        ("b", 2, 4),
+        ("b", 2, COPY_PAYLOAD),
+    ] {
+        push_copy_row(&mut chunks, group.into(), row(version, size), true);
+    }
+    assert_eq!(
+        chunks.iter().map(|c| c.rows.len()).collect::<Vec<_>>(),
+        [2, 1, 1, 1]
+    );
+    let mut legacy = Vec::new();
+    for _ in 0..2 {
+        push_copy_row(&mut legacy, "a".into(), row(1, 1), false);
+    }
+    assert_eq!(legacy.len(), 2);
+}
+
+#[tokio::test]
+async fn failed_copy_cannot_be_counted_as_a_successful_join() {
+    let mut copies = tokio::task::JoinSet::new();
+    copies.spawn(async { Err(anyhow!("destination rejected write")) });
+    let error = finish_copy(&mut copies).await.unwrap_err();
+    assert_eq!(error.to_string(), "destination rejected write");
 }
