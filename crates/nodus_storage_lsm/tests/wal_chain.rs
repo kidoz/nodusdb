@@ -43,7 +43,7 @@ fn seed(dir: &Path) -> (u64, u64) {
         .write_intent(spanning, Bytes::from("spanning"), Bytes::from("durable"))
         .unwrap();
     engine.flush().unwrap();
-    let middle = manifest(dir)["active_wal"].as_u64().unwrap();
+    let middle = manifest(dir)["active_wal"]["wal_v2"].as_u64().unwrap();
     put(&engine, "middle", "second", 20);
     engine.flush().unwrap();
     engine.commit(spanning, 30).unwrap();
@@ -53,7 +53,7 @@ fn seed(dir: &Path) -> (u64, u64) {
         .write_intent(aborted, Bytes::from("aborted"), Bytes::from("hidden"))
         .unwrap();
     engine.abort(aborted).unwrap();
-    let active = manifest(dir)["active_wal"].as_u64().unwrap();
+    let active = manifest(dir)["active_wal"]["wal_v2"].as_u64().unwrap();
     assert_eq!(manifest(dir)["min_replay_wal"], 0);
     (active, middle)
 }
@@ -90,7 +90,12 @@ fn rejected_without_changes(dir: &Path) -> String {
 fn rewrite(dir: &Path, id: u64, records: Vec<WalRecord>) {
     let path = dir.join(format!("{id}.log"));
     std::fs::write(&path, []).unwrap();
-    let wal = FileWalEngine::new(path).unwrap();
+    let generation =
+        serde_json::from_value(manifest(dir)["integrity"]["V2"]["generation"].clone()).unwrap();
+    let wal = FileWalEngine::new(path)
+        .unwrap()
+        .track_generation(id, generation)
+        .unwrap();
     for record in records {
         wal.append(record).unwrap();
     }
@@ -250,7 +255,9 @@ fn replay_floor_allows_reclaimed_predecessors_and_ignores_orphan_wals() {
         put(&engine, "flushed", "durable", 10);
         engine.flush().unwrap();
         put(&engine, "tail", "active", 20);
-        let active = manifest(dir.path())["active_wal"].as_u64().unwrap();
+        let active = manifest(dir.path())["active_wal"]["wal_v2"]
+            .as_u64()
+            .unwrap();
         assert_eq!(manifest(dir.path())["min_replay_wal"], active);
         if reclaim {
             assert!(engine.reclaim_archived_wal_segment(1).unwrap());
@@ -278,7 +285,7 @@ fn invalid_manifest_wal_ids_and_floor_fail_without_creating_files() {
         let dir = tempfile::tempdir().unwrap();
         seed(dir.path());
         let mut meta = manifest(dir.path());
-        meta["active_wal"] = active.into();
+        meta["active_wal"]["wal_v2"] = active.into();
         meta["min_replay_wal"] = floor.into();
         save_manifest(dir.path(), &meta);
         rejected_without_changes(dir.path());
@@ -318,7 +325,9 @@ fn restart_reserves_orphan_ids_without_reading_or_reusing_their_files() {
     assert_rows(&engine);
     put(&engine, "later", "fourth", 50);
     engine.flush().unwrap();
-    let next_active = manifest(dir.path())["active_wal"].as_u64().unwrap();
+    let next_active = manifest(dir.path())["active_wal"]["wal_v2"]
+        .as_u64()
+        .unwrap();
     assert!(next_active > active + 2);
     assert_eq!(
         std::fs::read(&partial).unwrap(),

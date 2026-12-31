@@ -169,6 +169,25 @@ fn point_and_scan_choose_latest_timestamp_across_layers() {
 }
 
 #[test]
+fn uncertain_manifest_sync_fences_writes_until_reopen() {
+    let dir = TempDir::new().unwrap();
+    let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    put(&db, b"k", b"v", 1);
+    db.fail_manifest_sync.store(true, Ordering::Relaxed);
+    assert!(db.flush().is_err());
+    let published: Manifest =
+        serde_json::from_slice(&std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap()).unwrap();
+    assert_ne!(published.active_wal.id(), 1);
+    assert!(dir.path().join("1.log").exists());
+    assert!(db.commit(TxnId::new(), 2).is_err());
+    assert!(db.flush().is_err());
+    assert!(db.get(b"k", 2).is_err());
+    drop(db);
+    let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    assert_eq!(db.get(b"k", 2).unwrap(), Some("v".into()));
+}
+
+#[test]
 fn compaction_retains_delete_over_older_memtable_row() {
     let dir = TempDir::new().unwrap();
     let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
@@ -183,4 +202,29 @@ fn compaction_retains_delete_over_older_memtable_row() {
     db.compact().unwrap();
     assert_eq!(db.get(b"row", 30).unwrap(), None);
     assert_eq!(db.latest_version(b"row").unwrap(), Some(20));
+}
+
+#[test]
+fn uncertain_compaction_sync_preserves_both_manifest_generations() {
+    let dir = TempDir::new().unwrap();
+    let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    for ts in [1, 2] {
+        put(&db, b"row", b"v", ts);
+        db.flush().unwrap();
+    }
+    let path = dir.path().join(MANIFEST_FILE);
+    let previous = std::fs::read(&path).unwrap();
+    db.fail_manifest_sync.store(true, Ordering::Relaxed);
+    assert!(db.compact().is_err());
+    assert!(db.flush().is_err());
+    drop(db);
+    let current = std::fs::read(&path).unwrap();
+    assert_ne!(current, previous);
+    for image in [current, previous] {
+        std::fs::write(&path, image).unwrap();
+        let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        for ts in [1, 2] {
+            assert_eq!(db.get(b"row", ts).unwrap(), Some("v".into()));
+        }
+    }
 }

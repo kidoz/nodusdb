@@ -18,6 +18,8 @@ pub(super) fn ensure_fresh_directory(dir: &Path) -> Result<()> {
             .is_some_and(|id| id.parse::<u64>().is_ok());
         ensure!(
             !(numeric_wal
+                || name.starts_with("WAL_TAIL_V1-")
+                || name.ends_with(".log.sync")
                 || name.ends_with(".sst")
                 || name.ends_with(".sst.tmp")
                 || matches!(
@@ -72,10 +74,11 @@ pub fn migrate_legacy_manifest(
         let name = entry.file_name();
         let name = name.to_string_lossy();
         ensure!(
-            !matches!(
-                name.as_ref(),
-                MANIFEST_FILE | "MANIFEST.tmp" | "SNAPSHOT_MANIFEST.tmp" | STAGING_MANIFEST
-            ),
+            !name.ends_with(".log.sync")
+                && !matches!(
+                    name.as_ref(),
+                    MANIFEST_FILE | "MANIFEST.tmp" | "SNAPSHOT_MANIFEST.tmp" | STAGING_MANIFEST
+                ),
             "refusing legacy migration with manifest/publication artifact {}",
             path.display()
         );
@@ -144,6 +147,7 @@ pub fn migrate_legacy_manifest(
                 record,
                 WalRecord::V1(
                     WalRecordV1::SegmentHeader { .. }
+                        | WalRecordV1::VerifiedCommitV2 { .. }
                         | WalRecordV1::CommitTxnBatchV1 { .. }
                         | WalRecordV1::ClearIntentV6 { .. }
                 )
@@ -153,8 +157,11 @@ pub fn migrate_legacy_manifest(
         );
     }
     let manifest = Manifest {
+        authority_digest: None,
+        integrity: None,
+        sync_marker: false,
         sstables: ids.into_iter().collect(),
-        active_wal,
+        active_wal: super::ActiveWal::Legacy(active_wal),
         min_replay_wal: 0,
     };
     publish_manifest(dir, &manifest)
@@ -207,7 +214,7 @@ mod tests {
             publish_manifest(
                 dir.path(),
                 &Manifest {
-                    active_wal: 1,
+                    active_wal: crate::ActiveWal::Legacy(1),
                     ..Default::default()
                 }
             )
@@ -255,7 +262,7 @@ mod tests {
             } else {
                 let bytes = std::fs::read(dir.path().join(MANIFEST_FILE)).unwrap();
                 let manifest: Manifest = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(manifest.active_wal, 1);
+                assert_eq!(manifest.active_wal.id(), 1);
                 assert!(manifest.sstables.is_empty());
             }
             crate::LsmKvEngine::with_wal(dir.path(), None).unwrap();

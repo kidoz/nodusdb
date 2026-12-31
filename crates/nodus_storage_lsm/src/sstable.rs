@@ -197,10 +197,13 @@ impl Sstable {
         }
         image.clear();
         std::fs::rename(&tmp_path, path)?;
-        if let Some(dir) = path.parent()
-            && let Ok(dir_file) = File::open(dir)
-        {
-            let _ = dir_file.sync_all();
+        if let Some(dir) = path.parent() {
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            File::open(dir)?.sync_all()?;
         }
 
         Ok(Self {

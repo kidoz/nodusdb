@@ -32,6 +32,7 @@ struct WalSyncState {
     synced_len: u64,
     written_len: u64,
     sync_count: usize,
+    fail_sync: bool,
 }
 
 /// A `WalEngine` wrapper that records the durable frontier on every `sync`.
@@ -50,6 +51,10 @@ impl WalEngine for SyncTrackingWal {
     }
 
     fn sync(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.state.lock().unwrap().fail_sync,
+            "injected WAL sync failure"
+        );
         self.inner.sync()?;
         let len = std::fs::metadata(&self.path)?.len();
         let mut state = self.state.lock().unwrap();
@@ -83,6 +88,7 @@ fn track_active_wal(engine: &LsmKvEngine) -> SyncTracker {
         synced_len: len,
         written_len: len,
         sync_count: 0,
+        fail_sync: false,
     }));
     *guard = Some(Arc::new(SyncTrackingWal {
         inner,
@@ -106,6 +112,37 @@ fn apply_power_cut(dir: &Path, wal_id: u64, image: &[u8], keep: usize, garbage: 
     crashed.extend(std::iter::repeat_n(0xA5u8, garbage));
     std::fs::write(&path, &crashed).unwrap();
     std::fs::File::open(&path).unwrap().sync_all().unwrap();
+}
+
+/// A short append is repairable. A torn sector that fills a complete
+/// header or payload with bad bytes must stop recovery without any edits.
+/// In that case also check the rows after restoring the known-good prefix.
+fn reopen_cut(
+    dir: &Path,
+    wal_id: u64,
+    image: &[u8],
+    synced: usize,
+    keep: usize,
+    garbage: usize,
+) -> LsmKvEngine {
+    apply_power_cut(dir, wal_id, image, keep, garbage);
+    match LsmKvEngine::with_wal(dir, None) {
+        Ok(db) => db,
+        Err(error) if garbage > 0 => {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("checksum mismatch")
+                    || message.contains("frame version regression"),
+                "{message}"
+            );
+            let mut expected = image[..keep].to_vec();
+            expected.extend(std::iter::repeat_n(0xA5, garbage));
+            assert_eq!(wal_image(dir, wal_id), expected);
+            apply_power_cut(dir, wal_id, image, synced, 0);
+            LsmKvEngine::with_wal(dir, None).unwrap()
+        }
+        Err(error) => panic!("clean cut at {keep} failed: {error:#}"),
+    }
 }
 
 fn wal_image(dir: &Path, wal_id: u64) -> Vec<u8> {
@@ -191,8 +228,7 @@ fn acknowledged_commits_survive_power_cut_at_every_byte_of_the_unsynced_tail() {
     // Torn-write variant: garbage residue past the cut point (a stride of
     // boundaries; every boundary is covered by the clean cuts above).
     for keep in (synced_len..written_len).step_by(9) {
-        apply_power_cut(dir.path(), wal_id, &image, keep, 13);
-        let recovered = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        let recovered = reopen_cut(dir.path(), wal_id, &image, synced_len, keep, 13);
         assert_eq!(
             recovered.get(b"k3", 100).unwrap(),
             Some(Bytes::from("c")),
@@ -215,8 +251,7 @@ fn unacknowledged_commit_is_never_partially_applied_after_power_cut() {
     put(&engine, "anchor", "s", 5);
 
     // A two-key transaction whose commit record reached the OS but whose fsync
-    // never completed when power failed — modelled by appending the `CommitTxn`
-    // record without a sync, exactly where `commit()` would have written it.
+    // never completed when power failed. Fail the real writer at sync.
     let victim = TxnId::new();
     engine
         .write_intent(victim, Bytes::from("ta"), Bytes::from("x"))
@@ -224,16 +259,8 @@ fn unacknowledged_commit_is_never_partially_applied_after_power_cut() {
     engine
         .write_intent(victim, Bytes::from("tb"), Bytes::from("y"))
         .unwrap();
-    {
-        let wal = engine.wal.read().unwrap();
-        wal.as_ref()
-            .unwrap()
-            .append(WalRecord::V1(WalRecordV1::CommitTxn {
-                txn_id: victim,
-                commit_ts: 20,
-            }))
-            .unwrap();
-    }
+    tracker.lock().unwrap().fail_sync = true;
+    assert!(engine.commit(victim, 20).is_err());
 
     let wal_id = engine.active_wal_id.load(Ordering::Relaxed);
     let image = wal_image(dir.path(), wal_id);
@@ -242,8 +269,7 @@ fn unacknowledged_commit_is_never_partially_applied_after_power_cut() {
     drop(engine);
 
     let check = |dir: &Path, keep: usize, garbage: usize| {
-        apply_power_cut(dir, wal_id, &image, keep, garbage);
-        let recovered = LsmKvEngine::with_wal(dir, None).unwrap();
+        let recovered = reopen_cut(dir, wal_id, &image, synced_len, keep, garbage);
         let a = recovered.get(b"ta", 100).unwrap().is_some();
         let b = recovered.get(b"tb", 100).unwrap().is_some();
         assert_eq!(
@@ -321,15 +347,12 @@ fn unacknowledged_commit_batch_is_never_partially_applied_after_power_cut() {
             )
             .unwrap();
     }
-    {
-        let wal = engine.wal.read().unwrap();
-        wal.as_ref()
-            .unwrap()
-            .append(WalRecord::V1(WalRecordV1::CommitTxnBatchV1 {
-                commits: vec![(first, 20), (second, 30)],
-            }))
-            .unwrap();
-    }
+    tracker.lock().unwrap().fail_sync = true;
+    assert!(
+        engine
+            .commit_batch(vec![(first, 20), (second, 30)])
+            .is_err()
+    );
 
     let wal_id = engine.active_wal_id.load(Ordering::Relaxed);
     let image = wal_image(dir.path(), wal_id);
@@ -338,8 +361,7 @@ fn unacknowledged_commit_batch_is_never_partially_applied_after_power_cut() {
     drop(engine);
 
     let check = |dir: &Path, keep: usize, garbage: usize| {
-        apply_power_cut(dir, wal_id, &image, keep, garbage);
-        let recovered = LsmKvEngine::with_wal(dir, None).unwrap();
+        let recovered = reopen_cut(dir, wal_id, &image, synced_len, keep, garbage);
         let visibility: Vec<bool> = [b"a1".as_slice(), b"a2", b"b1", b"b2"]
             .into_iter()
             .map(|key| recovered.get(key, 100).unwrap().is_some())
@@ -620,4 +642,156 @@ fn power_cut_around_checkpoint_publishes_old_or_new_snapshot() {
         recovered.get(b"local", 100).unwrap(),
         Some(Bytes::from("l"))
     );
+}
+
+#[test]
+fn outgoing_segment_is_synced_before_cross_segment_commit() {
+    for batch in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        put(&db, "prior", "kept", 1);
+        let old = track_active_wal(&db);
+        let cancelled = TxnId::new();
+        db.write_intent(cancelled, "cancelled".into(), "never".into())
+            .unwrap();
+        let txn = TxnId::new();
+        db.write_intent(txn, "before".into(), "one".into()).unwrap();
+        db.flush().unwrap();
+        let new_id = db.active_wal_id.load(Ordering::Relaxed);
+        let new = track_active_wal(&db);
+        db.abort(cancelled).unwrap();
+        db.write_intent(txn, "after".into(), "two".into()).unwrap();
+        if batch {
+            db.commit_batch(vec![(txn, 2)]).unwrap();
+        } else {
+            db.commit(txn, 2).unwrap();
+        }
+        drop(db);
+        for (id, tracker) in [(1, old), (new_id, new)] {
+            let (synced, _) = frontier(&tracker);
+            apply_power_cut(dir.path(), id, &wal_image(dir.path(), id), synced, 0);
+        }
+        let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        assert_eq!(db.get(b"cancelled", 2).unwrap(), None);
+        for (key, value) in [("before", "one"), ("after", "two"), ("prior", "kept")] {
+            assert_eq!(db.get(key.as_bytes(), 2).unwrap(), Some(value.into()));
+        }
+    }
+}
+
+#[test]
+fn outgoing_sync_failure_stops_rotation_and_later_commits() {
+    let dir = TempDir::new().unwrap();
+    let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    put(&db, "durable", "v", 1);
+    let tracker = track_active_wal(&db);
+    let txn = TxnId::new();
+    db.write_intent(txn, "pending".into(), "x".into()).unwrap();
+    tracker.lock().unwrap().fail_sync = true;
+    assert!(db.flush().is_err());
+    tracker.lock().unwrap().fail_sync = false;
+    assert!(db.commit(txn, 2).is_err());
+    assert!(db.flush().is_err());
+    drop(db);
+    let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    assert_eq!(db.active_wal_id.load(Ordering::Relaxed), 1);
+    assert_eq!(db.get(b"durable", 2).unwrap(), Some("v".into()));
+    assert_eq!(db.get(b"pending", 2).unwrap(), None);
+}
+
+#[test]
+fn queued_verified_commits_share_one_sync_and_one_failure_boundary() {
+    for fail in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(LsmKvEngine::with_wal(dir.path(), None).unwrap());
+        let tracker = track_active_wal(&db);
+        let mut txns = Vec::new();
+        for i in 1..=8 {
+            let t = TxnId::new();
+            db.write_intent(t, format!("k{i}").into(), "v".into())
+                .unwrap();
+            txns.push((t, i));
+        }
+        tracker.lock().unwrap().fail_sync = fail;
+        let guard = db.intent_mutation_lock.lock().unwrap();
+        let threads: Vec<_> = txns
+            .into_iter()
+            .map(|(t, i)| {
+                let db = db.clone();
+                std::thread::spawn(move || db.commit(t, i).is_ok())
+            })
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while db.commit_queue.lock().unwrap().len() != 8 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(guard);
+        for handle in threads {
+            assert_eq!(handle.join().unwrap(), !fail);
+        }
+        assert_eq!(tracker.lock().unwrap().sync_count, usize::from(!fail));
+        assert_eq!(db.get(b"k1", 1).is_err(), fail);
+        drop(db);
+        // An unacknowledged but complete frame can survive, atomically.
+        let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        for i in 1..=8 {
+            let k = format!("k{i}");
+            assert_eq!(db.get(k.as_bytes(), i - 1).unwrap(), None);
+            assert_eq!(db.get(k.as_bytes(), i).unwrap(), Some("v".into()));
+        }
+    }
+}
+
+#[test]
+fn verified_rotation_and_cleanup_interruptions_preserve_acked_rows() {
+    if let Some(dir) = std::env::var_os("NODUS_TEST_CHECKPOINT_DIR") {
+        // Create the database under a different name to avoid interrupting
+        // the first rotation, which leaves an intent spanning two segments.
+        let dir = PathBuf::from(dir);
+        let stage = dir.with_extension("stage");
+        let engine = LsmKvEngine::with_wal(&stage, None).unwrap();
+        put(&engine, "anchor", "ok", 1);
+        let tx = TxnId::new();
+        engine.write_intent(tx, "a".into(), "first".into()).unwrap();
+        engine.flush().unwrap();
+        engine
+            .write_intent(tx, "b".into(), "second".into())
+            .unwrap();
+        engine.commit(tx, 2).unwrap();
+        let cleanup = std::env::var("NODUS_TEST_CHECKPOINT_BOUNDARY")
+            .unwrap()
+            .contains("reclaim");
+        drop(engine);
+        std::fs::rename(stage, &dir).unwrap();
+        let db = LsmKvEngine::with_wal(&dir, None).unwrap();
+        db.flush().unwrap();
+        if cleanup {
+            assert!(db.reclaim_archived_wal_segment(1).unwrap());
+        }
+        panic!("checkpoint was not reached");
+    }
+    for point in [
+        "before-rotation-rename",
+        "after-rotation-rename",
+        "before-reclaim",
+        "after-reclaim",
+    ] {
+        let d = TempDir::new().unwrap();
+        let path = d.path().join("store");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "powercut_tests::verified_rotation_and_cleanup_interruptions_preserve_acked_rows",
+            ])
+            .env("NODUS_TEST_CHECKPOINT_DIR", &path)
+            .env("NODUS_TEST_CHECKPOINT_BOUNDARY", point)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        let db = LsmKvEngine::with_wal(path, None).unwrap();
+        for (k, v) in [("anchor", "ok"), ("a", "first"), ("b", "second")] {
+            assert_eq!(db.get(k.as_bytes(), 2).unwrap(), Some(v.into()));
+        }
+    }
 }

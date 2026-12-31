@@ -13,7 +13,8 @@ pub(super) fn next_file_id(dir: &Path, published_max: u64) -> Result<u64> {
         let name = entry?.file_name();
         let name = name.to_string_lossy();
         if let Some(id) = name
-            .strip_suffix(".sst.tmp")
+            .strip_suffix(".log.sync")
+            .or_else(|| name.strip_suffix(".sst.tmp"))
             .or_else(|| name.strip_suffix(".sst"))
             .or_else(|| name.strip_suffix(".log"))
             .and_then(|id| id.parse::<u64>().ok())
@@ -34,12 +35,23 @@ pub(super) fn scan_chain(
     active: u64,
     floor: u64,
     key: Option<[u8; 32]>,
+    sync_marker: bool,
+    integrity: Option<&super::Integrity>,
 ) -> Result<Vec<WalRecoveryScan>> {
     ensure!(
         active > 0 && floor <= active,
         "invalid WAL recovery bounds in {}: active {active}, replay floor {floor}",
         dir.join("MANIFEST").display()
     );
+    if let Some(super::Integrity::V2 { first, seals, .. }) = integrity {
+        ensure!(
+            sync_marker
+                && *first > 0
+                && *first <= active
+                && seals.keys().all(|id| (*first..active).contains(id)),
+            "invalid WAL integrity bounds"
+        );
+    }
     let mut scans = Vec::new();
     let mut visited = HashSet::new();
     let mut id = active;
@@ -89,6 +101,27 @@ pub(super) fn scan_chain(
                 "invalid predecessor {previous} in WAL {}: expected a positive id below {id}",
                 path.display()
             );
+        }
+        ensure!(
+            !scan.needs_repair() || sync_marker,
+            "ambiguous legacy WAL tail in {} without a published sync marker, preserve the files and restore a verified backup",
+            path.display()
+        );
+        if let Some(integrity) = integrity {
+            let super::Integrity::V2 { first, .. } = integrity;
+
+            if id >= *first {
+                let expected = if id == active {
+                    None
+                } else {
+                    integrity.expected(id)?
+                };
+                scan.verify_bound(id, integrity.generation(), expected)?;
+            } else {
+                scan.verify_synced_prefix(id, false)?;
+            }
+        } else {
+            scan.verify_synced_prefix(id, sync_marker)?;
         }
         scans.push(scan);
         if floor > 0 && id == floor {

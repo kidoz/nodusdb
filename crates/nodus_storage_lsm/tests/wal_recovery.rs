@@ -98,17 +98,24 @@ fn authentication_failure_in_predecessor_segment_rejects_startup_without_truncat
     {
         // Inject a complete CRC-valid frame that fails authentication only
         // after the active segment and the predecessor's valid prefix replay.
-        let other = FileWalEngine::with_encryption(&predecessor, Some([7; 32])).unwrap();
+        let other = FileWalEngine::with_encryption(&predecessor, Some([7; 32]))
+            .unwrap()
+            .track_generation(1, [0; 16])
+            .unwrap();
         other
             .append(WalRecord::V1(WalRecordV1::Checkpoint { ts: 20 }))
             .unwrap();
-        other.sync().unwrap();
+        // Sync the injected bytes without replacing the original seal.
+        std::fs::File::open(&predecessor)
+            .unwrap()
+            .sync_all()
+            .unwrap();
     }
     // A repairable active tail must stay intact when an older required
     // segment fails authentication later in the preflight walk.
     let meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("MANIFEST")).unwrap()).unwrap();
-    let active = meta["active_wal"].as_u64().unwrap();
+    let active = meta["active_wal"]["wal_v2"].as_u64().unwrap();
     let mut tail = std::fs::OpenOptions::new()
         .append(true)
         .open(dir.path().join(format!("{active}.log")))
@@ -137,4 +144,72 @@ fn authentication_failure_in_predecessor_segment_rejects_startup_without_truncat
         recovered.get(b"spanning", 15).unwrap(),
         Some(Bytes::from("durable"))
     );
+}
+
+#[test]
+fn synced_prefix_rejects_lost_or_corrupt_final_commits_and_missing_markers() {
+    for key in [None, Some([9; 32])] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = LsmKvEngine::with_wal(dir.path(), key).unwrap();
+        let path = dir.path().join("1.log");
+        let marker = path.with_extension("log.sync");
+        let txn = TxnId::new();
+        db.write_intent(txn, "row".into(), "acknowledged".into())
+            .unwrap();
+        let intent_end = std::fs::metadata(&path).unwrap().len() as usize;
+        db.commit(txn, 10).unwrap();
+        drop(db);
+        let original = std::fs::read(&path).unwrap();
+        let evidence = std::fs::read(&marker).unwrap();
+        let reject = || {
+            let before = directory_image(dir.path());
+            assert!(LsmKvEngine::with_wal(dir.path(), key).is_err());
+            assert_eq!(before, directory_image(dir.path()));
+        };
+        let mut damaged = original.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, damaged).unwrap();
+        reject();
+        for end in [0, intent_end, original.len() - 1] {
+            std::fs::write(&path, &original[..end]).unwrap();
+            reject();
+        }
+        std::fs::write(&path, &original).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        reject();
+        for offset in [4, 6, 14, evidence.len() - 1] {
+            let mut corrupted = evidence.clone();
+            corrupted[offset] ^= 1;
+            std::fs::write(&marker, corrupted).unwrap();
+            reject();
+        }
+        std::fs::write(&marker, &evidence).unwrap();
+        let db = LsmKvEngine::with_wal(dir.path(), key).unwrap();
+        assert_eq!(db.get(b"row", 10).unwrap(), Some("acknowledged".into()));
+    }
+}
+
+#[test]
+fn ambiguous_legacy_tail_is_preserved_until_a_clean_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("1.log");
+    let wal = FileWalEngine::new(&path).unwrap();
+    wal.append(WalRecord::V1(WalRecordV1::Checkpoint { ts: 1 }))
+        .unwrap();
+    wal.sync().unwrap();
+    drop(wal);
+    let complete = std::fs::read(&path).unwrap();
+    std::fs::write(
+        dir.path().join("MANIFEST"),
+        br#"{"active_wal":1,"sstables":[]}"#,
+    )
+    .unwrap();
+    std::fs::write(&path, &complete[..complete.len() - 1]).unwrap();
+    let before = directory_image(dir.path());
+    assert!(LsmKvEngine::with_wal(dir.path(), None).is_err());
+    assert_eq!(directory_image(dir.path()), before);
+    std::fs::write(&path, &complete).unwrap();
+    drop(LsmKvEngine::with_wal(dir.path(), None).unwrap());
+    assert!(path.with_extension("log.sync").exists());
+    assert_eq!(std::fs::read(path).unwrap(), complete);
 }

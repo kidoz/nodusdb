@@ -1,3 +1,8 @@
+mod frame_v2;
+pub use frame_v2::VerifiedCommit;
+mod synced_prefix;
+pub use synced_prefix::WalSeal;
+
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::Context;
@@ -6,7 +11,7 @@ use nodus_storage_api::{Timestamp, TxnId};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -40,6 +45,10 @@ pub enum WalRecordV1 {
     },
     CommitTxnBatchV1 {
         commits: Vec<(TxnId, Timestamp)>,
+    },
+    /// The commit proof covers the transaction's complete final write set.
+    VerifiedCommitV2 {
+        commits: Vec<VerifiedCommit>,
     },
     AbortTxn {
         txn_id: TxnId,
@@ -91,6 +100,7 @@ pub trait WalEngine: Send + Sync {
 }
 
 pub struct FileWalEngine {
+    tracker: Option<synced_prefix::Tracker>,
     file: Arc<Mutex<File>>,
     path: PathBuf,
     cipher: Option<Aes256Gcm>,
@@ -104,12 +114,21 @@ pub struct WalRecoveryScan {
     records: Vec<WalRecord>,
     valid_end: u64,
     file_len: u64,
+    has_v2: bool,
 }
 
 impl WalRecoveryScan {
+    pub fn has_v2(&self) -> bool {
+        self.has_v2
+    }
     /// Complete, authenticated and decoded records preceding any torn tail.
     pub fn records(&self) -> &[WalRecord] {
         &self.records
+    }
+
+    /// Verify the durable prefix before allowing any tail repair.
+    pub fn verify_synced_prefix(&self, segment: u64, required: bool) -> anyhow::Result<()> {
+        FileWalEngine::verify_synced_prefix(&self.path, segment, self.valid_end, required)
     }
 
     /// Whether incomplete or checksum-failing trailing bytes were found.
@@ -137,6 +156,12 @@ impl WalRecoveryScan {
         Ok(())
     }
 
+    /// Move records into an isolated recovery engine while retaining the
+    /// repair plan until all transaction proofs pass.
+    pub fn take_records(&mut self) -> Vec<WalRecord> {
+        std::mem::take(&mut self.records)
+    }
+
     /// Consumes the scan and returns its replayable records.
     pub fn into_records(self) -> Vec<WalRecord> {
         self.records
@@ -151,6 +176,43 @@ impl FileWalEngine {
     pub fn scan<P: AsRef<Path>>(path: P, key: Option<[u8; 32]>) -> anyhow::Result<WalRecoveryScan> {
         let cipher = key.map(|k| Aes256Gcm::new(&Key::<Aes256Gcm>::from(k)));
         read_records(path.as_ref(), cipher.as_ref())
+    }
+
+    /// Only read the immutable, synced first frame of a rotated segment.
+    /// Its active tail can change while the archiver walks the lineage.
+    pub fn segment_predecessor(
+        path: &Path,
+        key: Option<[u8; 32]>,
+        allow_legacy_root: bool,
+    ) -> anyhow::Result<Option<u64>> {
+        let file = File::open(path)?;
+        if allow_legacy_root && file.metadata()?.len() == 0 {
+            return Ok(None);
+        }
+        let mut reader = BufReader::new(file);
+        let n = read_u32_le(&mut reader)?;
+        let size = if n == frame_v2::MAGIC {
+            reader.rewind()?;
+            let mut h = [0; frame_v2::HEADER];
+            reader.read_exact(&mut h)?;
+            u64::from(frame_v2::parse(&h, None, 0)?.0) + frame_v2::HEADER as u64
+        } else {
+            u64::from(n) + 8
+        };
+        anyhow::ensure!(
+            size <= reader.get_ref().metadata()?.len(),
+            "incomplete WAL header at {}",
+            path.display()
+        );
+        reader.rewind()?;
+        let cipher = key.map(|k| Aes256Gcm::new(&Key::<Aes256Gcm>::from(k)));
+        let scan = scan_reader(path, reader, size, cipher.as_ref(), None)?;
+        let records = Self::require_complete(scan)?;
+        match records.first() {
+            Some(WalRecord::V1(WalRecordV1::SegmentHeader { predecessor })) => Ok(*predecessor),
+            _ if allow_legacy_root => Ok(None),
+            _ => anyhow::bail!("missing WAL segment header at {}", path.display()),
+        }
     }
 
     /// Reads a complete WAL without creating, repairing, or truncating it.
@@ -173,9 +235,10 @@ impl FileWalEngine {
         let cipher = key.map(|k| Aes256Gcm::new(&Key::<Aes256Gcm>::from(k)));
         Self::require_complete(scan_reader(
             Path::new(name),
-            bytes,
+            Cursor::new(bytes),
             bytes.len() as u64,
             cipher.as_ref(),
+            None,
         )?)
     }
 
@@ -219,6 +282,7 @@ impl FileWalEngine {
         let cipher = key.map(|k| Aes256Gcm::new(&Key::<Aes256Gcm>::from(k)));
 
         Ok(Self {
+            tracker: None,
             file: Arc::new(Mutex::new(file)),
             path: path.to_path_buf(),
             cipher,
@@ -231,32 +295,54 @@ impl FileWalEngine {
         // Assemble the original little-endian frame in one buffer. Even a small
         // legacy Raft write appends multiple WAL frames. Writing each header
         // field separately triples the number of file writes on that path.
-        const HEADER: usize = 8;
+        // Every persistent LSM writer has a generation and a physical position.
+        let v2 = self.tracker.is_some();
+        let header = if v2 { frame_v2::HEADER } else { 8 };
+        let version = if v2 { 2 } else { WAL_RECORD_VERSION };
+        validate_commit_version(&record, v2)?;
         let mut frame = Vec::with_capacity(256);
-        frame.extend_from_slice(&[0; HEADER]);
-        frame.extend_from_slice(&nodus_common::versioned::encode(WAL_RECORD_VERSION, &[]));
+        frame.extend_from_slice(&[0; frame_v2::HEADER][..header]);
+        frame.extend_from_slice(&nodus_common::versioned::encode(version, &[]));
         serde_json::to_writer(&mut frame, &record)?;
         if let Some(cipher) = &self.cipher {
             let mut nonce_bytes = [0u8; 12];
             rand::rng().fill_bytes(&mut nonce_bytes);
             let encrypted = cipher
-                .encrypt(&Nonce::from(nonce_bytes), &frame[HEADER..])
+                .encrypt(&Nonce::from(nonce_bytes), &frame[header..])
                 .map_err(|e| anyhow::anyhow!("encryption failed: {e}"))?;
-            frame.truncate(HEADER);
+            frame.truncate(header);
             frame.extend_from_slice(&nonce_bytes);
             frame.extend_from_slice(&encrypted);
         }
-        let length = u32::try_from(frame.len() - HEADER)?;
-        let checksum = crc32(&frame[HEADER..]);
-        frame[..4].copy_from_slice(&length.to_le_bytes());
-        frame[4..HEADER].copy_from_slice(&checksum.to_le_bytes());
+        let length = u32::try_from(frame.len() - header)?;
+        let checksum = crc32(&frame[header..]);
+        if v2 {
+            let tracker = self
+                .tracker
+                .as_ref()
+                .context("WAL v2 requires tracked segment")?;
+            let offset = tracker.offset();
+            frame[..header].copy_from_slice(&frame_v2::header(
+                length,
+                checksum,
+                tracker.segment,
+                offset,
+            )?);
+        } else {
+            anyhow::ensure!(length != frame_v2::MAGIC, "reserved WAL length");
+            frame[..4].copy_from_slice(&length.to_le_bytes());
+            frame[4..header].copy_from_slice(&checksum.to_le_bytes());
+        }
         file.write_all(&frame)?;
+        if let Some(tracker) = &self.tracker {
+            tracker.append(&frame);
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
-fn legacy_repair_checkpoint(path: &Path, boundary: &str) {
+fn publication_checkpoint(path: &Path, boundary: &str) {
     if std::env::var_os("NODUS_TEST_REPAIR_WAL").as_deref() == Some(path.as_os_str())
         && std::env::var("NODUS_TEST_REPAIR_BOUNDARY").as_deref() == Ok(boundary)
     {
@@ -293,7 +379,7 @@ impl WalEngine for FileWalEngine {
         for record in records {
             self.write_frame(stage.as_file_mut(), record)?;
             #[cfg(test)]
-            legacy_repair_checkpoint(&self.path, "staging");
+            publication_checkpoint(&self.path, "staging");
         }
         stage.as_file().sync_all()?;
         let append_handle = OpenOptions::new()
@@ -302,21 +388,33 @@ impl WalEngine for FileWalEngine {
             .open(stage.path())?;
         stage.persist(&self.path)?;
         #[cfg(test)]
-        legacy_repair_checkpoint(&self.path, "published");
+        publication_checkpoint(&self.path, "published");
         *active = append_handle;
         File::open(parent)?.sync_all()?;
-        Ok(())
+        self.publish_synced_prefix(&active)
     }
 
     fn sync(&self) -> anyhow::Result<()> {
         let file = self.file.lock().unwrap();
+        #[cfg(test)]
+        publication_checkpoint(&self.path, "before-sync");
         file.sync_data()?;
-        Ok(())
+        #[cfg(test)]
+        publication_checkpoint(&self.path, "after-sync");
+        self.publish_synced_prefix(&file)
     }
 
     fn recover(&self) -> anyhow::Result<Vec<WalRecord>> {
+        let _file = self.file.lock().unwrap();
         let scan = read_records(&self.path, self.cipher.as_ref())?;
+        if let Some(tracker) = &self.tracker {
+            scan.verify_bound(tracker.segment, tracker.generation, None)?;
+            scan.preserve_tail(tracker.segment)?;
+        }
         scan.repair_tail()?;
+        if let Some(tracker) = &self.tracker {
+            tracker.reset(&self.path, scan.valid_end)?;
+        }
         Ok(scan.into_records())
     }
 }
@@ -324,7 +422,13 @@ impl WalEngine for FileWalEngine {
 fn read_records(path: &Path, cipher: Option<&Aes256Gcm>) -> anyhow::Result<WalRecoveryScan> {
     let file = File::open(path).with_context(|| format!("reading WAL {}", path.display()))?;
     let file_len = file.metadata()?.len();
-    scan_reader(path, BufReader::new(file), file_len, cipher)
+    scan_reader(
+        path,
+        BufReader::new(file),
+        file_len,
+        cipher,
+        synced_prefix::marked_end(path)?,
+    )
 }
 
 fn read_u32_le(reader: &mut impl Read) -> std::io::Result<u32> {
@@ -333,17 +437,90 @@ fn read_u32_le(reader: &mut impl Read) -> std::io::Result<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
+/// Legacy lengths are outside the checksum. Never trust a damaged length
+/// to locate the next header. Search the proposed discard for independently
+/// checksummed frames, including encrypted ones (CRC covers stored bytes).
+/// Only run on the error path. Bound memory and checksum work and preserve
+/// ambiguous oversized suffixes for offline recovery.
+fn validate_discard(reader: &mut (impl Read + Seek), start: u64, size: u64) -> anyhow::Result<()> {
+    const MAX_REPAIR_BYTES: u64 = 16 * 1024 * 1024;
+    anyhow::ensure!(
+        size <= MAX_REPAIR_BYTES,
+        "ambiguous WAL tail exceeds automatic repair limit"
+    );
+    reader.seek(SeekFrom::Start(start))?;
+    let mut tail = vec![0; size as usize];
+    reader.read_exact(&mut tail)?;
+    let len = u32::from_le_bytes(tail[..4].try_into()?);
+    let crc = u32::from_le_bytes(tail[4..8].try_into()?);
+    let payload = &tail[8..];
+    // Even the last frame may be intact with a single damaged length bit.
+    for bit in 0..32 {
+        let corrected = (len ^ (1 << bit)) as usize;
+        if corrected != 0 && corrected <= payload.len() && crc32(&payload[..corrected]) == crc {
+            anyhow::bail!("damaged WAL frame length; refusing tail repair");
+        }
+    }
+    let mut budget = tail.len() * 32;
+    for (offset, header) in payload.windows(8).enumerate() {
+        let n = u32::from_le_bytes(header[..4].try_into()?) as usize;
+        if n == frame_v2::MAGIC as usize
+            && let Some(h) = payload[offset..].get(..frame_v2::HEADER)
+            && frame_v2::parse(h.try_into()?, None, start + 8 + offset as u64).is_ok()
+        {
+            anyhow::bail!("valid WAL v2 successor after damaged frame");
+        }
+        let remaining = &payload[offset + 8..];
+        if n == 0 || n > remaining.len() {
+            continue;
+        }
+        budget = budget
+            .checked_sub(n)
+            .context("ambiguous WAL tail exceeds checksum work limit")?;
+        if crc32(&remaining[..n]) == u32::from_le_bytes(header[4..].try_into()?) {
+            anyhow::bail!("valid successor after damaged WAL frame; refusing tail repair");
+        }
+    }
+    Ok(())
+}
+
+fn validate_commit_version(record: &WalRecord, v2: bool) -> anyhow::Result<()> {
+    match record {
+        WalRecord::V1(WalRecordV1::VerifiedCommitV2 { commits }) => {
+            anyhow::ensure!(v2 && !commits.is_empty(), "invalid WAL v2 commit");
+            let mut seen = std::collections::HashSet::new();
+            anyhow::ensure!(
+                commits.iter().all(|c| seen.insert(c.txn_id)),
+                "duplicate WAL v2 commit"
+            );
+        }
+        WalRecord::V1(WalRecordV1::CommitTxn { .. } | WalRecordV1::CommitTxnBatchV1 { .. })
+            if v2 =>
+        {
+            anyhow::bail!("missing WAL v2 intent proof")
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
 fn scan_reader(
     path: &Path,
-    mut reader: impl Read,
+    mut reader: impl Read + Seek,
     file_len: u64,
     cipher: Option<&Aes256Gcm>,
+    marked_end: Option<u64>,
 ) -> anyhow::Result<WalRecoveryScan> {
     let mut records = Vec::new();
     // Offset just past the last fully-valid record. Only a torn frame may
     // reach tail repair; complete-frame authentication/decode errors return
     // without altering the file (a wrong key is not crash residue).
     let mut valid_end: u64 = 0;
+    let mut has_v2 = false;
+    let mut segment = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse::<u64>().ok());
 
     while valid_end < file_len {
         let frame_error = |message: String| {
@@ -357,21 +534,44 @@ fn scan_reader(
         if file_len - valid_end < 8 {
             break;
         }
-        let len = read_u32_le(&mut reader)
-            .map_err(|e| frame_error(format!("failed to read frame length: {e}")))?;
-        let crc = read_u32_le(&mut reader)
-            .map_err(|e| frame_error(format!("failed to read frame checksum: {e}")))?;
-        if u64::from(len) > file_len - valid_end - 8 {
+        let first = read_u32_le(&mut reader)?;
+        let v2 = first == frame_v2::MAGIC;
+        let (len, crc, header) = if v2 {
+            if file_len - valid_end < frame_v2::HEADER as u64 {
+                break;
+            }
+            let mut h = [0; frame_v2::HEADER];
+            h[..4].copy_from_slice(&first.to_le_bytes());
+            reader.read_exact(&mut h[4..])?;
+            let (len, crc, id) =
+                frame_v2::parse(&h, segment, valid_end).map_err(|e| frame_error(e.to_string()))?;
+            segment = Some(id);
+            (len, crc, frame_v2::HEADER as u64)
+        } else {
+            (first, read_u32_le(&mut reader)?, 8)
+        };
+        if u64::from(len) > file_len - valid_end - header {
             break;
+        }
+        if has_v2 && !v2 {
+            return Err(frame_error("WAL frame version regression".into()));
+        }
+        if marked_end
+            .is_some_and(|end| valid_end < end && end < valid_end + header + u64::from(len))
+        {
+            return Err(frame_error("WAL sync marker splits a frame".into()));
         }
         let mut buf = vec![0u8; len as usize];
         reader
             .read_exact(&mut buf)
             .map_err(|e| frame_error(format!("failed to read frame payload: {e}")))?;
         if crc32(&buf) != crc {
+            if v2 {
+                return Err(frame_error("WAL v2 payload checksum mismatch".into()));
+            }
             // Torn-sector residue can extend past the last frame. A complete
             // successor frame, however, makes discarding this suffix unsafe.
-            let remaining = file_len - valid_end - 8 - u64::from(len);
+            let remaining = file_len - valid_end - header - u64::from(len);
             if remaining >= 8 {
                 let next = read_u32_le(&mut reader)?;
                 if u64::from(next) <= remaining - 8 {
@@ -406,24 +606,36 @@ fn scan_reader(
         // format rather than silently misreplaying it.
         use nodus_common::versioned::{Envelope, decode};
         let record = match decode(&data) {
-                Envelope::Versioned { version, payload } if version == WAL_RECORD_VERSION => {
+                Envelope::Versioned { version, payload } if version == (if v2 {2} else {WAL_RECORD_VERSION}) => {
                     serde_json::from_slice(payload).map_err(|error| {
                         frame_error(format!("failed to decode WAL record version {version}: {error}"))
                     })?
                 }
                 Envelope::Versioned { version, .. } => {
                     return Err(frame_error(format!(
-                        "unsupported WAL record version {version}; this binary supports {WAL_RECORD_VERSION}"
+                        "unsupported WAL record version {version}; expected version {} for this frame", if v2 {2} else {WAL_RECORD_VERSION}
                     )));
                 }
+                Envelope::Legacy(_) if v2=>return Err(frame_error("unversioned WAL v2 record".into())),
                 Envelope::Legacy(legacy) => serde_json::from_slice(legacy).map_err(|error| {
                     frame_error(format!(
                         "failed to decode legacy WAL record: {error}; check WAL encryption configuration and file integrity"
                     ))
                 })?,
             };
+        validate_commit_version(&record, v2)?;
+        has_v2 |= v2;
         records.push(record);
-        valid_end += 8 + u64::from(len);
+        valid_end += header + u64::from(len);
+    }
+
+    if file_len - valid_end >= 8 {
+        validate_discard(&mut reader, valid_end, file_len - valid_end).with_context(|| {
+            format!(
+                "WAL {} at byte offset {valid_end}: unsafe tail repair",
+                path.display()
+            )
+        })?;
     }
 
     // Scanning never repairs. Standalone recovery repairs this plan immediately;
@@ -433,6 +645,7 @@ fn scan_reader(
         records,
         valid_end,
         file_len,
+        has_v2,
     })
 }
 
@@ -896,6 +1109,38 @@ mod tests {
             drop(engine);
             let reopened = FileWalEngine::with_encryption(file.path(), key).unwrap();
             assert_eq!(checkpoint_ts(&reopened.recover().unwrap()), vec![1, 3]);
+        }
+    }
+
+    #[test]
+    fn damaged_lengths_never_discard_complete_frames() {
+        for key in [None, Some([42; 32])] {
+            let file = NamedTempFile::new().unwrap();
+            let wal = FileWalEngine::with_encryption(file.path(), key).unwrap();
+            wal.append(checkpoint(1)).unwrap();
+            let offset = file.as_file().metadata().unwrap().len() as usize;
+            wal.append(checkpoint(2)).unwrap();
+            wal.sync().unwrap();
+            let last = std::fs::read(file.path()).unwrap();
+            wal.append(checkpoint(3)).unwrap();
+            wal.sync().unwrap();
+            let all = std::fs::read(file.path()).unwrap();
+            for original in [&last, &all] {
+                for bit in 0..32 {
+                    let mut image = original.clone();
+                    image[offset + bit / 8] ^= 1 << (bit % 8);
+                    std::fs::write(file.path(), &image).unwrap();
+                    assert!(wal.recover().is_err(), "bit {bit}");
+                    assert_eq!(std::fs::read(file.path()).unwrap(), image);
+                }
+            }
+            // Multiple damaged bits defeat length correction but a later
+            // complete frame still rules out automatic tail truncation.
+            let mut image = all;
+            image[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            std::fs::write(file.path(), &image).unwrap();
+            assert!(wal.recover().is_err());
+            assert_eq!(std::fs::read(file.path()).unwrap(), image);
         }
     }
 

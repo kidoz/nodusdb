@@ -2,7 +2,7 @@
 mod tests;
 
 #[cfg(test)]
-fn crash_checkpoint(dir: &std::path::Path, boundary: &str) {
+pub(super) fn crash_checkpoint(dir: &std::path::Path, boundary: &str) {
     if std::env::var_os("NODUS_TEST_CHECKPOINT_DIR").as_deref() == Some(dir.as_os_str())
         && std::env::var("NODUS_TEST_CHECKPOINT_BOUNDARY").as_deref() == Ok(boundary)
     {
@@ -16,8 +16,8 @@ use nodus_storage_api::{SnapshotRow, SnapshotScope, snapshot::SNAPSHOT_MEMORY_LI
 impl LsmKvEngine {
     pub(super) fn snapshot_available(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.snapshot_failed.load(Ordering::Acquire),
-            "snapshot publication outcome uncertain; reopen storage before serving reads or writes"
+            !self.publication_failed.load(Ordering::Acquire),
+            "storage publication outcome uncertain; reopen storage before serving reads or writes"
         );
         Ok(())
     }
@@ -204,8 +204,8 @@ impl LsmKvEngine {
         };
         let sst_id = allocate()?;
         let wal_id = allocate()?;
-        // Existing SSTable and WAL formats: old readers can reopen either side
-        // of publication. Intents are checkpointed into a fresh WAL, never
+        // Keep the active reader requirement across replacement.
+        // Intents are checkpointed into a fresh WAL, never
         // stranded in immutable SSTables.
         let generation = nodus_storage_api::recovery::RecoveryGeneration::checkpoint_row(wal_id);
         merged.insert(
@@ -220,10 +220,11 @@ impl LsmKvEngine {
             !chain.versions.is_empty()
         });
         let sst = Sstable::build(dir.join(format!("{sst_id}.sst")), &committed)?;
-        let wal = Arc::new(FileWalEngine::create_new(
-            dir.join(format!("{wal_id}.log")),
-            self._wal_key,
-        )?);
+        let integrity = Integrity::new(wal_id);
+        let wal = Arc::new(
+            FileWalEngine::create_new(dir.join(format!("{wal_id}.log")), self._wal_key)?
+                .track_generation(wal_id, integrity.generation())?,
+        );
         // A replacement starts a new lineage: old WAL must not resurrect
         // replaced keys. PITR cannot silently bridge this checkpoint boundary.
         wal.append(WalRecord::V1(WalRecordV1::SegmentHeader {
@@ -253,30 +254,34 @@ impl LsmKvEngine {
         wal.sync()?;
         std::fs::File::open(dir)?.sync_all()?;
         let manifest = Manifest {
-            active_wal: wal_id,
+            authority_digest: None,
+            integrity: Some(integrity.clone()),
+            sync_marker: true,
+            active_wal: super::ActiveWal::V2 { wal_v2: wal_id },
             sstables: vec![sst_id],
             min_replay_wal: wal_id,
         };
         let tmp = dir.join("SNAPSHOT_MANIFEST.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&manifest)?)?;
+        std::fs::write(&tmp, manifest.encode()?)?;
         std::fs::File::open(&tmp)?.sync_all()?;
         // If rename/fsync has an uncertain result, no old in-memory view may be
         // served. Reopening consults the authoritative manifest.
         #[cfg(test)]
         crash_checkpoint(dir, "before-manifest");
-        self.snapshot_failed.store(true, Ordering::Release);
+        self.publication_failed.store(true, Ordering::Release);
         std::fs::rename(tmp, dir.join(MANIFEST_FILE))?;
         std::fs::File::open(dir)?.sync_all()?;
         #[cfg(test)]
         crash_checkpoint(dir, "after-manifest");
         *self.sstables.write().unwrap() = vec![sst];
+        *self.integrity.lock().unwrap() = integrity;
         *self.wal.write().unwrap() = Some(wal);
         *self.memtable.write().unwrap() = pending;
         *self.intents.write().unwrap() = live;
         self.active_wal_id.store(wal_id, Ordering::Relaxed);
         self.min_replay_wal.store(wal_id, Ordering::Relaxed);
         self.memtable_bytes.store(size, Ordering::Relaxed);
-        self.snapshot_failed.store(false, Ordering::Release);
+        self.publication_failed.store(false, Ordering::Release);
         if reclaim_files {
             self.delete_non_live_sstables(dir)?;
         }

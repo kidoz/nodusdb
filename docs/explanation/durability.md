@@ -16,12 +16,18 @@ Each key-value mutation is appended to the active WAL segment, and `COMMIT` or
 `ABORT` `fsync`s the segment before returning to the client. That ordering is
 the whole guarantee: the acknowledgement is never allowed to overtake the disk.
 
-Records are framed as `[len][crc32][payload]`. The CRC is what makes a crash
-mid-append survivable. On recovery, a torn or corrupt trailing record is
-detected and the log is truncated cleanly at that point, rather than treated as
-an error. The alternative — refusing to start because the last record is
-incomplete — would turn every unlucky crash into an outage, while gaining no
-safety: a record that was never fully written was never acknowledged either.
+The persistent engine automatically protects the length, segment, offset
+and payload of every new log record, including the first one on a fresh
+cluster. The on-disk version tells the reader how to check each frame.
+A commit proves the final writes for each transaction in its batch.
+Recovery verifies every proof before publishing the group.
+
+The [sync marker](../reference/durability-contract.md#durable-wal-boundary)
+binds the acknowledged prefix to the local generation and exact bytes.
+Rotation syncs the outgoing log and copies its final seal into the manifest
+with the successor. This protects commits whose intents span segments.
+Recovery preserves the original bytes before trimming an eligible active
+tail. Missing required evidence or damage to a sealed log stops recovery.
 
 ## SSTables and atomic publication
 
@@ -57,13 +63,12 @@ A `MANIFEST` file records the authoritative file set — the live SSTable ids an
 the active WAL segment — and is written atomically. A new SSTable becomes live
 only when the manifest names it.
 
-Committed keys stay in the memtable until the manifest publishes the new
-SSTable and WAL segment. If SSTable creation, WAL rotation, or manifest
-publication fails before that commit point, the keys remain readable and the
-flush can be retried. A failed manifest publication also rolls back the
-tentative SSTable and WAL from the live file set, so reads do not depend on
-unpublished orphan files. Only a successful publication removes the flushed
-keys and updates the memtable byte count.
+Committed keys stay in memory while the engine stages an SSTable and
+a successor WAL. It syncs the staged manifest and directory before rename
+and syncs the directory again after rename. Staging failures can be retried.
+A failed outgoing WAL sync or uncertain publication after rename stops
+the engine until reopen. Compaction keeps the old input files until the
+new manifest is durable, so either generation can be recovered.
 
 That single indirection is what makes flush and compaction crash-safe:
 
@@ -117,8 +122,8 @@ cannot assume a missing active log was empty. Headers and predecessor links must
 be consistent, and a positive replay floor must be reached exactly. Segments
 below that floor may already have been reclaimed.
 
-Once the whole chain validates, recovery can repair torn tails and replay
-records from oldest to newest. This keeps an intent written before rotation
+Recovery replays the validated chain privately from oldest to newest
+before it repairs a torn active tail. This keeps an intent written before rotation
 paired with its later commit, and prevents a missing older segment from causing
 changes to a newer log before startup fails. The catalog then loads its state
 from the store, like any other reader. Fresh directories initialize an empty

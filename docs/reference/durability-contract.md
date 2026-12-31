@@ -11,7 +11,7 @@ These hold when a persistent data directory is configured (`[storage] data_dir`)
 | Guarantee | Statement |
 | --- | --- |
 | Commit durability | A transaction whose `COMMIT` has been acknowledged to the client survives process crash and restart. Its writes reach the write-ahead log, and the log is `fsync`ed, before the acknowledgement is sent. |
-| Batch commit recovery | A persistent `CommitTxnBatchV1` is one atomic WAL record followed by one sync. Recovery either replays every transaction in that record or none of them; live publication begins only after the sync succeeds. |
+| Batch commit recovery | A persistent batch uses one atomic WAL record followed by one sync, with proofs for each transaction. Recovery either replays every transaction in that record or none of them; live publication begins only after the sync succeeds. |
 | Abort invisibility | An aborted or never-committed transaction is never visible, before or after a crash. Its intents are invisible to readers and discarded on abort. Batched put/delete intents remain invisible until their transaction commits. |
 | Uncertain ownership is protected | The intent janitor does not infer death from age, local-session absence, or an absent visible 2PC decision. It retains uncertain intents instead of automatically aborting a possibly live remote transaction. |
 | No torn reads after crash | Recovery never mistakes a torn or partial file for a complete one. A crash part-way through a flush, compaction, WAL append, or manifest write leaves the store recoverable to its last consistent state, with no acknowledged write lost. |
@@ -40,6 +40,11 @@ is what the commit-acknowledgement ordering rests on.
 
 | Scenario (crash residue) | Validated by |
 | --- | --- |
+| Intents spanning rotation survive single and batch commits. A failed outgoing sync stops further acknowledgements | `nodus_storage_lsm` tests `outgoing_segment_is_synced_before_cross_segment_commit` and `outgoing_sync_failure_stops_rotation_and_later_commits` |
+| Generation, exact seals, manifest integrity and commit proofs | `nodus_storage_lsm` integration suite `wal_integrity` and `nodus_storage_wal::synced_prefix::tests` |
+| One sync per queued group and restart across rotation and cleanup | `powercut_tests::queued_verified_commits_share_one_sync_and_one_failure_boundary` and `powercut_tests::verified_rotation_and_cleanup_interruptions_preserve_acked_rows` |
+| Synced data survives tail repair. Damaged lengths, lost synced bytes and ambiguous legacy tails stop recovery | `nodus_storage_wal` test `damaged_lengths_never_discard_complete_frames` and `wal_recovery` tests `synced_prefix_rejects_lost_or_corrupt_final_commits_and_missing_markers` and `ambiguous_legacy_tail_is_preserved_until_a_clean_upgrade` |
+| Uncertain publication requires reopening. Both generations remain available | `nodus_storage_lsm` tests `uncertain_manifest_sync_fences_writes_until_reopen` and `uncertain_compaction_sync_preserves_both_manifest_generations` |
 | Restart with a backward clock preserves votes, replaced log entries, applied state and purges | `nodus_raftstore` test `clock_regression_cannot_undo_votes_or_replacement_logs` |
 | Torn or partial trailing WAL record | `nodus_storage_lsm`: `torn_wal_tail_does_not_prevent_recovery` |
 | Torn WAL tail truncates at recovery, and commits acknowledged after that recovery survive the next power cut | `nodus_storage_wal`: `recover_truncates_a_torn_tail_so_later_appends_stay_replayable`; `nodus_storage_lsm`: `powercut_tests::torn_wal_tail_recovers_and_later_commits_survive_the_next_power_cut` |
@@ -103,14 +108,14 @@ single-participant commits for one group and epoch. The router uses a maximum of
 queue uses the legacy single-commit command. Cross-shard 2PC retains its existing
 protocol and is not grouped.
 
-On persistent LSM, the resulting `CommitTxnBatchV1` is appended as one WAL record
-and synced once before any of its transactions are published. The transactions
+On persistent LSM, one `CommitTxnBatchV1` record shares one WAL data sync
+and one marker publication across the batch before any transaction is visible. The transactions
 keep their own commit timestamps. PITR compares each timestamp independently
 with the restore target rather than applying or skipping the whole record as a
 unit. Unknown record versions and undecodable supported-version payloads in
 complete, valid WAL frames fail recovery; unknown or malformed persisted Raft
-log entries likewise fail store construction. This is distinct from a torn or
-partial trailing frame, which recovery truncates at the last valid boundary.
+log entries likewise fail store construction. Only eligible trailing damage
+beyond the synced boundary can be repaired automatically.
 
 WAL authentication failures and undecodable legacy records in complete,
 CRC-valid frames also fail recovery without truncating or skipping bytes. This
@@ -120,13 +125,75 @@ path and frame byte offset. Verify the configured key and file integrity before
 retrying; do not delete or truncate the log to bypass the error. After a failed
 key check, reopening with the original key can replay the intact records.
 
-This hardening changes no WAL bytes or record versions: supported versioned and
-legacy records retain their readers, including the previous AES-GCM codec.
-Recovery must run before concurrent appenders are admitted. Incomplete trailing
-headers or payloads still truncate to the last valid record, and the existing
-CRC-mismatch tail-repair policy remains unchanged. A CRC mismatch alone cannot
-distinguish a torn unsynced append from damage to previously synced bytes; this
-change does not add a durable synced-length watermark.
+### Durable WAL boundary
+
+The LSM records the durable prefix in `<id>.log.sync`. Each sync first
+flushes the log data, then syncs a staged marker, renames it into place and
+syncs the directory. Acknowledgement waits for all three syncs. An active
+write or publication failure fences the engine until reopen. A client
+interrupted during commit must treat the outcome as unknown.
+
+The NDBv version 2 marker carries a little-endian segment ID and byte length
+(two u64 values), a 16-byte local generation, a SHA-256 digest and a
+little-endian CRC32 of those 64 bytes. The digest covers the domain
+`NodusDB/WAL/v2`, generation, little-endian segment ID and exact stored
+bytes through a complete frame boundary. It advances incrementally on
+append and is reconstructed on open. The active log can have more bytes
+after that boundary. Recovery accepts complete valid unacknowledged writes.
+
+Rotation locks the outgoing WAL, syncs it and publishes its exact seal
+with the successor in the same manifest. A tracked predecessor must match
+both the marker and manifest, including the final size. Its digest covers
+the predecessor link in the segment header. The generation starts at
+creation, first validated open of an older store or snapshot replacement. The manifest digest
+covers the active WAL designation, replay floor, ordered SSTable IDs,
+marker policy and integrity record. The seal list grows with retained
+segments. Reclamation drops a seal from memory after deleting the log and
+the next manifest publication retires the entry on disk.
+
+Keep the manifest, SSTables, logs and companion markers together in a
+consistent physical copy. A new reader accepts historical clean manifests
+and version 1 length markers. It validates the chain before establishing
+a new generation at the current active log. Older predecessors retain
+legacy checks. Historical completeness, consistent rollback of a whole
+directory and deliberate rewriting of the files and digests require
+independent evidence. Start from a verified checkpoint and take a fresh
+full backup. Never fabricate a marker or edit the replay floor to bypass
+recovery.
+
+Persistent stores write protected WAL frames from their first append at
+every cluster level. No administrative action is required. The v2 tag
+identifies the on-disk encoding. The required `active_wal` manifest field
+uses `{"wal_v2": id}` so an older reader stops before attempting tail
+repair. Use the current binary for recovery and point-in-time restore.
+Opening an existing store publishes this format. Keep a separate verified
+copy if you need to run an older development binary.
+
+A v2 frame starts with 32 little-endian header bytes. The fields are a reserved u32 sentinel
+(`0xffffffff`), header CRC32 over bytes 8–31, payload length and CRC32
+(two u32 values), segment ID and starting byte offset (two u64 values).
+Recovery checks the header and the 512 MiB payload limit before allocating.
+A segment may transition from v1 to v2. Each v2 commit includes an intent
+count and SHA-256 digest per transaction over the transaction ID, commit
+timestamp and final key-ordered writes. Later writes replace earlier ones,
+a savepoint clear removes the key, and a deletion differs from an empty
+value. All members must verify before applying any member. Concurrent
+single commits may share a record and sync in groups of up to 32 without
+a batching timer. Direct batch commits retain their original grouping.
+
+Recovery validates the chain and replays into private state before
+altering the active log. A missing required marker, sealed damage, an
+invalid proof, a complete bad v2 frame, wrong key or ambiguous legacy
+tail stops startup. Only eligible active suffixes beyond the certified
+prefix can be trimmed. The bounded scan checks for damaged legacy lengths
+and later intact frames. The engine first saves and syncs the exact suffix
+in `WAL_TAIL_V1-<segment>-<offset>-<sha256>` in the data directory.
+Treat it as sensitive database content. Identical retries reuse the file.
+The limits are 16 MiB per suffix, 64 MiB total and 4,096 files. If evidence
+cannot be preserved, startup stops before truncation. Preserve the directory
+for investigation, move retained evidence to protected offline storage
+when needed and recover from a verified replica or backup if validation
+fails. Standalone untracked WALs lack independent sync evidence.
 
 `COPY FROM STDIN` accumulates all wire chunks and executes their rows in one
 executor batch. Outside an explicit transaction, that batch is one autocommit
@@ -216,19 +283,11 @@ to an existing file. Strict validation can reject malformed WALs that older
 binaries accepted; restore a verified copy/backup rather than editing headers
 or using legacy migration to bypass that error.
 
-Only after every required segment and link passes validation may recovery
-truncate incomplete or checksum-failing tails and replay records from oldest to
-newest. A later missing/undecodable/unauthentic segment therefore cannot cause
-an earlier tail to be changed. The scan's repair plan refuses changed file
-lengths and never creates files. Tail-repair I/O errors can still leave an
-uncertain repair outcome; repairs across multiple files are not transactional.
-Exclude all concurrent writers and filesystem changes throughout startup:
-the plan is not an inter-process lock or a check against same-length changes.
-
-This changes no WAL records, manifest fields, or format versions. The existing
-CRC tail policy remains unchanged. Without durable synced-length or format-mode
-metadata, arbitrary deletion at valid record boundaries (including loss of a
-header in an otherwise valid historical-looking root) cannot always be detected.
+Recovery validates every required segment, link and available sync marker
+before it repairs an eligible active tail. It rejects damaged sealed tails.
+The repair checks the scanned file length again and never creates missing
+segments. Exclude concurrent writers and filesystem changes throughout
+startup. See [Durable WAL boundary](#durable-wal-boundary).
 
 ## SSTable v2 version chains
 
@@ -466,5 +525,5 @@ prove power-loss durability. See the [protocol and compatibility limits](../expl
 | No general cross-version on-disk compatibility guarantee | Upgrading across hardening changes (WAL CRC frame, SSTable v2, catalog-in-KV) requires a clean restart except for explicitly verified maintenance/candidate pairs. The historical mixed-binary evidence in [the upgrade gate](../how-to/test-mixed-binary-upgrades.md), including the October 25, 2026 run at commit `c3f31f942b32afe22143d52e3e796728ba738df3`, qualifies only its recorded sources. That workload did not activate write batching and is not current-candidate evidence for `CommitTxnBatchV1` recovery or executable downgrade. |
 | Catalog persistence writes a full-state blob per DDL | Catalog writes are not incremental per entry. |
 | WAL retention has two boundaries | Local cleanup waits for both backup retention and the durable local replay floor; retained intents or restore points can delay reclamation. |
-| General runtime error injection is not wired into the storage engines | Power loss is simulated by cutting files back to their fsynced prefixes (`powercut_tests`, above), which proves the fsync discipline under a device that honors fsync. It does not prove real device behavior: volatile write caches, drives or filesystems that lie about fsync, and fsync error handling on subsequent writes are out of scope for in-process tests. The `FaultPoint`/`FaultAction` injector in `nodus_testkit` remains a registry without production call sites. |
+| General runtime error injection is not wired into the storage engines | Power loss is simulated by cutting files back to their fsynced prefixes (`powercut_tests`, above), which proves the fsync discipline under a device that honors fsync. It does not prove real device behavior: volatile write caches, drives or filesystems that lie about fsync, and physical media failures are out of scope for in-process tests. Targeted tests inject outgoing WAL and post-rename sync failures. The `FaultPoint`/`FaultAction` injector in `nodus_testkit` remains a registry without production call sites. |
 | Single-node scope | This contract covers local durability. Replication and cross-node durability are properties of the Raft layer, not of this contract. |

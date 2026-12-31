@@ -144,6 +144,17 @@ pub trait KvEngine: Send + Sync {
         Ok(())
     }
 
+    /// Local, sealed predecessors of the published active WAL, oldest first.
+    /// Engines without a file-backed WAL have nothing to archive.
+    fn sealed_wal_segments(&self) -> Result<Vec<u64>> {
+        Ok(Vec::new())
+    }
+
+    /// Verify the actual upload buffer against the published local seal.
+    fn verify_archive_segment(&self, _id: u64, _bytes: &[u8]) -> Result<()> {
+        anyhow::bail!("WAL archive verification unavailable")
+    }
+
     /// Removes an already-archived local WAL segment only when the durable
     /// checkpoint no longer needs it for crash recovery. The caller must first
     /// satisfy archive/backup retention policy. Unsupported engines retain it.

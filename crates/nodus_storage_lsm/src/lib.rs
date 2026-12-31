@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
+mod commit;
 mod legacy;
 mod recovery;
 pub use legacy::migrate_legacy_manifest;
@@ -15,7 +16,7 @@ use nodus_storage_api::{
     IntentOperation, IntentReplacement, KeyRange, KvEngine, KvPair, KvResult, KvVersion,
     PendingIntents, Timestamp, TxnId, wallclock_micros,
 };
-use nodus_storage_wal::{FileWalEngine, WalEngine, WalRecord, WalRecordV1};
+use nodus_storage_wal::{FileWalEngine, WalEngine, WalRecord, WalRecordV1, WalSeal};
 use serde::{Deserialize, Serialize};
 use sstable::Sstable;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -45,13 +46,81 @@ const DEFAULT_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024;
 const COMPACTION_TRIGGER: usize = 4;
 const MANIFEST_FILE: &str = "MANIFEST";
 
+/// A new generation starts at creation, upgrade or snapshot replacement.
+/// Segments predating first retain the legacy validation policy.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum Integrity {
+    V2 {
+        generation: [u8; 16],
+        first: u64,
+        seals: BTreeMap<u64, WalSeal>,
+    },
+}
+impl Integrity {
+    fn new(first: u64) -> Self {
+        Self::V2 {
+            generation: *uuid::Uuid::new_v4().as_bytes(),
+            first,
+            seals: BTreeMap::new(),
+        }
+    }
+    fn generation(&self) -> [u8; 16] {
+        let Self::V2 { generation, .. } = self;
+        *generation
+    }
+    fn expected(&self, id: u64) -> Result<Option<&WalSeal>> {
+        let Self::V2 {
+            first,
+            seals,
+            generation,
+        } = self;
+        if id < *first {
+            return Ok(None);
+        }
+        let seal = seals.get(&id).context("missing sealed WAL in MANIFEST")?;
+        anyhow::ensure!(
+            seal.segment == id && seal.generation == *generation,
+            "invalid WAL seal in MANIFEST"
+        );
+        Ok(Some(seal))
+    }
+}
+
+/// The protected WAL format changes a required field. A strict older reader
+/// must stop before it mistakes the first v2 header for a torn v1 append.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ActiveWal {
+    Legacy(u64),
+    V2 { wal_v2: u64 },
+}
+impl Default for ActiveWal {
+    fn default() -> Self {
+        Self::Legacy(0)
+    }
+}
+impl ActiveWal {
+    fn id(self) -> u64 {
+        match self {
+            Self::Legacy(id) | Self::V2 { wal_v2: id } => id,
+        }
+    }
+}
+
 /// The durable record of which files make up the store: the live SSTables and
 /// the active WAL segment. Recovery reads this instead of guessing from file
 /// names, which decouples SSTable ids from WAL ids and lets compaction rewrite
 /// the SSTable set atomically (swap the manifest, then delete the old files).
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Manifest {
-    active_wal: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority_digest: Option<[u8; 32]>,
+    #[serde(default)]
+    integrity: Option<Integrity>,
+    /// Require the published active segment’s durable boundary before repair.
+    #[serde(default)]
+    sync_marker: bool,
+    active_wal: ActiveWal,
     sstables: Vec<u64>,
     /// Oldest WAL segment id that crash recovery must replay. Recovery walks the
     /// `SegmentHeader.predecessor` lineage back from `active_wal` down to (and
@@ -65,9 +134,50 @@ struct Manifest {
     min_replay_wal: u64,
 }
 
+impl Manifest {
+    // Freeze the ordered v2 authority fields independently of the outer JSON
+    // object order. A valid but altered replay floor can hide required intents.
+    fn digest(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let authority = (
+            &self.active_wal,
+            self.min_replay_wal,
+            &self.sstables,
+            self.sync_marker,
+            &self.integrity,
+        );
+        Ok(Sha256::new()
+            .chain_update(b"NodusDB/manifest/v2")
+            .chain_update(serde_json::to_vec(&authority)?)
+            .finalize()
+            .into())
+    }
+    fn encode(mut self) -> Result<Vec<u8>> {
+        self.authority_digest = Some(self.digest()?);
+        Ok(serde_json::to_vec(&self)?)
+    }
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let m: Self = serde_json::from_slice(bytes)?;
+        if m.integrity.is_some()
+            || m.authority_digest.is_some()
+            || matches!(m.active_wal, ActiveWal::V2 { .. })
+        {
+            anyhow::ensure!(
+                m.integrity.is_some() && m.authority_digest == Some(m.digest()?),
+                "invalid WAL manifest authority digest"
+            );
+        }
+        Ok(m)
+    }
+}
+
 pub struct LsmKvEngine {
+    commit_queue: Mutex<Vec<commit::PendingCommit>>,
+    integrity: Mutex<Integrity>,
     snapshot_gate: RwLock<()>,
-    snapshot_failed: std::sync::atomic::AtomicBool,
+    publication_failed: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_manifest_sync: std::sync::atomic::AtomicBool,
     data_dir: Option<PathBuf>,
     memtable: RwLock<BTreeMap<Bytes, VersionChain>>,
     /// Transaction id → its outstanding intent keys, each stamped with its
@@ -248,8 +358,12 @@ impl Iterator for LazyMergeScan {
 impl LsmKvEngine {
     pub fn new() -> Self {
         Self {
+            commit_queue: Default::default(),
+            integrity: Mutex::new(Integrity::new(1)),
             snapshot_gate: RwLock::new(()),
-            snapshot_failed: std::sync::atomic::AtomicBool::new(false),
+            publication_failed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_manifest_sync: Default::default(),
             data_dir: None,
             memtable: RwLock::new(BTreeMap::new()),
             intents: RwLock::new(HashMap::new()),
@@ -339,7 +453,7 @@ impl LsmKvEngine {
                         manifest_path.display()
                     )
                 })?;
-                Some(serde_json::from_slice(&bytes).with_context(|| {
+                Some(Manifest::decode(&bytes).with_context(|| {
                     format!(
                         "failed to decode LSM manifest {}; restore a known-good manifest/backup before retrying",
                         manifest_path.display()
@@ -354,8 +468,13 @@ impl LsmKvEngine {
             }
         };
         let fresh = manifest.is_none();
+        let v2 = manifest
+            .as_ref()
+            .is_some_and(|m| matches!(m.active_wal, ActiveWal::V2 { .. }));
+        let prior = manifest.as_ref().and_then(|m| m.integrity.clone());
+        let sync_marker = manifest.as_ref().is_some_and(|m| m.sync_marker);
         let (mut sst_ids, active_wal_id, min_replay_wal): (Vec<u64>, u64, u64) = match manifest {
-            Some(m) => (m.sstables, m.active_wal, m.min_replay_wal),
+            Some(m) => (m.sstables, m.active_wal.id(), m.min_replay_wal),
             None => {
                 legacy::ensure_fresh_directory(path)?;
                 (Vec::new(), 1, 0)
@@ -378,37 +497,46 @@ impl LsmKvEngine {
         // Read and validate the complete required chain before opening append
         // handles or repairing a tail. A missing active segment is never a new
         // empty store when a published manifest already names it.
-        let scans = if fresh {
+        let mut scans = if fresh {
             Vec::new()
         } else {
-            recovery::scan_chain(path, active_wal_id, min_replay_wal, key)?
+            recovery::scan_chain(
+                path,
+                active_wal_id,
+                min_replay_wal,
+                key,
+                sync_marker,
+                prior.as_ref(),
+            )?
         };
 
-        let wal_path = path.join(format!("{active_wal_id}.log"));
-        let wal = Arc::new(
-            if fresh {
-                FileWalEngine::create_new(&wal_path, key)
-            } else {
-                FileWalEngine::open_existing(&wal_path, key)
-            }
-            .with_context(|| format!("opening active WAL {}", wal_path.display()))?,
+        anyhow::ensure!(
+            v2 || !scans.iter().any(|s| s.has_v2()),
+            "protected WAL frame without a matching manifest"
         );
-        let segments = scans
-            .into_iter()
-            .map(|scan| {
-                scan.repair_tail()?;
-                Ok(scan.into_records())
-            })
-            .collect::<Result<Vec<_>>>()?;
-
+        let upgrade = prior.is_none();
+        let integrity = prior.unwrap_or_else(|| Integrity::new(active_wal_id));
+        let wal_path = path.join(format!("{active_wal_id}.log"));
+        let wal = if fresh {
+            FileWalEngine::create_new(&wal_path, key)
+        } else {
+            FileWalEngine::open_existing(&wal_path, key)
+        }
+        .with_context(|| format!("opening active WAL {}", wal_path.display()))?;
+        let segments = scans.iter_mut().map(|scan| scan.take_records()).collect();
+        let generation = integrity.generation();
         let engine = Self {
+            commit_queue: Default::default(),
+            integrity: Mutex::new(integrity),
             snapshot_gate: RwLock::new(()),
-            snapshot_failed: std::sync::atomic::AtomicBool::new(false),
+            publication_failed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_manifest_sync: Default::default(),
             data_dir: Some(path.to_path_buf()),
             memtable: RwLock::new(BTreeMap::new()),
             intents: RwLock::new(HashMap::new()),
             sstables: RwLock::new(sstables),
-            wal: RwLock::new(Some(wal)),
+            wal: RwLock::new(None),
             active_wal_id: AtomicU64::new(active_wal_id),
             min_replay_wal: AtomicU64::new(min_replay_wal),
             next_file_id: AtomicU64::new(next),
@@ -426,7 +554,16 @@ impl LsmKvEngine {
             telemetry_observer: OnceLock::new(),
         };
 
-        engine.replay(segments);
+        engine.replay(segments)?;
+        if let Some(active) = scans.first() {
+            active.preserve_tail(active_wal_id)?;
+            active.repair_tail()?;
+        }
+        let wal = Arc::new(wal.track_generation(active_wal_id, generation)?);
+        if upgrade {
+            wal.sync()?;
+        }
+        *engine.wal.write().unwrap() = Some(wal);
         // Recompute the memtable size from what the WAL replay restored, and make
         // sure a manifest exists (writes the initial one for fresh dirs).
         let restored = engine
@@ -437,7 +574,7 @@ impl LsmKvEngine {
             .map(|(k, c)| chain_bytes(k, c))
             .sum();
         engine.set_memtable_bytes(restored);
-        engine.save_manifest()?;
+        engine.save_manifest(false)?;
         Ok(engine)
     }
 
@@ -484,7 +621,7 @@ impl LsmKvEngine {
     }
 
     /// Atomically persists the current file set (live SSTables + active WAL).
-    fn save_manifest(&self) -> Result<()> {
+    fn save_manifest(&self, _rotating: bool) -> Result<()> {
         let Some(manifest_path) = self.manifest_path() else {
             return Ok(());
         };
@@ -496,28 +633,68 @@ impl LsmKvEngine {
             .filter_map(|s| s.path.file_stem()?.to_str()?.parse::<u64>().ok())
             .collect();
         let manifest = Manifest {
-            active_wal: self.active_wal_id.load(Ordering::Relaxed),
+            authority_digest: None,
+            integrity: Some(self.integrity.lock().unwrap().clone()),
+            sync_marker: true,
+            active_wal: ActiveWal::V2 {
+                wal_v2: self.active_wal_id.load(Ordering::Relaxed),
+            },
             sstables,
             min_replay_wal: self.min_replay_wal.load(Ordering::Relaxed),
         };
-        let bytes = serde_json::to_vec(&manifest)?;
+        let bytes = manifest.encode()?;
         let tmp = manifest_path.with_extension("tmp");
         std::fs::write(&tmp, &bytes)?;
-        if let Ok(f) = std::fs::File::open(&tmp) {
-            let _ = f.sync_all();
+        std::fs::File::open(&tmp)?
+            .sync_all()
+            .context("syncing staged MANIFEST")?;
+        let dir = std::fs::File::open(
+            manifest_path
+                .parent()
+                .context("missing manifest directory")?,
+        )?;
+        // Make newly created segment names durable before the manifest can name them.
+        dir.sync_all()
+            .context("syncing storage directory before MANIFEST rename")?;
+        #[cfg(test)]
+        if _rotating {
+            snapshot::crash_checkpoint(self.data_dir.as_deref().unwrap(), "before-rotation-rename");
         }
         std::fs::rename(&tmp, &manifest_path)?;
-        if let Some(dir) = manifest_path.parent()
-            && let Ok(f) = std::fs::File::open(dir)
-        {
-            let _ = f.sync_all();
+        #[cfg(test)]
+        if _rotating {
+            snapshot::crash_checkpoint(self.data_dir.as_deref().unwrap(), "after-rotation-rename");
+        }
+        // After rename we cannot safely resume writes to either generation
+        // until the new directory entry is known durable.
+        let result = dir.sync_all();
+        #[cfg(test)]
+        let result = if self.fail_manifest_sync.load(Ordering::Relaxed) {
+            Err(std::io::Error::other("injected directory sync failure"))
+        } else {
+            result
+        };
+        result
+            .inspect_err(|_| self.publication_failed.store(true, Ordering::Release))
+            .context("syncing published MANIFEST")?;
+        Ok(())
+    }
+
+    // Recheck after acquiring the WAL lock. A writer may have been queued
+    // behind a rotation whose durability became uncertain.
+    fn mutate_wal(&self, write: impl FnOnce(&dyn WalEngine) -> Result<()>) -> Result<()> {
+        let guard = self.wal.read().unwrap();
+        self.snapshot_available()?;
+        if let Some(wal) = guard.as_deref() {
+            write(wal).inspect_err(|_| self.publication_failed.store(true, Ordering::Release))?;
         }
         Ok(())
     }
 
     /// Publishes committed keys as an SSTable and rotates the WAL. Keys remain
     /// in the memtable until the manifest names both files, so a publication
-    /// error preserves live reads and can be retried without losing commits.
+    /// failure before rename can be retried. Outgoing WAL sync failures and
+    /// uncertain publication after rename require reopening the engine.
     pub fn flush(&self) -> Result<()> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         self.snapshot_available()?;
@@ -546,6 +723,7 @@ impl LsmKvEngine {
         {
             // Serialize against compaction; both rewrite the SSTable set + manifest.
             let _guard = self.flush_compact_lock.lock().unwrap();
+            self.snapshot_available()?;
             let mut mem_guard = self.memtable.write().unwrap();
             if mem_guard.is_empty() {
                 return Ok(());
@@ -592,9 +770,9 @@ impl LsmKvEngine {
             let wal_id = self.allocate_file_id()?;
             let wal_path = dir.join(format!("{wal_id}.log"));
             let new_wal = Arc::new(
-                FileWalEngine::create_new(&wal_path, self._wal_key).with_context(|| {
-                    format!("failed to create flush WAL {}", wal_path.display())
-                })?,
+                FileWalEngine::create_new(&wal_path, self._wal_key)
+                    .with_context(|| format!("failed to create flush WAL {}", wal_path.display()))?
+                    .track_generation(wal_id, self.integrity.lock().unwrap().generation())?,
             );
             // Record this segment's lineage as its first record so PITR can
             // verify an unbroken archived chain despite sparse segment ids, and
@@ -619,6 +797,27 @@ impl LsmKvEngine {
             // release `wal.read` before taking the memtable lock, so holding
             // `mem_guard` + `wal` write here creates no lock cycle.
             let mut wal_guard = self.wal.write().unwrap();
+            self.snapshot_available()?;
+            // A commit in the successor only syncs that file. Seal all earlier
+            // intents here, including appenders still waiting for mem_guard.
+            if let Some(previous) = wal_guard.as_ref() {
+                previous
+                    .sync()
+                    .inspect_err(|_| self.publication_failed.store(true, Ordering::Release))
+                    .context("syncing outgoing WAL before rotation")?;
+            }
+            let seal = WalSeal::read(&dir.join(format!("{predecessor}.log")), predecessor)?;
+            {
+                let mut integrity = self.integrity.lock().unwrap();
+                let Integrity::V2 {
+                    generation, seals, ..
+                } = &mut *integrity;
+                anyhow::ensure!(
+                    seal.generation == *generation,
+                    "outgoing WAL generation mismatch"
+                );
+                seals.insert(predecessor, seal);
+            }
             let previous_wal = (*wal_guard).replace(new_wal);
             self.active_wal_id.store(wal_id, Ordering::Relaxed);
             let added_sstable = new_sst.is_some();
@@ -646,13 +845,12 @@ impl LsmKvEngine {
                 self.min_replay_wal.store(wal_id, Ordering::Relaxed);
             }
             self.pause_before_manifest_save();
-            if let Err(error) = self.save_manifest() {
-                // Publication failed: the manifest on disk still names the old
-                // segment. Roll the in-memory rotation back so future appends
-                // keep landing in the published segment recovery will replay,
-                // instead of an orphan the manifest never names. Remove the
-                // tentative SSTable from the serving set too: its rows are
-                // still in memory, so reads must not depend on an orphan file.
+            if let Err(error) = self.save_manifest(true) {
+                // Roll back the staging state. Only pre-rename errors allow
+                // reuse. A failed directory sync keeps the engine fenced and
+                // both generations on disk until authoritative recovery.
+                let Integrity::V2 { seals, .. } = &mut *self.integrity.lock().unwrap();
+                seals.remove(&predecessor);
                 *wal_guard = previous_wal;
                 self.active_wal_id.store(predecessor, Ordering::Relaxed);
                 self.min_replay_wal.store(previous_floor, Ordering::Relaxed);
@@ -714,6 +912,7 @@ impl LsmKvEngine {
             None => return Ok(()),
         };
         let _guard = self.flush_compact_lock.lock().unwrap();
+        self.snapshot_available()?;
 
         // Snapshot the current SSTable paths. `flush_compact_lock` ensures the set
         // does not change underneath us, so replacing it wholesale below is safe.
@@ -772,9 +971,15 @@ impl LsmKvEngine {
 
         // Atomic swap: install the single compacted SSTable, persist the manifest
         // (commit point), then delete the now-orphaned old files.
-        *self.sstables.write().unwrap() = vec![new_sst];
+        let _wal = self.wal.write().unwrap();
+        self.snapshot_available()?;
+        let previous = std::mem::replace(&mut *self.sstables.write().unwrap(), vec![new_sst]);
+        if let Err(error) = self.save_manifest(false) {
+            *self.sstables.write().unwrap() = previous;
+            return Err(error.context("publishing compaction manifest"));
+        }
+        drop(_wal);
         self.emit_sstable_count(1);
-        self.save_manifest()?;
         for path in old_paths {
             let _ = std::fs::remove_file(path);
         }
@@ -968,7 +1173,7 @@ impl LsmKvEngine {
             }
             Some(undo)
         };
-        if let Some(wal) = self.wal.read().unwrap().as_ref() {
+        self.mutate_wal(|wal| {
             if let Some(records) = undo {
                 wal.append_legacy_repair(records)?;
             } else {
@@ -978,7 +1183,8 @@ impl LsmKvEngine {
                 }))?;
                 wal.sync()?;
             }
-        }
+            Ok(())
+        })?;
         Self::forget_intent(
             &mut self.memtable.write().unwrap(),
             &mut self.intents.write().unwrap(),
@@ -988,7 +1194,7 @@ impl LsmKvEngine {
         Ok(())
     }
 
-    fn replay(&self, segments: Vec<Vec<WalRecord>>) {
+    fn replay(&self, segments: Vec<Vec<WalRecord>>) -> Result<()> {
         {
             let mut mem_guard = self.memtable.write().unwrap();
             let mut int_guard = self.intents.write().unwrap();
@@ -1032,6 +1238,30 @@ impl LsmKvEngine {
                         WalRecordV1::ClearIntentV6 { txn_id, key } => {
                             Self::forget_intent(&mut mem_guard, &mut int_guard, txn_id, &key);
                         }
+                        WalRecordV1::VerifiedCommitV2 { commits } => {
+                            for expected in &commits {
+                                let actual = commit::proof(
+                                    &mem_guard,
+                                    &int_guard,
+                                    expected.txn_id,
+                                    expected.commit_ts,
+                                )?;
+                                anyhow::ensure!(
+                                    &actual == expected,
+                                    "WAL transaction intent proof mismatch for {:?}",
+                                    expected.txn_id
+                                );
+                            }
+                            for c in commits {
+                                if let Some(keys) = int_guard.remove(&c.txn_id) {
+                                    for (key, _) in keys {
+                                        if let Some(chain) = mem_guard.get_mut(&key) {
+                                            let _ = chain.commit(c.txn_id, c.commit_ts);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         WalRecordV1::CommitTxn { txn_id, commit_ts } => {
                             if let Some(keys) = int_guard.remove(&txn_id) {
                                 for (key, _) in keys {
@@ -1066,6 +1296,7 @@ impl LsmKvEngine {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -1076,21 +1307,120 @@ impl Default for LsmKvEngine {
 }
 
 impl KvEngine for LsmKvEngine {
+    fn sealed_wal_segments(&self) -> Result<Vec<u64>> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        let _checkpoint = self.flush_compact_lock.lock().unwrap();
+        self.snapshot_available()?;
+        let Some(dir) = self.data_dir.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let manifest = Manifest::decode(&std::fs::read(dir.join(MANIFEST_FILE))?)?;
+        let mut id = manifest.active_wal.id();
+        anyhow::ensure!(
+            id == self.active_wal_id.load(Ordering::Relaxed) && id > 0,
+            "active WAL differs from published manifest"
+        );
+        let floor = manifest.min_replay_wal;
+        anyhow::ensure!(floor <= id, "invalid WAL replay floor {floor}");
+        let mut sealed = Vec::new();
+        // Segment one is the original headerless root. A replacement checkpoint
+        // has an explicit root header and must never link to an older generation.
+        while id != 1 {
+            let path = dir.join(format!("{id}.log"));
+            let Some(previous) =
+                FileWalEngine::segment_predecessor(&path, self._wal_key, floor == 0 || id < floor)?
+            else {
+                anyhow::ensure!(
+                    floor == 0 || id <= floor,
+                    "WAL chain ends before replay floor {floor}"
+                );
+                break;
+            };
+            anyhow::ensure!(
+                previous > 0 && previous < id,
+                "invalid WAL predecessor {previous} for segment {id}"
+            );
+            anyhow::ensure!(
+                id <= floor || previous >= floor,
+                "WAL chain skips replay floor {floor}"
+            );
+            if !dir.join(format!("{previous}.log")).try_exists()? {
+                // Already archived and reclaimed segments can terminate the
+                // local prefix only below the crash-recovery floor.
+                anyhow::ensure!(
+                    previous < manifest.min_replay_wal,
+                    "missing required predecessor {previous} of WAL {id}"
+                );
+                break;
+            }
+            sealed.push(previous);
+            id = previous;
+        }
+        sealed.reverse();
+        Ok(sealed)
+    }
+
+    fn verify_archive_segment(&self, id: u64, bytes: &[u8]) -> Result<()> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        let _checkpoint = self.flush_compact_lock.lock().unwrap();
+        self.snapshot_available()?;
+        let dir = self.data_dir.as_ref().context("missing WAL directory")?;
+        let manifest = Manifest::decode(&std::fs::read(dir.join(MANIFEST_FILE))?)?;
+        let path = dir.join(format!("{id}.log"));
+        let integrity = manifest
+            .integrity
+            .context("missing WAL integrity metadata")?;
+        anyhow::ensure!(
+            manifest.sync_marker
+                && id < manifest.active_wal.id()
+                && manifest.active_wal.id() == self.active_wal_id.load(Ordering::Relaxed)
+                && integrity.generation() == self.integrity.lock().unwrap().generation(),
+            "WAL generation changed during archival"
+        );
+        anyhow::ensure!(
+            integrity.expected(id)? == self.integrity.lock().unwrap().expected(id)?,
+            "published WAL seal differs from live state"
+        );
+        if let Some(seal) = integrity.expected(id)? {
+            seal.verify_archive(&path, bytes)?;
+        } else {
+            FileWalEngine::verify_synced_prefix(&path, id, bytes.len() as u64, false)?;
+        }
+        Ok(())
+    }
+
     fn reclaim_archived_wal_segment(&self, segment_id: u64) -> Result<bool> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         self.snapshot_available()?;
         let _checkpoint = self.flush_compact_lock.lock().unwrap();
+        self.snapshot_available()?;
         let Some(dir) = &self.data_dir else {
             return Ok(false);
         };
         // Consult the published manifest, not in-memory counters: a failed
         // manifest publication may have already advanced those counters.
-        let manifest: Manifest = serde_json::from_slice(&std::fs::read(dir.join(MANIFEST_FILE))?)?;
-        if segment_id >= manifest.min_replay_wal || segment_id == manifest.active_wal {
+        let manifest = Manifest::decode(&std::fs::read(dir.join(MANIFEST_FILE))?)?;
+        if segment_id >= manifest.min_replay_wal || segment_id == manifest.active_wal.id() {
             return Ok(false);
         }
+        #[cfg(test)]
+        snapshot::crash_checkpoint(dir, "before-reclaim");
         match std::fs::remove_file(dir.join(format!("{segment_id}.log"))) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                #[cfg(test)]
+                snapshot::crash_checkpoint(dir, "after-reclaim");
+                // Keep the durable entry until the next successful checkpoint.
+                // A stale entry below the replay floor cannot resurrect a log.
+                let Integrity::V2 { seals, .. } = &mut *self.integrity.lock().unwrap();
+                seals.remove(&segment_id);
+                let marker = dir.join(format!("{segment_id}.log.sync"));
+                if let Err(error) = std::fs::remove_file(marker)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(error.into());
+                }
+                Ok(true)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error.into()),
         }
@@ -1320,17 +1650,15 @@ impl KvEngine for LsmKvEngine {
             // Append to the WAL and release the WAL lock *before* taking the memtable
             // lock, so this never holds wal+memtable in the opposite order from
             // `flush` (which holds memtable then rotates the WAL) — avoiding deadlock.
-            {
-                let wal_guard = self.wal.read().unwrap();
-                if let Some(wal) = wal_guard.as_ref() {
-                    wal.append(WalRecord::V1(WalRecordV1::WriteIntent {
-                        txn_id,
-                        key: key.to_vec(),
-                        value: value.to_vec(),
-                        started_at: Some(started_at),
-                    }))?;
-                }
-            }
+            self.mutate_wal(|wal| {
+                wal.append(WalRecord::V1(WalRecordV1::WriteIntent {
+                    txn_id,
+                    key: key.to_vec(),
+                    value: value.to_vec(),
+                    started_at: Some(started_at),
+                }))?;
+                Ok(())
+            })?;
             self.pause_after_wal_append();
 
             let mut store_guard = self.memtable.write().unwrap();
@@ -1357,16 +1685,14 @@ impl KvEngine for LsmKvEngine {
             let _mutation = self.intent_mutation_lock.lock().unwrap();
             // In flight exactly as in `write_intent`.
             let _inflight = self.track_append();
-            {
-                let wal_guard = self.wal.read().unwrap();
-                if let Some(wal) = wal_guard.as_ref() {
-                    wal.append(WalRecord::V1(WalRecordV1::DeleteIntent {
-                        txn_id,
-                        key: key.to_vec(),
-                        started_at: Some(started_at),
-                    }))?;
-                }
-            }
+            self.mutate_wal(|wal| {
+                wal.append(WalRecord::V1(WalRecordV1::DeleteIntent {
+                    txn_id,
+                    key: key.to_vec(),
+                    started_at: Some(started_at),
+                }))?;
+                Ok(())
+            })?;
             self.pause_after_wal_append();
 
             let mut store_guard = self.memtable.write().unwrap();
@@ -1414,27 +1740,25 @@ impl KvEngine for LsmKvEngine {
             }
 
             let _inflight = self.track_append();
-            {
-                let wal_guard = self.wal.read().unwrap();
-                if let Some(wal) = wal_guard.as_ref() {
-                    for op in &ops {
-                        let record = match op {
-                            IntentOperation::Put { key, value } => WalRecordV1::WriteIntent {
-                                txn_id,
-                                key: key.to_vec(),
-                                value: value.to_vec(),
-                                started_at: Some(started_at),
-                            },
-                            IntentOperation::Delete { key } => WalRecordV1::DeleteIntent {
-                                txn_id,
-                                key: key.to_vec(),
-                                started_at: Some(started_at),
-                            },
-                        };
-                        wal.append(WalRecord::V1(record))?;
-                    }
+            self.mutate_wal(|wal| {
+                for op in &ops {
+                    let record = match op {
+                        IntentOperation::Put { key, value } => WalRecordV1::WriteIntent {
+                            txn_id,
+                            key: key.to_vec(),
+                            value: value.to_vec(),
+                            started_at: Some(started_at),
+                        },
+                        IntentOperation::Delete { key } => WalRecordV1::DeleteIntent {
+                            txn_id,
+                            key: key.to_vec(),
+                            started_at: Some(started_at),
+                        },
+                    };
+                    wal.append(WalRecord::V1(record))?;
                 }
-            }
+                Ok(())
+            })?;
             self.pause_after_wal_append();
 
             let mut store_guard = self.memtable.write().unwrap();
@@ -1519,26 +1843,7 @@ impl KvEngine for LsmKvEngine {
     fn commit(&self, txn_id: TxnId, commit_ts: Timestamp) -> KvResult<()> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         self.snapshot_available()?;
-        let _mutation = self.intent_mutation_lock.lock().unwrap();
-        {
-            let wal_guard = self.wal.read().unwrap();
-            if let Some(wal) = wal_guard.as_ref() {
-                wal.append(WalRecord::V1(WalRecordV1::CommitTxn { txn_id, commit_ts }))?;
-                wal.sync()?;
-            }
-        }
-
-        let mut store_guard = self.memtable.write().unwrap();
-        let mut intents_guard = self.intents.write().unwrap();
-
-        if let Some(keys) = intents_guard.remove(&txn_id) {
-            for (key, _) in keys {
-                if let Some(chain) = store_guard.get_mut(&key) {
-                    let _ = chain.commit(txn_id, commit_ts);
-                }
-            }
-        }
-        Ok(())
+        self.commit_one(txn_id, commit_ts)
     }
 
     fn commit_batch(&self, commits: Vec<(TxnId, Timestamp)>) -> KvResult<()> {
@@ -1548,41 +1853,18 @@ impl KvEngine for LsmKvEngine {
         let _snapshot = self.snapshot_gate.read().unwrap();
         self.snapshot_available()?;
         let _mutation = self.intent_mutation_lock.lock().unwrap();
-        {
-            let wal_guard = self.wal.read().unwrap();
-            if let Some(wal) = wal_guard.as_ref() {
-                wal.append(WalRecord::V1(WalRecordV1::CommitTxnBatchV1 {
-                    commits: commits.clone(),
-                }))?;
-                wal.sync()?;
-            }
-        }
-
-        let mut store_guard = self.memtable.write().unwrap();
-        let mut intents_guard = self.intents.write().unwrap();
-        for (txn_id, commit_ts) in commits {
-            if let Some(keys) = intents_guard.remove(&txn_id) {
-                for (key, _) in keys {
-                    if let Some(chain) = store_guard.get_mut(&key) {
-                        let _ = chain.commit(txn_id, commit_ts);
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.publish_commits(&commits)
     }
 
     fn abort(&self, txn_id: TxnId) -> KvResult<()> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         self.snapshot_available()?;
         let _mutation = self.intent_mutation_lock.lock().unwrap();
-        {
-            let wal_guard = self.wal.read().unwrap();
-            if let Some(wal) = wal_guard.as_ref() {
-                wal.append(WalRecord::V1(WalRecordV1::AbortTxn { txn_id }))?;
-                wal.sync()?;
-            }
-        }
+        self.mutate_wal(|wal| {
+            wal.append(WalRecord::V1(WalRecordV1::AbortTxn { txn_id }))?;
+            wal.sync()?;
+            Ok(())
+        })?;
 
         let mut store_guard = self.memtable.write().unwrap();
         let mut intents_guard = self.intents.write().unwrap();
@@ -2843,7 +3125,7 @@ mod sst_tests {
                 let records = probe.recover().unwrap();
                 if records
                     .iter()
-                    .any(|r| matches!(r, WalRecord::V1(WalRecordV1::CommitTxn { .. })))
+                    .any(|r| matches!(r, WalRecord::V1(WalRecordV1::VerifiedCommitV2 { .. })))
                 {
                     leaked = true;
                     break;

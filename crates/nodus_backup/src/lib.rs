@@ -709,21 +709,30 @@ struct ReplayIntents {
     pending: HashMap<TxnId, BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
 }
 
+impl PitrRestorePlan {
+    fn includes_commit(&self, ts: u64) -> bool {
+        ts > self.base_snapshot_ts && ts <= self.target_ts
+    }
+}
+
 impl ReplayIntents {
     fn commit(
         &mut self,
         target: ReplayTarget<'_>,
         txn: TxnId,
         ts: u64,
-        target_ts: u64,
+        plan: &PitrRestorePlan,
         report: &mut PitrReplayReport,
     ) -> Result<()> {
         let writes = self.pending.remove(&txn).unwrap_or_default();
-        if ts > target_ts {
+        if !plan.includes_commit(ts) {
             report.commits_skipped += 1;
             return Ok(());
         }
         for (key, value) in writes {
+            if is_backup_excluded_key(&key) {
+                continue;
+            }
             let engine = target.engine(&key);
             let result = match value {
                 Some(value) => engine.write_intent(txn, key.into(), value.into()),
@@ -1547,42 +1556,61 @@ impl BackupOrchestrator {
                     WalRecordV1::WriteIntent {
                         txn_id, key, value, ..
                     } => {
-                        if is_backup_excluded_key(&key) {
-                            continue;
-                        }
+                        let excluded = is_backup_excluded_key(&key);
                         intents
                             .pending
                             .entry(txn_id)
                             .or_default()
                             .insert(key, Some(value));
-                        report.writes_applied += 1;
+                        if !excluded {
+                            report.writes_applied += 1;
+                        }
                     }
                     WalRecordV1::DeleteIntent { txn_id, key, .. } => {
-                        if is_backup_excluded_key(&key) {
-                            continue;
-                        }
+                        let excluded = is_backup_excluded_key(&key);
                         intents.pending.entry(txn_id).or_default().insert(key, None);
-                        report.deletes_applied += 1;
+                        if !excluded {
+                            report.deletes_applied += 1;
+                        }
                     }
                     WalRecordV1::ClearIntentV6 { txn_id, key } => {
-                        if !is_backup_excluded_key(&key)
-                            && let Some(writes) = intents.pending.get_mut(&txn_id)
-                        {
+                        if let Some(writes) = intents.pending.get_mut(&txn_id) {
                             writes.remove(&key);
                         }
                     }
+                    WalRecordV1::VerifiedCommitV2 { commits } => {
+                        // The planner includes all intents only for commits in
+                        // (base, target]. Neighbouring commits in the same frame
+                        // can have earlier intents outside the selected logs.
+                        // Verify every selected member before applying any.
+                        for c in commits.iter().filter(|c| plan.includes_commit(c.commit_ts)) {
+                            let writes = intents
+                                .pending
+                                .get(&c.txn_id)
+                                .into_iter()
+                                .flatten()
+                                .map(|(k, v)| (k.as_slice(), v.as_deref()));
+                            let actual = nodus_storage_wal::VerifiedCommit::from_ordered(
+                                c.txn_id,
+                                c.commit_ts,
+                                writes,
+                            );
+                            anyhow::ensure!(
+                                &actual == c,
+                                "archived WAL intent proof mismatch for {:?}",
+                                c.txn_id
+                            );
+                        }
+                        for c in commits {
+                            intents.commit(target, c.txn_id, c.commit_ts, plan, &mut report)?;
+                        }
+                    }
                     WalRecordV1::CommitTxn { txn_id, commit_ts } => {
-                        intents.commit(target, txn_id, commit_ts, plan.target_ts, &mut report)?;
+                        intents.commit(target, txn_id, commit_ts, plan, &mut report)?;
                     }
                     WalRecordV1::CommitTxnBatchV1 { commits } => {
                         for (txn_id, commit_ts) in commits {
-                            intents.commit(
-                                target,
-                                txn_id,
-                                commit_ts,
-                                plan.target_ts,
-                                &mut report,
-                            )?;
+                            intents.commit(target, txn_id, commit_ts, plan, &mut report)?;
                         }
                     }
                     WalRecordV1::AbortTxn { txn_id } => {

@@ -253,7 +253,7 @@ fn pre_manifest_layout_recovers_and_publishes_authoritative_manifest() {
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.path().join("MANIFEST")).unwrap()).unwrap();
     assert_eq!(manifest["sstables"], serde_json::json!([1]));
-    assert_eq!(manifest["active_wal"], 2);
+    assert_eq!(manifest["active_wal"]["wal_v2"], 2);
     assert_eq!(manifest["min_replay_wal"], 0);
     for (path, bytes) in original {
         assert_eq!(directory_image(dir.path()).get(&path), Some(&bytes));
@@ -269,15 +269,38 @@ fn pre_manifest_layout_recovers_and_publishes_authoritative_manifest() {
 #[test]
 fn legacy_manifest_without_replay_floor_recovers_cross_segment_commits() {
     let dir = tempfile::tempdir().unwrap();
-    let manifest = populated_directory(dir.path());
-    let mut legacy: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
-    legacy.as_object_mut().unwrap().remove("min_replay_wal");
-    std::fs::write(
-        dir.path().join("MANIFEST"),
-        serde_json::to_vec(&legacy).unwrap(),
-    )
+    let path = dir.path();
+    let txn = TxnId::new();
+    let first = FileWalEngine::new(path.join("1.log")).unwrap();
+    first
+        .append(WalRecord::V1(WalRecordV1::WriteIntent {
+            txn_id: txn,
+            key: b"row".to_vec(),
+            value: b"old".to_vec(),
+            started_at: None,
+        }))
+        .unwrap();
+    first.sync().unwrap();
+    let next = FileWalEngine::new(path.join("2.log")).unwrap();
+    next.append(WalRecord::V1(WalRecordV1::SegmentHeader {
+        predecessor: Some(1),
+    }))
     .unwrap();
-    assert_rows(&LsmKvEngine::with_wal(dir.path(), None).unwrap());
+    next.append(WalRecord::V1(WalRecordV1::CommitTxn {
+        txn_id: txn,
+        commit_ts: 10,
+    }))
+    .unwrap();
+    next.sync().unwrap();
+    drop((first, next));
+    std::fs::write(path.join("MANIFEST"), br#"{"active_wal":2,"sstables":[]}"#).unwrap();
+    let engine = LsmKvEngine::with_wal(path, None).unwrap();
+    assert_eq!(engine.get(b"row", 10).unwrap(), Some("old".into()));
+    put(&engine, "row", "new", 20);
+    drop(engine);
+    let engine = LsmKvEngine::with_wal(path, None).unwrap();
+    assert_eq!(engine.get(b"row", 10).unwrap(), Some("old".into()));
+    assert_eq!(engine.get(b"row", 20).unwrap(), Some("new".into()));
 }
 
 #[test]

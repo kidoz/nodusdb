@@ -3332,6 +3332,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "uuid",
 ]
@@ -3359,6 +3360,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

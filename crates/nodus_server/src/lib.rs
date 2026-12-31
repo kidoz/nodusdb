@@ -269,6 +269,12 @@ fn wal_archive_txn_index(
                     commit_ts,
                 });
             }
+            WalRecordV1::VerifiedCommitV2 { commits } => {
+                committed_txns.extend(commits.into_iter().map(|c| WalCommittedTxn {
+                    txn_id: c.txn_id.0.to_string(),
+                    commit_ts: c.commit_ts,
+                }));
+            }
             WalRecordV1::CommitTxnBatchV1 { commits } => {
                 committed_txns.extend(commits.into_iter().map(|(txn_id, commit_ts)| {
                     WalCommittedTxn {
