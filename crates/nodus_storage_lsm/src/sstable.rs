@@ -190,103 +190,134 @@ impl Sstable {
         path: P,
         data: &std::collections::BTreeMap<Bytes, VersionChain>,
     ) -> Result<Self> {
-        let path = path.as_ref();
-
-        // Build the whole file image in memory (the source is the memtable, which
-        // is already memory-resident), then publish it atomically.
-        let mut image = Self::encode(data)?;
-
-        // Atomic durable publish: temp → fsync → rename → fsync dir. A crash
-        // mid-build leaves only the `.tmp`, which recovery ignores.
-        let tmp_path = path.with_extension("sst.tmp");
-        {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(&image)?;
-            file.sync_all()?;
-        }
-        image.clear();
-        std::fs::rename(&tmp_path, path)?;
-        if let Some(dir) = path.parent() {
-            let dir = if dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                dir
-            };
-            File::open(dir)?.sync_all()?;
-        }
-
-        Ok(Self {
-            path: path.to_path_buf(),
-        })
+        Self::build_sorted(
+            path.as_ref(),
+            data.iter().map(|(k, v)| Ok((k.clone(), v.clone()))),
+            Some(data.len()),
+        )
     }
 
-    /// Serializes `data` into the v2 file image.
-    fn encode(data: &std::collections::BTreeMap<Bytes, VersionChain>) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut index: Vec<BlockHandle> = Vec::new();
-        let mut bloom = Bloom::new(data.len());
-
-        let mut block_start = 0usize;
-        let mut block_first_key: Option<Vec<u8>> = None;
-
-        for (key, chain) in data {
-            bloom.add(key);
-            if block_first_key.is_none() {
-                block_first_key = Some(key.to_vec());
-                block_start = out.len();
+    /// Keep one encoded block plus the sparse index and Bloom filter. The
+    /// frozen v2 layout and durable temp-file publication are unchanged.
+    pub(super) fn build_sorted(
+        path: &Path,
+        rows: impl Iterator<Item = Result<(Bytes, VersionChain)>>,
+        known_count: Option<usize>,
+    ) -> Result<Self> {
+        let tmp_path = path.with_extension("sst.tmp");
+        let mut file = std::io::BufWriter::new(File::create(&tmp_path)?);
+        let mut bloom = known_count.map(Bloom::new);
+        let mut block = Vec::new();
+        let mut index = Vec::new();
+        let mut count = 0usize;
+        let mut offset = 0u64;
+        let mut first = None;
+        for row in rows {
+            let (key, chain) = row?;
+            count += 1;
+            if let Some(b) = &mut bloom {
+                b.add(&key);
             }
-
+            if first.is_none() {
+                first = Some(key.to_vec());
+            }
             put_u32(
-                &mut out,
+                &mut block,
                 u32::try_from(key.len()).context("sstable: key too large")?,
             );
-            out.extend_from_slice(key);
-            let length_offset = out.len();
-            put_u32(&mut out, 0);
-            let start = out.len();
-            chain_codec::encode(chain, &mut out);
-            let length = u32::try_from(out.len() - start).context("sstable: chain too large")?;
-            out[length_offset..start].copy_from_slice(&length.to_le_bytes());
-
-            if out.len() - block_start >= BLOCK_SIZE {
+            block.extend_from_slice(&key);
+            let at = block.len();
+            put_u32(&mut block, 0);
+            chain_codec::encode(&chain, &mut block);
+            let len = u32::try_from(block.len() - at - 4).context("sstable: chain too large")?;
+            block[at..at + 4].copy_from_slice(&len.to_le_bytes());
+            if block.len() >= BLOCK_SIZE {
+                let first_key = first.take().context("missing block start")?;
+                let len = u32::try_from(block.len()).context("sstable: block too large")?;
                 index.push(BlockHandle {
-                    first_key: block_first_key.take().unwrap(),
-                    offset: block_start as u64,
-                    len: u32::try_from(out.len() - block_start)
-                        .context("sstable: block too large")?,
+                    first_key,
+                    offset,
+                    len,
                 });
+                file.write_all(&block)?;
+                offset += u64::from(len);
+                block.clear();
             }
         }
-        if let Some(first_key) = block_first_key.take() {
+        if let Some(first_key) = first {
+            let len = u32::try_from(block.len()).context("sstable: block too large")?;
             index.push(BlockHandle {
                 first_key,
-                offset: block_start as u64,
-                len: u32::try_from(out.len() - block_start).context("sstable: block too large")?,
+                offset,
+                len,
             });
+            file.write_all(&block)?;
+            offset += u64::from(len);
         }
-
-        let index_offset = out.len() as u64;
-        put_u32(&mut out, index.len() as u32);
-        for bh in &index {
-            put_u32(&mut out, bh.first_key.len() as u32);
+        let bloom = match bloom {
+            Some(filter) => filter,
+            None => {
+                // Compaction does not know the surviving key count. Revisit
+                // only the staged keys to size the filter exactly, without
+                // retaining all keys or decoding version chains twice.
+                file.flush()?;
+                let mut input = std::io::BufReader::new(File::open(&tmp_path)?);
+                let mut filter = Bloom::new(count);
+                let mut len = [0; 4];
+                for _ in 0..count {
+                    input.read_exact(&mut len)?;
+                    let n = u32::from_le_bytes(len) as usize;
+                    anyhow::ensure!(n <= block.capacity(), "invalid staged SSTable key length");
+                    block.resize(n, 0);
+                    input.read_exact(&mut block)?;
+                    filter.add(&block);
+                    input.read_exact(&mut len)?;
+                    input.seek_relative(i64::from(u32::from_le_bytes(len)))?;
+                }
+                anyhow::ensure!(
+                    input.stream_position()? == offset,
+                    "invalid staged SSTable extent"
+                );
+                filter
+            }
+        };
+        let mut out = Vec::new();
+        put_u32(&mut out, u32::try_from(index.len())?);
+        for bh in index {
+            put_u32(&mut out, u32::try_from(bh.first_key.len())?);
             out.extend_from_slice(&bh.first_key);
             out.extend_from_slice(&bh.offset.to_le_bytes());
             put_u32(&mut out, bh.len);
         }
-        let index_len = (out.len() as u64 - index_offset) as u32;
-
-        let bloom_offset = out.len() as u64;
-        out.extend_from_slice(&bloom.encode());
-        let bloom_len = (out.len() as u64 - bloom_offset) as u32;
-
-        out.extend_from_slice(&index_offset.to_le_bytes());
+        let index_len = u32::try_from(out.len())?;
+        file.write_all(&out)?;
+        let bloom_offset = offset + u64::from(index_len);
+        let encoded = bloom.encode();
+        let bloom_len = u32::try_from(encoded.len())?;
+        file.write_all(&encoded)?;
+        out.clear();
+        out.extend_from_slice(&offset.to_le_bytes());
         put_u32(&mut out, index_len);
         out.extend_from_slice(&bloom_offset.to_le_bytes());
         put_u32(&mut out, bloom_len);
         put_u32(&mut out, MAGIC);
         put_u32(&mut out, FORMAT_VERSION);
-
-        Ok(out)
+        file.write_all(&out)?;
+        file.flush()?;
+        file.get_ref().sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        if let Some(dir) = path.parent() {
+            File::open(if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            })?
+            .sync_all()?;
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Self {

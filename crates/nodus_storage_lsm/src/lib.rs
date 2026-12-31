@@ -295,63 +295,32 @@ impl ScanSource {
     }
 }
 
-/// A lazy k-way merge over key-ordered [`ScanSource`]s. It yields each key once,
-/// in ascending order, resolving the MVCC version visible at `read_ts` from the
-/// highest-precedence source holding that key (sources are ordered ascending in
-/// precedence, so a later source wins). Peak memory is the number of sources
-/// plus one buffered entry each — independent of the range's size — instead of
-/// materializing the whole range up front.
-struct LazyMergeScan {
+/// Merge one history at a time in layer order. After the first error no
+/// later key is safe to emit, even if its own source is still readable.
+struct ChainMerge {
     sources: Vec<ScanSource>,
-    read_ts: Timestamp,
-    errored: bool,
 }
 
-impl Iterator for LazyMergeScan {
-    type Item = Result<KvPair>;
-
+impl Iterator for ChainMerge {
+    type Item = Result<(Bytes, VersionChain)>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.errored {
-            return None;
+        if let Err(e) = self.sources.iter_mut().try_for_each(ScanSource::fill) {
+            self.sources.clear();
+            return Some(Err(e));
         }
-        loop {
-            for source in &mut self.sources {
-                if let Err(e) = source.fill() {
-                    self.errored = true;
-                    return Some(Err(e));
-                }
+        let key = self
+            .sources
+            .iter()
+            .filter_map(|s| s.front.as_ref().map(|(k, _)| k))
+            .min()?
+            .clone();
+        let mut merged = VersionChain::default();
+        for source in &mut self.sources {
+            if let Some((_, chain)) = source.front.take_if(|(k, _)| *k == key) {
+                merged.versions.extend(chain.versions);
             }
-
-            let min_key = self
-                .sources
-                .iter()
-                .filter_map(|s| s.front.as_ref().map(|(k, _)| k.clone()))
-                .min();
-            let min_key = min_key?;
-
-            // A key's history can span several layers. Compare timestamps
-            // across all of them, including tombstones, as point reads do.
-            let mut merged = VersionChain::default();
-            for source in &mut self.sources {
-                if source.front.as_ref().is_some_and(|(k, _)| *k == min_key) {
-                    let (_, chain) = source.front.take().unwrap();
-                    merged.versions.extend(chain.versions);
-                }
-            }
-
-            if let Some(row) = merged.visible_at(self.read_ts)
-                && let Some(val) = &row.value
-            {
-                let version = row.version;
-                return Some(Ok(KvPair {
-                    key: min_key,
-                    value: Bytes::from(val.to_vec()),
-                    version,
-                }));
-            }
-            // No version visible at read_ts (tombstone or newer write): skip this
-            // key and continue with the next.
         }
+        Some(Ok((key, merged)))
     }
 }
 
@@ -906,6 +875,46 @@ impl LsmKvEngine {
         result
     }
 
+    fn range_chains(&self, range: KeyRange) -> Result<ChainMerge> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        self.snapshot_available()?;
+        let start = Bytes::from(range.start.as_ref().to_vec());
+        let end = Bytes::from(range.end.as_ref().to_vec());
+
+        // Snapshot the memtable range (bounded by the flush threshold) and open
+        // one lazy file iterator per SSTable, then release the locks. Each
+        // iterator owns its file descriptor, so a compaction that later unlinks
+        // the file doesn't disturb an in-flight scan (the inode stays alive while
+        // the fd is open). Lock order is memtable-before-sstables, as in `get`.
+        let mem_guard = self.memtable.read().unwrap();
+        let sst_guard = self.sstables.read().unwrap();
+        let mem_snapshot: Vec<(Bytes, VersionChain)> = mem_guard
+            .range(start.clone()..end.clone())
+            .map(|(k, chain)| (k.clone(), chain.clone()))
+            .collect();
+        // Ascending precedence: earlier SSTables first, then the memtable last, so
+        // the latest layer wins ties on equal timestamps (matching `get`).
+        let mut sources: Vec<ScanSource> = Vec::with_capacity(sst_guard.len() + 1);
+        for sst in sst_guard.iter() {
+            // An unavailable source may contain committed rows. Failing to
+            // open it must fail the scan, never silently shorten the result.
+            let iter = sst.range_iter(&start, end.clone())?;
+            let lower = start.clone();
+            // `range_iter` may emit a few keys below `start` from the first
+            // block; drop them here while preserving iterator errors.
+            let bounded = iter.filter(move |item| match item {
+                Ok((k, _)) => k.as_ref() >= lower.as_ref(),
+                Err(_) => true,
+            });
+            sources.push(ScanSource::new(Box::new(bounded)));
+        }
+        drop(sst_guard);
+        drop(mem_guard);
+        sources.push(ScanSource::new(Box::new(mem_snapshot.into_iter().map(Ok))));
+
+        Ok(ChainMerge { sources })
+    }
+
     fn compact_inner_impl(&self) -> Result<()> {
         let dir = match &self.data_dir {
             Some(d) => d.clone(),
@@ -929,7 +938,6 @@ impl LsmKvEngine {
 
         // Merge oldest → newest so newer versions extend the chain.
         let watermark = self.gc_watermark.load(Ordering::Relaxed);
-        let mut merged: BTreeMap<Bytes, VersionChain> = BTreeMap::new();
         let sorted = {
             let mut p = old_paths.clone();
             p.sort_by_key(|path| {
@@ -940,34 +948,30 @@ impl LsmKvEngine {
             });
             p
         };
-        for path in &sorted {
-            for item in Sstable::open(path).iter()? {
-                let (key, chain) = item?;
-                merged
-                    .entry(key)
-                    .or_default()
-                    .versions
-                    .extend(chain.versions);
-            }
-        }
-        // A lower timestamp may already exist in the memtable. Keep its
-        // masking tombstone until compaction covers the complete history.
-        let mem = self.memtable.read().unwrap();
-        merged.retain(|key, chain| {
+        let sources = sorted
+            .iter()
+            .map(|path| Ok(ScanSource::new(Box::new(Sstable::open(path).iter()?))))
+            .collect::<Result<Vec<_>>>()?;
+        // Never hold the memtable lock across a disk read or write. Preserve
+        // masking tombstones for keys with a history outside this merge.
+        let layered: HashSet<_> = self.memtable.read().unwrap().keys().cloned().collect();
+        let compacted = ChainMerge { sources }.filter_map(|item| {
+            let (key, mut chain) = match item {
+                Ok(row) => row,
+                Err(error) => return Some(Err(error)),
+            };
             chain.versions.sort_by_key(|v| v.version);
             chain.versions.dedup();
-            let mode = if mem.contains_key(key) {
+            let mode = if layered.contains(&key) {
                 GcMode::Layered
             } else {
                 GcMode::Complete
             };
             chain.garbage_collect(watermark, mode);
-            !chain.versions.is_empty()
+            (!chain.versions.is_empty()).then_some(Ok((key, chain)))
         });
-        drop(mem);
-
         let new_id = self.allocate_file_id()?;
-        let new_sst = Sstable::build(dir.join(format!("{new_id}.sst")), &merged)?;
+        let new_sst = Sstable::build_sorted(&dir.join(format!("{new_id}.sst")), compacted, None)?;
 
         // Atomic swap: install the single compacted SSTable, persist the manifest
         // (commit point), then delete the now-orphaned old files.
@@ -1528,47 +1532,21 @@ impl KvEngine for LsmKvEngine {
         range: KeyRange,
         read_ts: Timestamp,
     ) -> Result<Box<dyn Iterator<Item = Result<KvPair>> + Send>> {
-        let _snapshot = self.snapshot_gate.read().unwrap();
-        self.snapshot_available()?;
-        let start = Bytes::from(range.start.as_ref().to_vec());
-        let end = Bytes::from(range.end.as_ref().to_vec());
-
-        // Snapshot the memtable range (bounded by the flush threshold) and open
-        // one lazy file iterator per SSTable, then release the locks. Each
-        // iterator owns its file descriptor, so a compaction that later unlinks
-        // the file doesn't disturb an in-flight scan (the inode stays alive while
-        // the fd is open). Lock order is memtable-before-sstables, as in `get`.
-        let mem_guard = self.memtable.read().unwrap();
-        let sst_guard = self.sstables.read().unwrap();
-        let mem_snapshot: Vec<(Bytes, VersionChain)> = mem_guard
-            .range(start.clone()..end.clone())
-            .map(|(k, chain)| (k.clone(), chain.clone()))
-            .collect();
-        // Ascending precedence: earlier SSTables first, then the memtable last, so
-        // the latest layer wins ties on equal timestamps (matching `get`).
-        let mut sources: Vec<ScanSource> = Vec::with_capacity(sst_guard.len() + 1);
-        for sst in sst_guard.iter() {
-            // An unavailable source may contain committed rows. Failing to
-            // open it must fail the scan, never silently shorten the result.
-            let iter = sst.range_iter(&start, end.clone())?;
-            let lower = start.clone();
-            // `range_iter` may emit a few keys below `start` from the first
-            // block; drop them here while preserving iterator errors.
-            let bounded = iter.filter(move |item| match item {
-                Ok((k, _)) => k.as_ref() >= lower.as_ref(),
-                Err(_) => true,
-            });
-            sources.push(ScanSource::new(Box::new(bounded)));
-        }
-        drop(sst_guard);
-        drop(mem_guard);
-        sources.push(ScanSource::new(Box::new(mem_snapshot.into_iter().map(Ok))));
-
-        Ok(Box::new(LazyMergeScan {
-            sources,
-            read_ts,
-            errored: false,
-        }))
+        Ok(Box::new(self.range_chains(range)?.filter_map(
+            move |item| {
+                let (key, chain) = match item {
+                    Ok(row) => row,
+                    Err(e) => return Some(Err(e)),
+                };
+                let row = chain.visible_at(read_ts)?;
+                let value = Bytes::copy_from_slice(row.value.as_ref()?);
+                Some(Ok(KvPair {
+                    key,
+                    value,
+                    version: row.version,
+                }))
+            },
+        )))
     }
 
     fn scan_versions(
@@ -1577,64 +1555,42 @@ impl KvEngine for LsmKvEngine {
         since_ts: Timestamp,
         read_ts: Timestamp,
     ) -> Result<Box<dyn Iterator<Item = Result<KvVersion>> + Send>> {
-        let _snapshot = self.snapshot_gate.read().unwrap();
-        self.snapshot_available()?;
-        let start = Bytes::from(range.start.as_ref().to_vec());
-        let end = Bytes::from(range.end.as_ref().to_vec());
-        let mut merged: BTreeMap<Bytes, VersionChain> = BTreeMap::new();
-
-        let mem_guard = self.memtable.read().unwrap();
-        let sst_guard = self.sstables.read().unwrap();
-        for sst in sst_guard.iter() {
-            for item in sst.iter()? {
-                let (key, chain) = item?;
-                if key >= start && key < end {
-                    merged
-                        .entry(key)
-                        .or_default()
-                        .versions
-                        .extend(chain.versions);
+        let mut chains = self.range_chains(range)?;
+        // Report errors in the first block at open, as with the eager API.
+        for source in &mut chains.sources {
+            source.fill()?;
+        }
+        let mut pending = Vec::new().into_iter();
+        Ok(Box::new(std::iter::from_fn(move || {
+            loop {
+                if let Some(version) = pending.next() {
+                    return Some(Ok(version));
                 }
+                let (key, mut chain) = match chains.next()? {
+                    Ok(row) => row,
+                    Err(e) => return Some(Err(e)),
+                };
+                chain
+                    .versions
+                    .retain(|v| !v.is_intent && v.version > since_ts && v.version <= read_ts);
+                chain.versions.sort_by(|a, b| {
+                    a.version
+                        .cmp(&b.version)
+                        .then_with(|| a.value.cmp(&b.value))
+                });
+                chain.versions.dedup();
+                pending = chain
+                    .versions
+                    .into_iter()
+                    .map(|v| KvVersion {
+                        key: key.clone(),
+                        value: v.value.map(Bytes::from),
+                        version: v.version,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter();
             }
-        }
-        for (key, chain) in mem_guard.range(start..end) {
-            merged
-                .entry(key.clone())
-                .or_default()
-                .versions
-                .extend(chain.versions.clone());
-        }
-        drop(sst_guard);
-        drop(mem_guard);
-
-        let mut results = Vec::new();
-        for (key, mut chain) in merged {
-            chain.versions.sort_by_key(|v| (v.version, v.value.clone()));
-            chain.versions.dedup();
-            for version in chain
-                .versions
-                .iter()
-                .filter(|v| !v.is_intent && v.version > since_ts && v.version <= read_ts)
-            {
-                results.push(Ok(KvVersion {
-                    key: key.clone(),
-                    value: version
-                        .value
-                        .as_ref()
-                        .map(|value| Bytes::from(value.clone())),
-                    version: version.version,
-                }));
-            }
-        }
-        results.sort_by(|a, b| match (a, b) {
-            (Ok(left), Ok(right)) => left
-                .key
-                .cmp(&right.key)
-                .then_with(|| left.version.cmp(&right.version)),
-            _ => std::cmp::Ordering::Equal,
-        });
-
-        Ok(Box::new(results.into_iter()))
+        })))
     }
 
     fn write_intent(&self, txn_id: TxnId, key: Bytes, value: Bytes) -> KvResult<()> {
@@ -2207,6 +2163,54 @@ mod tests {
         assert!(engine.get(b"k", 20).is_err());
         assert!(engine.scan(range(), 20).is_err());
         assert!(engine.scan_versions(range(), 0, 20).is_err());
+    }
+
+    #[test]
+    fn version_stream_retains_its_sources_across_compaction() {
+        let dir = TempDir::new().unwrap();
+        let range = || KeyRange {
+            start: Bytes::from("k"),
+            end: Bytes::from("l"),
+        };
+        let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        for ts in [10, 20] {
+            let txn = TxnId::new();
+            for i in 0..150 {
+                engine
+                    .write_intent(
+                        txn,
+                        Bytes::from(format!("k{i:03}")),
+                        Bytes::from(vec![ts as u8; 256]),
+                    )
+                    .unwrap();
+            }
+            engine.commit(txn, ts).unwrap();
+            engine.flush().unwrap();
+        }
+        let stream = engine.scan_versions(range(), 0, 40).unwrap();
+        engine.compact().unwrap();
+        let txn = TxnId::new();
+        engine.delete_intent(txn, Bytes::from("k149")).unwrap();
+        engine.commit(txn, 30).unwrap();
+        drop(engine);
+        let reopened = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        let old = stream.collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(old.len(), 300);
+        for (i, row) in old.iter().enumerate() {
+            assert_eq!(row.key, format!("k{:03}", i / 2));
+            assert_eq!(row.version, [10, 20][i % 2]);
+            assert_eq!(
+                row.value.as_deref(),
+                Some([row.version as u8; 256].as_slice())
+            );
+        }
+        let fresh = reopened
+            .scan_versions(range(), 0, 40)
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(fresh.len(), 301);
+        assert!(fresh.last().unwrap().value.is_none());
     }
 
     #[test]
