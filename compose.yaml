@@ -44,8 +44,8 @@ services:
       NODUS_CLUSTER__RAFT_ADVERTISE_ADDR: nodus1:8088
       # No join peers: this node initializes the cluster as the seed leader.
     ports:
-      - "5432:5432" # PostgreSQL wire protocol
-      - "8088:8088" # HTTP admin / metrics / web console
+      - "127.0.0.1:5432:5432" # PostgreSQL wire protocol
+      - "127.0.0.1:8088:8088" # HTTP admin / metrics / web console
     volumes:
       - ./deploy/nodus.example.toml:/etc/nodus/nodus.toml:ro
       - nodus1-data:/var/lib/nodus/data
@@ -64,8 +64,8 @@ services:
       NODUS_CLUSTER__RAFT_ADVERTISE_ADDR: nodus2:8088
       NODUS_CLUSTER__JOIN_PEERS: '["nodus1:8088"]'
     ports:
-      - "5433:5432"
-      - "8089:8088"
+      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:8089:8088"
     volumes:
       - ./deploy/nodus.example.toml:/etc/nodus/nodus.toml:ro
       - nodus2-data:/var/lib/nodus/data
@@ -84,8 +84,8 @@ services:
       NODUS_CLUSTER__RAFT_ADVERTISE_ADDR: nodus3:8088
       NODUS_CLUSTER__JOIN_PEERS: '["nodus1:8088"]'
     ports:
-      - "5434:5432"
-      - "8090:8088"
+      - "127.0.0.1:5434:5432"
+      - "127.0.0.1:8090:8088"
     volumes:
       - ./deploy/nodus.example.toml:/etc/nodus/nodus.toml:ro
       - nodus3-data:/var/lib/nodus/data
@@ -99,7 +99,7 @@ services:
     image: node:24-bookworm-slim@sha256:a5f4366e834695d5f363b920c104953a535d3a9864d1bdf74566a0ebe01daee5
     container_name: nodus-console
     working_dir: /app
-    command: sh -c "npm install && npm run dev -- --host 0.0.0.0 --port 5173"
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5173"
     depends_on:
       - nodus1
     environment:
@@ -109,7 +109,7 @@ services:
       # so the browser only ever calls the same-origin dev server.
       NODUS_API_TARGET: http://nodus1:8088
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     volumes:
       - ./frontend:/app
       # Keep container-built node_modules off the host mount.

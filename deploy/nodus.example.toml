@@ -35,15 +35,20 @@ allow_ephemeral = false
 # encryption_key = "0000000000000000000000000000000000000000000000000000000000000000"
 
 [admin]
-# Replace these in real deployments. Compose overrides them for local tests.
-password = "change-me"
-# The admin API falls back to the 'nodus' superuser when unauthenticated, so the
-# server refuses to start with a non-loopback http_addr and no token. Set a token
-# (below) or, only when the admin port is network-isolated, set allow_insecure.
-# This token also authenticates the internal /raft/* endpoints when they share
-# the public HTTP listener (no cluster.raft_listen_addr): internode RPCs and
-# forwarded writes attach it as a bearer token automatically.
-token = "change-me-admin-token"
+# Bootstrap password for the 'nodus' superuser; when unset, a random password is
+# generated on startup. Compose supplies these for local tests via environment
+# overrides (NODUS_ADMIN__PASSWORD / NODUS_ADMIN__TOKEN). Placeholder values such
+# as "change-me" are rejected by config validation; set a real secret instead.
+# password = "replace-with-a-strong-password"
+# Admin API requests must present this Bearer token or HTTP Basic credentials for
+# a database user (e.g. 'nodus'). The server refuses to start with a non-loopback
+# http_addr and no token unless allow_insecure = true is set explicitly. On
+# loopback http_addr (like 127.0.0.1:8088) without a token, requests are still
+# protected by Basic auth (401 without credentials) unless allow_insecure = true
+# explicitly enables anonymous admin access. This token also authenticates the
+# internal /raft/* endpoints when they share the public HTTP listener (no
+# cluster.raft_listen_addr): internode RPCs attach it as a bearer token.
+# token = "replace-with-a-strong-admin-token"
 # allow_insecure = false
 
 [tls]

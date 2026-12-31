@@ -148,14 +148,29 @@ not a healthy backup.
 
 ## systemd
 
+`deploy/nodus.example.toml` intentionally contains no admin password or token.
+Store them in `/etc/nodus/nodus.env` (loaded by systemd before dropping
+privileges); the unit already runs `nodus_server` on loopback `127.0.0.1` from
+that config:
+
 ```bash
 sudo cp target/release/nodus_server /usr/local/bin/
 sudo cp deploy/nodus.example.toml /etc/nodus/nodus.toml
 sudo cp deploy/systemd/nodusd.service /etc/systemd/system/
 sudo id -u nodus >/dev/null 2>&1 || \
   sudo useradd --system --home-dir /var/lib/nodus --shell /usr/sbin/nologin nodus
+sudo install -m 0600 -o root -g root /dev/null /etc/nodus/nodus.env
+printf 'NODUS_ADMIN__TOKEN=%s\nNODUS_ADMIN__PASSWORD=%s\n' \
+  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" | sudo tee /etc/nodus/nodus.env >/dev/null
 sudo systemctl enable --now nodusd
 ```
+
+Read back the generated credentials with `sudo cat /etc/nodus/nodus.env`.
+`NODUS_ADMIN__TOKEN` authenticates HTTP admin requests; `NODUS_ADMIN__PASSWORD`
+sets the bootstrap `nodus` superuser password (also used for `psql` SCRAM
+login). The service handles `SIGTERM` for graceful shutdown and has a 60-second
+stop timeout (`TimeoutStopSec`); to allow a longer WAL archive pass on busy
+stores, raise it with a systemd drop-in.
 
 ## Configuration
 

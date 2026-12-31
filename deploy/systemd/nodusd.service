@@ -9,9 +9,12 @@ Type=simple
 User=nodus
 Group=nodus
 Environment=NODUS_CONFIG=/etc/nodus/nodus.toml
+EnvironmentFile=-/etc/nodus/nodus.env
 ExecStart=/usr/local/bin/nodus_server
 Restart=on-failure
 RestartSec=5s
+TimeoutStopSec=60s
+LimitNOFILE=1048576
 StateDirectory=nodus
 LogsDirectory=nodus
 ConfigurationDirectory=nodus
@@ -22,6 +25,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
 ReadWritePaths=/var/lib/nodus
 ReadWritePaths=/var/log/nodus
 
