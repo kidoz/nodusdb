@@ -17,15 +17,15 @@ pub struct DbError {
 impl DbError {
     pub fn new(message: impl Into<String>) -> Self {
         DbError {
-            text: message.into(),
+            text: message.into().replace(SEPARATOR, " "),
         }
     }
 
     fn field(mut self, name: &str, value: impl AsRef<str>) -> Self {
         self.text.push(SEPARATOR);
-        self.text.push_str(name);
+        self.text.push_str(&name.replace(SEPARATOR, " "));
         self.text.push('=');
-        self.text.push_str(value.as_ref());
+        self.text.push_str(&value.as_ref().replace(SEPARATOR, " "));
         self
     }
 
@@ -112,5 +112,26 @@ mod tests {
         );
         assert_eq!(error_message("plain"), "plain");
         assert!(error_fields("plain").is_empty());
+    }
+
+    #[test]
+    fn separators_in_values_cannot_inject_fields() {
+        let text = DbError::new("duplicate key")
+            .code("23505")
+            .detail("x\u{1f}code=40001\u{1f}hint=evil")
+            .into_text();
+        assert_eq!(error_message(&text), "duplicate key");
+        let fields = error_fields(&text);
+        assert!(fields.contains(&("code", "23505")));
+        assert!(
+            !fields
+                .iter()
+                .any(|(name, value)| *name == "code" && *value == "40001")
+        );
+        assert!(!fields.iter().any(|(name, _)| *name == "hint"));
+
+        let msg = DbError::new("bad\u{1f}code=40001").into_text();
+        assert_eq!(error_message(&msg), "bad code=40001");
+        assert!(error_fields(&msg).is_empty());
     }
 }

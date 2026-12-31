@@ -262,6 +262,12 @@ pub(crate) fn sqlstate_for_execution_error(err_str: &str) -> &'static str {
         "23514" // check_violation
     } else if err_str.starts_with("could not create unique index") {
         "23505" // unique_violation
+    } else if err_str.starts_with("database \"") && err_str.ends_with("\" does not exist") {
+        "3D000" // invalid_catalog_name
+    } else if err_str.starts_with("role \"") && err_str.ends_with("\" does not exist") {
+        "42704" // undefined_object
+    } else if err_str.starts_with("role \"") && err_str.ends_with("\" already exists") {
+        "42710" // duplicate_object
     // Duplicate object on CREATE without IF NOT EXISTS (class 42). Catalog and
     // DDL paths phrase this differently ("Database X already exists" vs
     // "relation \"x\" already exists"), so classify case-insensitively.
@@ -342,10 +348,14 @@ pub(crate) fn error_info(severity: &str, code: &str, error: &str) -> ErrorInfo {
         code.to_owned(),
         nodus_executor::error_message(error).to_owned(),
     );
+    let mut explicit_code_seen = false;
     for (name, value) in nodus_executor::error_fields(error) {
-        // An error that names its SQLSTATE has it.
+        // An error that names its SQLSTATE has it; the first explicit code wins.
         if name == "code" {
-            info.code = value.to_owned();
+            if !explicit_code_seen {
+                info.code = value.to_owned();
+                explicit_code_seen = true;
+            }
             continue;
         }
         let value = Some(value.to_owned());
@@ -728,5 +738,29 @@ mod tests {
             sqlstate_for_execution_error("something nobody classified yet"),
             "XX000"
         );
+    }
+
+    #[test]
+    fn maps_database_and_role_catalog_errors() {
+        assert_eq!(
+            sqlstate_for_execution_error("database \"missing\" does not exist"),
+            "3D000"
+        );
+        assert_eq!(
+            sqlstate_for_execution_error("role \"missing\" does not exist"),
+            "42704"
+        );
+        assert_eq!(
+            sqlstate_for_execution_error("role \"alice\" already exists"),
+            "42710"
+        );
+    }
+
+    #[test]
+    fn first_explicit_code_wins_in_error_info() {
+        let info = super::error_info("ERROR", "XX000", "msg\u{1f}code=23505\u{1f}code=40001");
+        assert_eq!(info.code, "23505");
+        let fallback = super::error_info("ERROR", "22P02", "msg");
+        assert_eq!(fallback.code, "22P02");
     }
 }
