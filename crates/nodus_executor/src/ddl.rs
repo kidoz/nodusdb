@@ -2311,12 +2311,21 @@ impl MemExecutor {
             },
         )?;
         let prefix = format!("{}:", tbl.id);
-        for (key, row) in self.scan_rows_keyed(tbl.id, &ctx.session_id)? {
+        let rows = self.scan_rows_keyed(tbl.id, &ctx.session_id)?;
+        // Use the same bounded intent batches as INSERT. Finish the buffer on
+        // every return path and never publish Ready until all writes succeed.
+        self.begin_insert_buffering(&ctx.session_id);
+        let backfill = rows.into_iter().try_for_each(|(key, row)| -> Result<()> {
+            crate::runtime_limits::step()?;
             let pk = key.strip_prefix(&prefix).unwrap_or(&key);
             if let Some(value) = Self::index_leading_value(tbl, &index, &row) {
                 self.write_row_index_entry(&ctx.session_id, tbl, &index, &value, pk, &row)?;
             }
-        }
+            Ok(())
+        });
+        let flushed = self.finish_insert_buffering(&ctx.session_id);
+        backfill?;
+        flushed?;
         self.catalog_writer.update_index_state(
             tbl.id,
             index.id,
