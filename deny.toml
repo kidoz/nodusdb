@@ -21,10 +21,6 @@ version = 2
 unmaintained = "all"
 yanked = "warn"
 ignore = [
-    # NodusDB holds bincode at 2.x on purpose: 3.0.0 on crates.io is only a
-    # compile_error! tombstone. bincode 1.3.3 also arrives via madsim, which
-    # cannot be moved. Revisit when a real bincode 3.x lands.
-    { id = "RUSTSEC-2025-0141", reason = "bincode 2.x is a deliberate hold; 3.0.0 is a compile_error! tombstone, and madsim pulls 1.3" },
     # paste is a transitive proc-macro of porcupine-rs, a test-only
     # linearizability checker used by the distributed tests. No maintained
     # release of porcupine-rs exists without it yet.
@@ -67,7 +63,7 @@ name = "x509-certificate"
 allow = ["MPL-2.0"]
 
 [bans]
-# The tree legitimately carries duplicate versions (base64, bincode, itertools,
+# The tree legitimately carries duplicate versions (base64, itertools,
 # syn, thiserror, ...). Review duplicates manually when bumping dependencies
 # rather than failing the gate on them.
 multiple-versions = "allow"

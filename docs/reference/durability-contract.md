@@ -229,6 +229,23 @@ CRC tail policy remains unchanged. Without durable synced-length or format-mode
 metadata, arbitrary deletion at valid record boundaries (including loss of a
 header in an otherwise valid historical-looking root) cannot always be detected.
 
+## SSTable v2 version chains
+
+The private `nodus_storage_lsm` chain codec preserves the Bincode 2 standard
+layout previously written through Serde. Each value starts with a version
+count. Each version stores an optional length-prefixed byte string, its
+unsigned timestamp, an optional transaction UUID and an intent flag, in order.
+Option tags and flags are one byte, either 0 or 1. A missing value is a
+tombstone. A present value of length zero is an empty byte string. A present
+UUID has length 16 followed by its 16 bytes.
+
+Counts, lengths and timestamps through 250 occupy one byte. Markers 251, 252
+and 253 precede little-endian 16-, 32- and 64-bit integers respectively.
+Readers check lengths against the entry boundary and reject invalid tags,
+truncation and trailing bytes. Valid v2 entries remain readable in both
+upgrade directions. Changing this layout requires a new format version and
+a gated writer. WAL framing retains its little-endian 32-bit fields.
+
 ## Manifest recovery
 
 An existing `MANIFEST` is authoritative. Startup must read and decode it before

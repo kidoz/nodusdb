@@ -15,7 +15,9 @@
 //! of the previous O(#entries) full-file linear scan, with compact binary values
 //! instead of JSON.
 
-use anyhow::{Result, bail};
+mod chain_codec;
+
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use nodus_mvcc::VersionChain;
 use std::fs::File;
@@ -222,17 +224,24 @@ impl Sstable {
                 block_start = out.len();
             }
 
-            put_u32(&mut out, key.len() as u32);
+            put_u32(
+                &mut out,
+                u32::try_from(key.len()).context("sstable: key too large")?,
+            );
             out.extend_from_slice(key);
-            let val = bincode::serde::encode_to_vec(chain, bincode::config::standard())?;
-            put_u32(&mut out, val.len() as u32);
-            out.extend_from_slice(&val);
+            let length_offset = out.len();
+            put_u32(&mut out, 0);
+            let start = out.len();
+            chain_codec::encode(chain, &mut out);
+            let length = u32::try_from(out.len() - start).context("sstable: chain too large")?;
+            out[length_offset..start].copy_from_slice(&length.to_le_bytes());
 
             if out.len() - block_start >= BLOCK_SIZE {
                 index.push(BlockHandle {
                     first_key: block_first_key.take().unwrap(),
                     offset: block_start as u64,
-                    len: (out.len() - block_start) as u32,
+                    len: u32::try_from(out.len() - block_start)
+                        .context("sstable: block too large")?,
                 });
             }
         }
@@ -240,7 +249,7 @@ impl Sstable {
             index.push(BlockHandle {
                 first_key,
                 offset: block_start as u64,
-                len: (out.len() - block_start) as u32,
+                len: u32::try_from(out.len() - block_start).context("sstable: block too large")?,
             });
         }
 
@@ -349,9 +358,7 @@ impl Sstable {
             let vlen = reader.take_u32()? as usize;
             let val = reader.take(vlen)?;
             if entry_key == key {
-                let (chain, _): (VersionChain, usize) =
-                    bincode::serde::decode_from_slice(val, bincode::config::standard())?;
-                return Ok(Some(chain));
+                return chain_codec::decode(val).map(Some);
             }
         }
         Ok(None)
@@ -448,8 +455,7 @@ impl SstableIterator {
         ) as usize;
         let val = read_entry_bytes(&mut self.file, vlen, avail)?;
         self.position += (8 + klen + vlen) as u64;
-        let (chain, _): (VersionChain, usize) =
-            bincode::serde::decode_from_slice(&val, bincode::config::standard())?;
+        let chain = chain_codec::decode(&val)?;
         Ok(Some((Bytes::from(key), chain)))
     }
 }
