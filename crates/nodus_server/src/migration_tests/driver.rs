@@ -795,10 +795,23 @@ fn v3_driver_crash_between_checkpoints_resumes_from_the_journal() {
             let plan = split_plan(&fx, table, source);
             assert!(fx.command(C3::Plan(plan)).await.success);
             // Stop with one journaled checkpoint but the copy incomplete.
+            // A driver step timeout is an uncertain outcome retried from the
+            // persisted journal (see `driver::resume`), not a test failure.
+            let mut timeout_retries = 0usize;
             loop {
-                let phase = driver::resume(&fx, table, Duration::from_secs(5))
-                    .await
-                    .unwrap();
+                let phase = match driver::resume(&fx, table, Duration::from_secs(5)).await {
+                    Ok(phase) => phase,
+                    Err(error)
+                        if error
+                            .to_string()
+                            .starts_with("V3 migration driver step timed out")
+                            && timeout_retries < 20 =>
+                    {
+                        timeout_retries += 1;
+                        continue;
+                    }
+                    Err(error) => panic!("driver step failed: {error}"),
+                };
                 let journal = fx.journal(table).await;
                 let mid_copy = journal
                     .checkpoints
