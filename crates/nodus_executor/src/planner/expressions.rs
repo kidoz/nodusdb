@@ -2858,15 +2858,59 @@ pub(crate) fn numeric_div(a: crate::numeric::Numeric, b: crate::numeric::Numeric
         .map_or_else(crate::eval_error::raise, Value::Numeric)
 }
 
-/// Applies a unary operator to a value; type-invalid combinations yield `Null`.
+/// Applies a unary operator to a value; NULL propagates and type-invalid or
+/// overflowing negations record a statement error through `eval_error`.
 pub(crate) fn apply_unary_op(op: ScalarUnaryOp, v: Value) -> Value {
+    fn neg_i64(i: i64) -> Value {
+        i.checked_neg().map(Value::Int).unwrap_or_else(|| {
+            crate::eval_error::raise(
+                crate::error_fields::DbError::new("bigint out of range")
+                    .code("22003")
+                    .into_text(),
+            )
+        })
+    }
     match (op, v) {
-        (ScalarUnaryOp::Neg, Value::Int(i)) => Value::Int(-i),
+        (ScalarUnaryOp::Neg, Value::Int(i)) => neg_i64(i),
         (ScalarUnaryOp::Neg, Value::Float(f)) => Value::Float(-f),
         (ScalarUnaryOp::Neg, Value::Numeric(d)) => Value::Numeric(-d),
+        (ScalarUnaryOp::Neg, Value::Text(t)) => {
+            let trimmed = t.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return neg_i64(i);
+            }
+            if let Ok(d) = crate::numeric::Numeric::parse(trimmed) {
+                return Value::Numeric(-d);
+            }
+            if (trimmed.contains(':') || trimmed.chars().any(|c| c.is_ascii_alphabetic()))
+                && let Some(interval) = crate::datetime::Interval::parse(trimmed)
+            {
+                let negated = crate::datetime::Interval::new(
+                    interval.months.saturating_neg(),
+                    interval.days.saturating_neg(),
+                    interval.micros.saturating_neg(),
+                );
+                return Value::Text(negated.format());
+            }
+            crate::eval_error::raise(
+                crate::error_fields::DbError::new(format!(
+                    "invalid input syntax for type numeric: \"{t}\""
+                ))
+                .code("22P02")
+                .into_text(),
+            )
+        }
         (ScalarUnaryOp::Not, Value::Bool(b)) => Value::Bool(!b),
         (_, Value::Null) => Value::Null,
-        _ => Value::Null,
+        (ScalarUnaryOp::Neg, other) => crate::eval_error::raise(
+            crate::error_fields::DbError::new(format!(
+                "operator does not exist: - {}",
+                crate::value::value_type_name(&other)
+            ))
+            .code("42883")
+            .into_text(),
+        ),
+        (ScalarUnaryOp::Not, _) => Value::Null,
     }
 }
 
@@ -2957,6 +3001,9 @@ pub(crate) fn apply_binary_op(op: ScalarBinaryOp, l: Value, r: Value) -> Value {
             }
             use std::cmp::Ordering::{Equal, Greater, Less};
             let (l, r) = unify_for_comparison(l, r);
+            if matches!(l, Value::Null) || matches!(r, Value::Null) {
+                return Value::Null;
+            }
             let ord = interval_aware_compare(&l, &r);
             Value::Bool(match op {
                 Op::Eq => ord == Equal,
@@ -3124,7 +3171,8 @@ fn numeric_text_operands(l: &Value, r: &Value) -> Option<(Value, Value)> {
 
 /// Resolves an untyped text operand against a typed one, the way PostgreSQL
 /// resolves an unknown-typed literal to the other operand's type (`5 = '5'`,
-/// `flag = 't'`, `doc = '{"a":1}'`). Text that doesn't parse is left as is.
+/// `flag = 't'`, `doc = '{"a":1}'`). Unparseable text against a typed numeric or
+/// boolean raises `22P02`; other pairs keep their fallback ordering.
 fn unify_for_comparison(l: Value, r: Value) -> (Value, Value) {
     fn resolve(text: &str, typed: &Value) -> Option<Value> {
         let t = text.trim();
@@ -3145,13 +3193,41 @@ fn unify_for_comparison(l: Value, r: Value) -> (Value, Value) {
             _ => None,
         }
     }
+    fn strict_scalar(typed: &Value) -> Option<&'static str> {
+        match typed {
+            Value::Int(_) => Some("integer"),
+            Value::Float(_) => Some("double precision"),
+            Value::Numeric(_) => Some("numeric"),
+            Value::Bool(_) => Some("boolean"),
+            _ => None,
+        }
+    }
+    fn reject(text: &str, typed: &Value) {
+        if let Some(type_name) = strict_scalar(typed) {
+            crate::eval_error::raise(
+                crate::error_fields::DbError::new(format!(
+                    "invalid input syntax for type {type_name}: \"{text}\""
+                ))
+                .code("22P02")
+                .into_text(),
+            );
+        }
+    }
     match (&l, &r) {
         (Value::Text(t), typed) => match resolve(t, typed) {
             Some(v) => (v, r),
+            None if strict_scalar(typed).is_some() => {
+                reject(t, typed);
+                (Value::Null, Value::Null)
+            }
             None => (l, r),
         },
         (typed, Value::Text(t)) => match resolve(t, typed) {
             Some(v) => (l, v),
+            None if strict_scalar(typed).is_some() => {
+                reject(t, typed);
+                (Value::Null, Value::Null)
+            }
             None => (l, r),
         },
         _ => (l, r),
@@ -3275,5 +3351,165 @@ fn json_step(json: &serde_json::Value, key: &Value) -> Option<serde_json::Value>
                 .cloned()
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+
+    fn expect_eval_err_code(code: &str) {
+        let err = crate::eval_error::check()
+            .expect_err("expected a recorded eval error")
+            .to_string();
+        assert!(
+            crate::error_fields(&err)
+                .iter()
+                .any(|(k, v)| *k == "code" && *v == code),
+            "expected SQLSTATE {code}, got {err}"
+        );
+    }
+
+    #[test]
+    fn unary_neg_overflow_and_type_errors_raise_instead_of_null() {
+        crate::eval_error::reset();
+        assert_eq!(
+            apply_unary_op(ScalarUnaryOp::Neg, Value::Int(i64::MIN)),
+            Value::Null
+        );
+        expect_eval_err_code("22003");
+
+        crate::eval_error::reset();
+        assert_eq!(
+            apply_unary_op(ScalarUnaryOp::Neg, Value::Text("abc".into())),
+            Value::Null
+        );
+        expect_eval_err_code("22P02");
+
+        crate::eval_error::reset();
+        assert_eq!(
+            apply_unary_op(ScalarUnaryOp::Neg, Value::Bool(true)),
+            Value::Null
+        );
+        expect_eval_err_code("42883");
+
+        crate::eval_error::reset();
+        assert_eq!(
+            apply_unary_op(ScalarUnaryOp::Neg, Value::Int(5)),
+            Value::Int(-5)
+        );
+        assert_eq!(
+            apply_unary_op(ScalarUnaryOp::Neg, Value::Text("5".into())),
+            Value::Int(-5)
+        );
+        assert_eq!(apply_unary_op(ScalarUnaryOp::Neg, Value::Null), Value::Null);
+        assert_eq!(
+            apply_unary_op(ScalarUnaryOp::Not, Value::Bool(false)),
+            Value::Bool(true)
+        );
+        assert!(crate::eval_error::check().is_ok());
+    }
+
+    #[test]
+    fn comparison_unification_rejects_unparseable_text_only_against_typed_scalars() {
+        crate::eval_error::reset();
+        assert_eq!(
+            apply_binary_op(ScalarBinaryOp::Eq, Value::Int(1), Value::Text("abc".into())),
+            Value::Null
+        );
+        expect_eval_err_code("22P02");
+
+        crate::eval_error::reset();
+        assert_eq!(
+            apply_binary_op(ScalarBinaryOp::Lt, Value::Int(1), Value::Text("abc".into())),
+            Value::Null
+        );
+        expect_eval_err_code("22P02");
+
+        crate::eval_error::reset();
+        assert_eq!(
+            apply_binary_op(
+                ScalarBinaryOp::Eq,
+                Value::Bool(true),
+                Value::Text("abc".into())
+            ),
+            Value::Null
+        );
+        expect_eval_err_code("22P02");
+
+        crate::eval_error::reset();
+        assert_eq!(
+            apply_binary_op(
+                ScalarBinaryOp::Eq,
+                Value::Text("a".into()),
+                Value::Text("a".into())
+            ),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            apply_binary_op(
+                ScalarBinaryOp::Eq,
+                Value::Text("a".into()),
+                Value::Text("abc".into())
+            ),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            apply_binary_op(ScalarBinaryOp::Eq, Value::Int(1), Value::Int(1)),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            apply_binary_op(ScalarBinaryOp::Eq, Value::Int(1), Value::Text("1".into())),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            apply_binary_op(ScalarBinaryOp::Lt, Value::Int(1), Value::Text("2".into())),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            apply_binary_op(ScalarBinaryOp::Eq, Value::Null, Value::Int(1)),
+            Value::Null
+        );
+        assert_eq!(
+            apply_binary_op(ScalarBinaryOp::Lt, Value::Null, Value::Text("abc".into())),
+            Value::Null
+        );
+        assert!(crate::eval_error::check().is_ok());
+    }
+
+    #[test]
+    fn unary_and_comparison_errors_propagate_through_sql_execution() {
+        let run = crate::dml_join_tests::session();
+        run("create table avail_neg_t (v bigint)").unwrap();
+        run("insert into avail_neg_t values (-9223372036854775808)").unwrap();
+        let min_val = run("select v from avail_neg_t").unwrap();
+        assert_eq!(min_val.rows[0].values[0], Value::Int(i64::MIN));
+
+        let err = run("select -v from avail_neg_t").unwrap_err().to_string();
+        assert!(err.contains("bigint out of range"), "{err}");
+
+        for (sql, code) in [
+            ("select -'abc'", "22P02"),
+            ("select -true", "42883"),
+            ("select 1 = 'abc'", "22P02"),
+            ("select 1 < 'abc'", "22P02"),
+        ] {
+            let err = run(sql).unwrap_err().to_string();
+            assert!(
+                crate::error_fields(&err)
+                    .iter()
+                    .any(|(k, v)| *k == "code" && *v == code),
+                "sql={sql} err={err}"
+            );
+        }
+
+        let ok = run("select 'a' = 'a', 1 = 1").unwrap();
+        assert_eq!(ok.rows.len(), 1);
+        assert_eq!(
+            ok.rows[0].values,
+            vec![Value::Bool(true), Value::Bool(true)]
+        );
+        let null_cmp = run("select (null = 1) is null").unwrap();
+        assert_eq!(null_cmp.rows[0].values, vec![Value::Bool(true)]);
     }
 }
