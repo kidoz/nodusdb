@@ -1160,7 +1160,7 @@ impl MemExecutor {
         }
         let mut sequences = Vec::new();
         for tbl in &targets {
-            self.authorize(ctx, Action::Delete, ResourceRef::Table(tbl.id))?;
+            self.authorize(ctx, Action::Truncate, ResourceRef::Table(tbl.id))?;
             sequences.extend(
                 tbl.columns
                     .iter()

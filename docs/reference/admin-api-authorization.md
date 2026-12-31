@@ -114,6 +114,14 @@ by that object kind, and publishes those explicit privileges instead of a
 wildcard grant. New table `ALL` grants confer neither ownership nor destructive
 DDL authority. `TEMP` and `TEMPORARY` name the same database privilege.
 
+Creating a SQL table, view or schema records its owner. The effective role
+owns a new object unless an explicit schema authorization names another role.
+Before catalog transactions are enabled, table creation and owner assignment
+are separate catalog writes. Legacy ownerless objects require a superuser to
+assign an owner. Altering or dropping a relation or schema requires ownership
+or superuser authority. A schema CREATE grant permits creating objects there.
+TRUNCATE and REFERENCES require their respective privileges.
+
 NOINHERIT stops automatic privilege inheritance at that role. Membership still
 permits an explicit SET ROLE. This model uses the current role attribute for
 all its memberships. It does not store per-membership inheritance flags.

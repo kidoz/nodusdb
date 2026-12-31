@@ -1269,31 +1269,34 @@ impl MemExecutor {
             }
         }
         let now = UtcTimestamp::now();
-        self.catalog_writer.create_table(CreateTableRequest {
-            id,
-            database_id: db.id,
-            schema_id: schema.id,
-            name: type_name,
-            columns: vec![ColumnDescriptor {
-                id: nodus_catalog::ColumnId::new(),
-                name: TYPE_COLUMN.to_string(),
-                version: 1,
-                created_at: now,
-                updated_at: now,
-                state: DescriptorState::Public,
-                data_type: serde_json::to_string(&definition)?,
-                nullable: true,
-                default_expr: None,
-                comment: None,
-                statistics_target: -1,
-            }],
-            constraints: vec![],
-            view_query: None,
-            materialized_query: None,
-            parents: Vec::new(),
-            partition_by: None,
-            partition_bound: None,
-        })?;
+        self.create_owned_relation(
+            ctx,
+            CreateTableRequest {
+                id,
+                database_id: db.id,
+                schema_id: schema.id,
+                name: type_name,
+                columns: vec![ColumnDescriptor {
+                    id: nodus_catalog::ColumnId::new(),
+                    name: TYPE_COLUMN.to_string(),
+                    version: 1,
+                    created_at: now,
+                    updated_at: now,
+                    state: DescriptorState::Public,
+                    data_type: serde_json::to_string(&definition)?,
+                    nullable: true,
+                    default_expr: None,
+                    comment: None,
+                    statistics_target: -1,
+                }],
+                constraints: vec![],
+                view_query: None,
+                materialized_query: None,
+                parents: Vec::new(),
+                partition_by: None,
+                partition_bound: None,
+            },
+        )?;
         forget_found();
         Ok(QueryOutput::tag(if domain {
             "CREATE DOMAIN"
@@ -1313,7 +1316,7 @@ impl MemExecutor {
         let t = self.named_type(&name)?;
         self.authorize(
             ctx,
-            nodus_authz::Action::CreateTable,
+            nodus_authz::Action::Ownership,
             nodus_catalog::ResourceRef::Table(t.id),
         )?;
         let tag = if domain { "ALTER DOMAIN" } else { "ALTER TYPE" };
@@ -1793,7 +1796,7 @@ impl MemExecutor {
                 Some(t) => {
                     self.authorize(
                         ctx,
-                        nodus_authz::Action::CreateTable,
+                        nodus_authz::Action::Ownership,
                         nodus_catalog::ResourceRef::Table(t.id),
                     )?;
                     if domain && t.domain().is_none() {

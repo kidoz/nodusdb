@@ -189,6 +189,7 @@ impl MemExecutor {
     /// primary key or unique constraint of the referenced table.
     pub(crate) fn prepare_foreign_key(
         &self,
+        ctx: &ExecutionContext,
         child: &Keys,
         child_schema: &str,
         fk: TableConstraint,
@@ -226,6 +227,14 @@ impl MemExecutor {
                     .map_err(|_| anyhow::anyhow!("relation \"{table}\" does not exist"))?,
             )
         };
+        if let Some(parent) = &parent {
+            self.authorize(
+                ctx,
+                nodus_authz::Action::References,
+                nodus_catalog::ResourceRef::Table(parent.id),
+            )?;
+        }
+
         let parent_keys = parent.as_ref().map(Keys::of);
         let parent_keys = parent_keys.as_ref().unwrap_or(child);
         let referred_columns = if referred_columns.is_empty() {

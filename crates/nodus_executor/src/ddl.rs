@@ -12,6 +12,22 @@ use nodus_catalog::{ColumnDescriptor, CreateTableRequest, DescriptorState};
 use nodus_temporal::UtcTimestamp;
 
 impl MemExecutor {
+    // Use existing catalog operations so older Raft peers apply the same
+    // ownership change. Level 6 publishes both changes in one catalog image.
+    pub(crate) fn create_owned_relation(
+        &self,
+        ctx: &ExecutionContext,
+        request: CreateTableRequest,
+    ) -> Result<nodus_catalog::TableDescriptor> {
+        let table = self.catalog_writer.create_table(request)?;
+        self.catalog_writer.update_table_descriptor(
+            nodus_catalog::TableDescriptorChange::SetOwner {
+                table_id: table.id,
+                owner_role_id: Some(nodus_catalog::RoleId(self.effective_principal(ctx).0)),
+            },
+        )
+    }
+
     /// `CREATE TABLE`; with `materialized_query`, the table a materialized
     /// view stores its rows in.
     #[allow(clippy::too_many_arguments)]
@@ -287,7 +303,7 @@ impl MemExecutor {
         };
         let constraints = constraints
             .into_iter()
-            .map(|c| self.prepare_foreign_key(&keys, schema_name, c))
+            .map(|c| self.prepare_foreign_key(ctx, &keys, schema_name, c))
             .collect::<Result<Vec<_>>>()?;
         // A `serial` or identity column's sequence, validated before anything
         // is created.
@@ -410,19 +426,22 @@ impl MemExecutor {
                 .map(|(_, ids)| ids.clone())
                 .unwrap_or_default()
         };
-        let tbl = self.catalog_writer.create_table(CreateTableRequest {
-            id: nodus_catalog::TableId::new(),
-            database_id: db.id,
-            schema_id: sch.id,
-            name: table_only.to_string(),
-            columns: descriptors,
-            constraints,
-            view_query: None,
-            materialized_query,
-            parents: parents.iter().map(|p| p.id).collect(),
-            partition_by: partition_by.clone(),
-            partition_bound: partition_bound_text.clone(),
-        })?;
+        let tbl = self.create_owned_relation(
+            ctx,
+            CreateTableRequest {
+                id: nodus_catalog::TableId::new(),
+                database_id: db.id,
+                schema_id: sch.id,
+                name: table_only.to_string(),
+                columns: descriptors,
+                constraints,
+                view_query: None,
+                materialized_query,
+                parents: parents.iter().map(|p| p.id).collect(),
+                partition_by: partition_by.clone(),
+                partition_bound: partition_bound_text.clone(),
+            },
+        )?;
 
         // A composite primary key is one index per column, but its
         // deferrability belongs to the whole key.
@@ -754,7 +773,7 @@ impl MemExecutor {
                 .get_table(db_name, schema_name, table_only)
             {
                 Ok(tbl) if crate::sequences::is_sequence(&tbl) => {
-                    self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+                    self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
                     self.catalog_writer.drop_table(tbl.id)?;
                 }
                 Ok(_) => anyhow::bail!("\"{table_only}\" is not a sequence"),
@@ -793,7 +812,7 @@ impl MemExecutor {
             }
             Err(_) => anyhow::bail!("relation \"{sequence}\" does not exist"),
         };
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
         self.sequences.alter(&ctx.session_id, &name, &change)?;
         if let Some(new_name) = change.rename {
             if self
@@ -964,7 +983,7 @@ impl MemExecutor {
         if !fits {
             anyhow::bail!("\"{table_only}\" is not {noun}");
         }
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
         if let Some(column) = &column
             && !tbl.columns.iter().any(|c| &c.name == column)
         {
@@ -1021,7 +1040,7 @@ impl MemExecutor {
             }
             anyhow::bail!("relation \"{written}\" does not exist");
         };
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
         self.catalog_writer.update_table_descriptor(
             nodus_catalog::TableDescriptorChange::SetIndexComment {
                 table_id: tbl.id,
@@ -1199,7 +1218,7 @@ impl MemExecutor {
         let tbl = self
             .catalog_reader
             .get_table(db_name, schema_name, table_only)?;
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
         let column = column_name.last().cloned().unwrap_or_default();
         if !tbl
             .columns
@@ -1640,7 +1659,7 @@ impl MemExecutor {
             Some(tbl) if tbl.view_query.is_none() => {
                 anyhow::bail!("\"{}\" is not a view", tbl.name)
             }
-            Some(_) => {}
+            Some(tbl) => self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?,
             None => self.reject_type_name(schema_name, view_only)?,
         }
 
@@ -1673,19 +1692,22 @@ impl MemExecutor {
         if let Some(tbl) = existing {
             self.catalog_writer.drop_table(tbl.id)?;
         }
-        self.catalog_writer.create_table(CreateTableRequest {
-            id: nodus_catalog::TableId::new(),
-            database_id: db.id,
-            schema_id: sch.id,
-            name: view_only.to_string(),
-            columns: view_cols,
-            constraints: vec![],
-            view_query: Some(view_query_json),
-            materialized_query: None,
-            parents: Vec::new(),
-            partition_by: None,
-            partition_bound: None,
-        })?;
+        self.create_owned_relation(
+            ctx,
+            CreateTableRequest {
+                id: nodus_catalog::TableId::new(),
+                database_id: db.id,
+                schema_id: sch.id,
+                name: view_only.to_string(),
+                columns: view_cols,
+                constraints: vec![],
+                view_query: Some(view_query_json),
+                materialized_query: None,
+                parents: Vec::new(),
+                partition_by: None,
+                partition_bound: None,
+            },
+        )?;
 
         Ok(QueryOutput::tag("CREATE VIEW"))
     }
@@ -1723,7 +1745,7 @@ impl MemExecutor {
             if RelationKind::of(&tbl) != Some(kind) {
                 anyhow::bail!("\"{relation}\" is not {}", kind.article_noun());
             }
-            self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+            self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
             if !targets.iter().any(|t| t.id == tbl.id) {
                 targets.push(tbl);
             }
@@ -1946,7 +1968,7 @@ impl MemExecutor {
         let tbl = self
             .catalog_reader
             .get_table(db_name, schema_name, table_only)?;
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
         Self::reject_iceberg_mutation(&tbl)?;
         let name = if name.is_empty() {
             self.unused_relation_name(&format!("{table_only}_{}_idx", columns.join("_")))?
@@ -2341,7 +2363,7 @@ impl MemExecutor {
         let tables = self.catalog_reader.list_all_tables("default")?;
         for tbl in tables {
             if tbl.indexes.iter().any(|i| i.name == name) {
-                self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+                self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
                 self.catalog_writer.update_table_descriptor(
                     nodus_catalog::TableDescriptorChange::DropIndex {
                         table_id: tbl.id,

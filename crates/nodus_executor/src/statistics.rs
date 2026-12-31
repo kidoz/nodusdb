@@ -276,7 +276,7 @@ impl MemExecutor {
         };
         self.authorize(
             ctx,
-            nodus_authz::Action::CreateTable,
+            nodus_authz::Action::Ownership,
             nodus_catalog::ResourceRef::Table(table.id),
         )?;
         let db = self.catalog_reader.get_database("default")?;
@@ -312,31 +312,34 @@ impl MemExecutor {
             data: Vec::new(),
         };
         let now = nodus_temporal::UtcTimestamp::now();
-        self.catalog_writer.create_table(CreateTableRequest {
-            id: TableId::new(),
-            database_id: db.id,
-            schema_id: schema.id,
-            name: object_name,
-            columns: vec![ColumnDescriptor {
-                id: nodus_catalog::ColumnId::new(),
-                name: STATISTICS_COLUMN.to_string(),
-                version: 1,
-                created_at: now,
-                updated_at: now,
-                state: DescriptorState::Public,
-                data_type: serde_json::to_string(&definition)?,
-                nullable: true,
-                default_expr: None,
-                comment: None,
-                statistics_target: -1,
-            }],
-            constraints: vec![],
-            view_query: None,
-            materialized_query: None,
-            parents: Vec::new(),
-            partition_by: None,
-            partition_bound: None,
-        })?;
+        self.create_owned_relation(
+            ctx,
+            CreateTableRequest {
+                id: TableId::new(),
+                database_id: db.id,
+                schema_id: schema.id,
+                name: object_name,
+                columns: vec![ColumnDescriptor {
+                    id: nodus_catalog::ColumnId::new(),
+                    name: STATISTICS_COLUMN.to_string(),
+                    version: 1,
+                    created_at: now,
+                    updated_at: now,
+                    state: DescriptorState::Public,
+                    data_type: serde_json::to_string(&definition)?,
+                    nullable: true,
+                    default_expr: None,
+                    comment: None,
+                    statistics_target: -1,
+                }],
+                constraints: vec![],
+                view_query: None,
+                materialized_query: None,
+                parents: Vec::new(),
+                partition_by: None,
+                partition_bound: None,
+            },
+        )?;
         Ok(QueryOutput::tag("CREATE STATISTICS"))
     }
 
@@ -353,7 +356,7 @@ impl MemExecutor {
                 Some(object) => {
                     self.authorize(
                         ctx,
-                        nodus_authz::Action::CreateTable,
+                        nodus_authz::Action::Ownership,
                         nodus_catalog::ResourceRef::Table(object.id),
                     )?;
                     found.push(object);
@@ -401,7 +404,7 @@ impl MemExecutor {
             .get_table_by_id(object.definition.table_id)?;
         self.authorize(
             ctx,
-            nodus_authz::Action::CreateTable,
+            nodus_authz::Action::Ownership,
             nodus_catalog::ResourceRef::Table(table.id),
         )?;
         let mut definition = object.definition.clone();

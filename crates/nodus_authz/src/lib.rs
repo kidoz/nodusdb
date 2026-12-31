@@ -176,7 +176,8 @@ impl DefaultAuthzEngine {
         // Object ALL is ordinary access; System ALL is handled by the separate
         // superuser check. Delegation requires explicit authority or options.
         let matched = grants.into_iter().find(|g| {
-            effective.contains(&g.principal_id)
+            request.action != Action::Ownership
+                && effective.contains(&g.principal_id)
                 && (g.privilege.eq_ignore_ascii_case(wanted)
                     || (g.privilege.eq_ignore_ascii_case("ALL")
                         && request.action != Action::ManageGrants))
@@ -401,6 +402,13 @@ impl AuthzEngine for DefaultAuthzEngine {
             });
         }
 
+        if self.owns(&request, &effective)? {
+            steps.push("Principal owns the resource.".into());
+            return Ok(AuthzExplanation {
+                is_allowed: true,
+                steps,
+            });
+        }
         match matched {
             Some(grant) => {
                 steps.push(format!(

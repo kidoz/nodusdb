@@ -214,13 +214,13 @@ impl MemExecutor {
         let db = self.catalog_reader.get_database("default")?;
         self.authorize(ctx, Action::CreateSchema, ResourceRef::Database(db.id))?;
         check_schema_name(&schema_name)?;
-        if let Some(role) = &authorization
-            && self.catalog_reader.get_principal_by_name(role).is_err()
-        {
-            return Err(DbError::new(format!("role \"{role}\" does not exist"))
-                .code("42704")
-                .into());
-        }
+        let owner = if let Some(role) = &authorization {
+            let principal = self.resolve_grantee_name(ctx, role)?;
+            self.check_new_owner(ctx, principal.id)?;
+            principal.id
+        } else {
+            self.effective_principal(ctx)
+        };
         // Checked first: a replicated catalog reports a lost race only as a
         // missing schema.
         if self
@@ -247,7 +247,7 @@ impl MemExecutor {
                 id: nodus_catalog::SchemaId::new(),
                 database_id: db.id,
                 name: schema_name.clone(),
-                owner_role_id: None,
+                owner_role_id: Some(nodus_catalog::RoleId(owner.0)),
                 managed_access: false,
             })?;
         if !elements.is_empty() {
@@ -316,7 +316,7 @@ impl MemExecutor {
             }
             match self.catalog_reader.get_schema("default", &name) {
                 Ok(schema) => {
-                    self.authorize(ctx, Action::CreateSchema, ResourceRef::Schema(schema.id))?;
+                    self.authorize(ctx, Action::Ownership, ResourceRef::Schema(schema.id))?;
                     if !targets.iter().any(|t| t.id == schema.id) {
                         targets.push(schema);
                     }
@@ -519,11 +519,12 @@ impl MemExecutor {
             .catalog_reader
             .get_schema("default", &name)
             .map_err(|_| missing_schema(&name))?;
-        self.authorize(ctx, Action::CreateSchema, ResourceRef::Schema(schema.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Schema(schema.id))?;
         if let Some(owner) = owner {
             let principal = self.resolve_grantee_name(ctx, &owner).map_err(|_| {
                 DbError::new(format!("role \"{owner}\" does not exist")).code("42704")
             })?;
+            self.check_new_owner(ctx, principal.id)?;
             self.catalog_writer
                 .set_schema_owner(schema.id, Some(nodus_catalog::RoleId(principal.id.0)))?;
             return Ok(QueryOutput::tag("ALTER SCHEMA"));
@@ -619,7 +620,7 @@ impl MemExecutor {
             if kind == "DOMAIN" && t.domain().is_none() {
                 anyhow::bail!("\"{}\" is not a domain", t.name);
             }
-            self.authorize(ctx, Action::CreateTable, ResourceRef::Table(t.id))?;
+            self.authorize(ctx, Action::Ownership, ResourceRef::Table(t.id))?;
             let target = self
                 .catalog_reader
                 .get_schema("default", &target_name)
@@ -687,7 +688,7 @@ impl MemExecutor {
                 .code("42809")
                 .into());
         }
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(table.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(table.id))?;
         let target = self
             .catalog_reader
             .get_schema("default", &target_name)
@@ -975,7 +976,7 @@ impl MemExecutor {
             .catalog_reader
             .get_schema("default", &name)
             .map_err(|_| missing_schema(&name))?;
-        self.authorize(ctx, Action::CreateSchema, ResourceRef::Schema(schema.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Schema(schema.id))?;
         let (_, meta) = self.schema_members(&name)?;
         let meta = match meta {
             Some(meta) => meta,
@@ -1034,7 +1035,7 @@ impl MemExecutor {
             .code("42704")
             .into());
         };
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(t.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(t.id))?;
         if kind == "DOMAIN" && t.domain().is_none() {
             anyhow::bail!("\"{}\" is not a domain", t.name);
         }

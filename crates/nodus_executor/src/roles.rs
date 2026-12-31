@@ -86,6 +86,20 @@ impl MemExecutor {
             .map_or(ctx.principal_id, |role| role.id)
     }
 
+    pub(crate) fn check_new_owner(&self, ctx: &ExecutionContext, owner: PrincipalId) -> Result<()> {
+        if self.is_superuser(ctx)
+            || self
+                .catalog_reader
+                .get_member_principals(self.effective_principal(ctx))?
+                .contains(&owner)
+        {
+            return Ok(());
+        }
+        Err(DbError::new("must be able to SET ROLE to the new owner")
+            .code("42501")
+            .into())
+    }
+
     /// The attributes of the session's effective principal.
     fn effective_attributes(&self, ctx: &ExecutionContext) -> RoleAttributes {
         self.catalog_reader

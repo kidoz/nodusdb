@@ -602,19 +602,22 @@ impl MemExecutor {
         )?))];
         spec.alias = None;
         // One durable, replicated catalog publication, after complete inspection.
-        self.catalog_writer.create_table(CreateTableRequest {
-            id: TableId::new(),
-            database_id: db.id,
-            schema_id: schema.id,
-            name: view_name.into(),
-            columns,
-            constraints: vec![],
-            view_query: Some(serde_json::to_string(&LogicalPlan::TableFunction(spec))?),
-            materialized_query: None,
-            parents: vec![],
-            partition_by: None,
-            partition_bound: None,
-        })?;
+        self.create_owned_relation(
+            ctx,
+            CreateTableRequest {
+                id: TableId::new(),
+                database_id: db.id,
+                schema_id: schema.id,
+                name: view_name.into(),
+                columns,
+                constraints: vec![],
+                view_query: Some(serde_json::to_string(&LogicalPlan::TableFunction(spec))?),
+                materialized_query: None,
+                parents: vec![],
+                partition_by: None,
+                partition_bound: None,
+            },
+        )?;
         tracing::info!(table_id = %descriptor.table_uuid, "Iceberg external view registered");
         Ok(Some(QueryOutput::tag("CREATE VIEW")))
     }

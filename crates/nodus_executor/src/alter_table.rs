@@ -39,7 +39,7 @@ impl MemExecutor {
             }
             Err(_) => anyhow::bail!("relation \"{table_only}\" does not exist"),
         };
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
         Self::reject_iceberg_mutation(&tbl)?;
         // An inherited table's columns pass to its descendants, unless ONLY.
         let descendants = if only {
@@ -326,6 +326,7 @@ impl MemExecutor {
             }
             AlterTableOp::OwnerTo { owner } => {
                 let principal = self.resolve_grantee_name(ctx, &owner)?;
+                self.check_new_owner(ctx, principal.id)?;
                 self.catalog_writer.update_table_descriptor(
                     nodus_catalog::TableDescriptorChange::SetOwner {
                         table_id: tbl.id,
@@ -1338,7 +1339,7 @@ impl MemExecutor {
             }
             NewConstraint::ForeignKey(fk) => {
                 let keys = crate::referential::Keys::of(tbl);
-                let fk = self.prepare_foreign_key(&keys, &self.schema_name_of(tbl), fk)?;
+                let fk = self.prepare_foreign_key(ctx, &keys, &self.schema_name_of(tbl), fk)?;
                 free(&fk.effective_name(&tbl.name))?;
                 if !not_valid {
                     self.validate_constraint(ctx, tbl, &fk)?;
@@ -1824,7 +1825,7 @@ impl MemExecutor {
         else {
             anyhow::bail!("relation \"{index_name}\" does not exist");
         };
-        self.authorize(ctx, Action::CreateTable, ResourceRef::Table(tbl.id))?;
+        self.authorize(ctx, Action::Ownership, ResourceRef::Table(tbl.id))?;
         if self.relation_name_taken(new_name)? {
             anyhow::bail!("relation \"{new_name}\" already exists");
         }

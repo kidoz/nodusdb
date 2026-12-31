@@ -303,6 +303,52 @@ async fn owner_and_superuser_can_grant_without_explicit_grant_options() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn truncate_and_references_require_their_own_privileges() {
+    let (server, admin, delegator) = fixture().await;
+    admin
+        .batch_execute(
+            "GRANT DELETE ON grant_a TO delegator; GRANT CREATE ON SCHEMA public TO delegator",
+        )
+        .await
+        .unwrap();
+    let child = "CREATE TABLE child_ref (id INT PRIMARY KEY, parent_id INT REFERENCES grant_a(id))";
+    for sql in ["TRUNCATE grant_a", child] {
+        let err = delegator.batch_execute(sql).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "42501", "{err:?}");
+    }
+    admin
+        .batch_execute("GRANT TRUNCATE, REFERENCES ON grant_a TO delegator")
+        .await
+        .unwrap();
+    delegator.batch_execute("TRUNCATE grant_a").await.unwrap();
+    delegator.batch_execute(child).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn schema_create_is_separate_from_ownership() {
+    let (server, admin, delegator) = fixture().await;
+    admin.batch_execute("CREATE SCHEMA shared; GRANT CREATE, USAGE ON SCHEMA shared TO delegator; GRANT ALL ON grant_a TO delegator").await.unwrap();
+    delegator.batch_execute("CREATE TABLE shared.mine (id INT); INSERT INTO shared.mine VALUES (1); ALTER TABLE shared.mine ADD COLUMN v INT").await.unwrap();
+    for sql in [
+        "DROP TABLE grant_a",
+        "ALTER TABLE grant_a OWNER TO delegator",
+        "ALTER TABLE shared.mine OWNER TO recipient",
+        "ALTER SCHEMA shared OWNER TO delegator",
+        "DROP SCHEMA shared CASCADE",
+    ] {
+        let error = delegator.batch_execute(sql).await.unwrap_err();
+        assert_eq!(error.code().unwrap().code(), "42501", "{sql} {error:?}");
+    }
+    delegator
+        .batch_execute("DROP TABLE shared.mine")
+        .await
+        .unwrap();
+    admin.batch_execute("DROP SCHEMA shared").await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn noinherit_preserves_membership_but_requires_set_role() {
     let (server, admin, _) = fixture().await;
     admin.batch_execute("CREATE ROLE reader; GRANT SELECT ON grant_a TO reader; GRANT reader TO recipient; ALTER ROLE recipient NOINHERIT").await.unwrap();
