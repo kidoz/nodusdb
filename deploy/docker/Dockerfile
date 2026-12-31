@@ -9,7 +9,7 @@ RUN npm run build
 FROM rust:1-bookworm@sha256:e12566d5abc17a0da741628782cdb504b68b8961f5bfcf677936bf3e8b32de29 AS builder
 WORKDIR /src
 COPY . .
-RUN cargo build --locked --release --bin nodus_server --bin nodus_cli
+RUN cargo build --locked --release --bin nodus_server --bin nodus_cli --features nodus_cli/iceberg
 
 FROM debian:bookworm-slim@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587 AS runtime
 RUN apt-get update \
@@ -24,7 +24,7 @@ RUN groupadd --system --gid 10001 nodus \
 
 COPY --from=builder /src/target/release/nodus_server /usr/local/bin/nodus_server
 COPY --from=builder /src/target/release/nodus_cli /usr/local/bin/nodusctl
-COPY --from=frontend-builder /src/frontend/dist /frontend/dist
+COPY --from=frontend-builder /src/frontend/dist /usr/local/share/nodusdb/console
 COPY LICENSE NOTICE /usr/share/doc/nodusdb/
 COPY deploy/nodus.example.toml /etc/nodus/nodus.toml
 COPY deploy/docker/entrypoint.sh /usr/local/bin/nodus-entrypoint

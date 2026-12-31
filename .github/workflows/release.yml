@@ -39,7 +39,7 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Build release binaries
-        run: cargo build --locked --release --bin nodus_server --bin nodus_cli
+        run: cargo build --locked --release --bin nodus_server --bin nodus_cli --features nodus_cli/iceberg
 
       - name: Stage artifacts
         run: |

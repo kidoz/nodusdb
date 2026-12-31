@@ -45,6 +45,15 @@ environment variables. Its MinIO service builds the
 pinned in `deploy/docker/minio.Dockerfile`; no external MinIO image pull is
 required.
 
+### Packaged tools and console
+
+The release and container builds enable Iceberg in `nodusctl`. Image signing
+uses the digest returned by both tag pushes. Release servers load console
+assets from `/usr/local/share/nodusdb/console`. For another installation path,
+set `NODUS_CONSOLE_DIR` to an absolute directory containing `index.html`.
+The container includes these files. A standalone server installation needs
+a separate frontend build to serve the console.
+
 ## Kubernetes (Helm)
 
 ```bash
