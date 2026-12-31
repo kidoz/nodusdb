@@ -807,7 +807,7 @@ async fn list_roles(State(state): State<AdminState>) -> Json<Value> {
 async fn create_role(
     State(state): State<AdminState>,
     Json(body): Json<CreateRoleBody>,
-) -> Json<Value> {
+) -> Response {
     // Catalog writes route through Raft, whose `submit` blocks the calling
     // thread; offload it so we don't block (and panic on) the async reactor.
     let writer = state.catalog_writer.clone();
@@ -822,9 +822,21 @@ async fn create_role(
     })
     .await;
     match result {
-        Ok(Ok(p)) => Json(json!({ "created": true, "id": p.id.to_string(), "name": p.name })),
-        Ok(Err(e)) => Json(json!({ "created": false, "error": e.to_string() })),
-        Err(e) => Json(json!({ "created": false, "error": format!("task failed: {e}") })),
+        Ok(Ok(p)) => (
+            StatusCode::OK,
+            Json(json!({ "created": true, "id": p.id.to_string(), "name": p.name })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "created": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "created": false, "error": format!("task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -873,10 +885,16 @@ fn resolve_grant_target(
     Ok((principal.id, table.id))
 }
 
-async fn create_grant(State(state): State<AdminState>, Json(body): Json<GrantBody>) -> Json<Value> {
+async fn create_grant(State(state): State<AdminState>, Json(body): Json<GrantBody>) -> Response {
     let (principal_id, table_id) = match resolve_grant_target(&state, &body) {
         Ok(ids) => ids,
-        Err(e) => return Json(json!({ "granted": false, "error": e })),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "granted": false, "error": e })),
+            )
+                .into_response();
+        }
     };
     let writer = state.catalog_writer.clone();
     let privilege = body.privilege.to_uppercase();
@@ -892,16 +910,34 @@ async fn create_grant(State(state): State<AdminState>, Json(body): Json<GrantBod
     })
     .await;
     match result {
-        Ok(Ok(g)) => Json(json!({ "granted": true, "id": g.id.to_string() })),
-        Ok(Err(e)) => Json(json!({ "granted": false, "error": e.to_string() })),
-        Err(e) => Json(json!({ "granted": false, "error": format!("task failed: {e}") })),
+        Ok(Ok(g)) => (
+            StatusCode::OK,
+            Json(json!({ "granted": true, "id": g.id.to_string() })),
+        )
+            .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "granted": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "granted": false, "error": format!("task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
-async fn revoke_grant(State(state): State<AdminState>, Json(body): Json<GrantBody>) -> Json<Value> {
+async fn revoke_grant(State(state): State<AdminState>, Json(body): Json<GrantBody>) -> Response {
     let (principal_id, table_id) = match resolve_grant_target(&state, &body) {
         Ok(ids) => ids,
-        Err(e) => return Json(json!({ "revoked": false, "error": e })),
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "revoked": false, "error": e })),
+            )
+                .into_response();
+        }
     };
     let writer = state.catalog_writer.clone();
     let privilege = body.privilege.to_uppercase();
@@ -914,9 +950,17 @@ async fn revoke_grant(State(state): State<AdminState>, Json(body): Json<GrantBod
     })
     .await;
     match result {
-        Ok(Ok(())) => Json(json!({ "revoked": true })),
-        Ok(Err(e)) => Json(json!({ "revoked": false, "error": e.to_string() })),
-        Err(e) => Json(json!({ "revoked": false, "error": format!("task failed: {e}") })),
+        Ok(Ok(())) => (StatusCode::OK, Json(json!({ "revoked": true }))).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "revoked": false, "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "revoked": false, "error": format!("task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -1525,10 +1569,14 @@ fn export_shards(
     Ok(coverage)
 }
 
-async fn delete_backup(State(state): State<AdminState>, Path(id): Path<String>) -> Json<Value> {
+async fn delete_backup(State(state): State<AdminState>, Path(id): Path<String>) -> Response {
     match state.backup.delete_backup(&id).await {
-        Ok(()) => Json(json!({ "deleted": true })),
-        Err(e) => Json(json!({ "deleted": false, "error": e.to_string() })),
+        Ok(()) => (StatusCode::OK, Json(json!({ "deleted": true }))).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "deleted": false, "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -1720,7 +1768,10 @@ async fn restore_backup(
     let _restore_guard = match state.restore_lock.try_lock() {
         Ok(guard) => guard,
         Err(_) => {
-            return Json(json!({ "restored": 0, "error": "a restore is already in progress" }))
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "restored": 0, "error": "a restore is already in progress" })),
+            )
                 .into_response();
         }
     };
@@ -1749,7 +1800,11 @@ async fn restore_backup(
             }
             Ok(None) => {}
             Err(error) => {
-                return Json(json!({ "restored": 0, "error": error.to_string() })).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "restored": 0, "error": error.to_string() })),
+                )
+                    .into_response();
             }
         }
     }
@@ -1758,19 +1813,31 @@ async fn restore_backup(
         let plan = match state.backup.plan_pitr_restore(target_ts).await {
             Ok(plan) => plan,
             Err(e) => {
-                return Json(json!({ "restored": 0, "error": e.to_string() })).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "restored": 0, "error": e.to_string() })),
+                )
+                    .into_response();
             }
         };
         let objects = match state.backup.restore(&plan.base_backup_id).await {
             Ok(objects) => objects,
             Err(e) => {
-                return Json(json!({ "restored": 0, "error": e.to_string() })).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "restored": 0, "error": e.to_string() })),
+                )
+                    .into_response();
             }
         };
         let wal_segments = match state.backup.load_pitr_wal_segments(&plan).await {
             Ok(segments) => segments,
             Err(e) => {
-                return Json(json!({ "restored": 0, "error": e.to_string() })).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "restored": 0, "error": e.to_string() })),
+                )
+                    .into_response();
             }
         };
         (objects, Some((plan, wal_segments)))
@@ -1778,7 +1845,11 @@ async fn restore_backup(
         let objects = match state.backup.restore(&id).await {
             Ok(objects) => objects,
             Err(e) => {
-                return Json(json!({ "restored": 0, "error": e.to_string() })).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "restored": 0, "error": e.to_string() })),
+                )
+                    .into_response();
             }
         };
         (objects, None)
@@ -1795,7 +1866,11 @@ async fn restore_backup(
     let mut base_manifest = match state.backup.load_manifest(&anchor_id).await {
         Ok(manifest) => manifest,
         Err(e) => {
-            return Json(json!({ "restored": 0, "error": e.to_string() })).into_response();
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "restored": 0, "error": e.to_string() })),
+            )
+                .into_response();
         }
     };
     while base_manifest.backup_type == nodus_backup::BackupType::Incremental {
@@ -1805,7 +1880,11 @@ async fn restore_backup(
         match state.backup.load_manifest(&parent).await {
             Ok(manifest) => base_manifest = manifest,
             Err(e) => {
-                return Json(json!({ "restored": 0, "error": e.to_string() })).into_response();
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "restored": 0, "error": e.to_string() })),
+                )
+                    .into_response();
             }
         }
     }
@@ -1924,18 +2003,24 @@ async fn restore_backup(
             })),
         )
             .into_response(),
-        Ok(Err(RestoreFailure::Failed(e))) => Json(json!({
-            "restored": 0,
-            "error": e.to_string(),
-            "queries_fenced": state.restoring.load(std::sync::atomic::Ordering::Acquire),
-        }))
-        .into_response(),
-        Err(e) => Json(json!({
-            "restored": 0,
-            "error": format!("restore task failed: {e}"),
-            "queries_fenced": state.restoring.load(std::sync::atomic::Ordering::Acquire),
-        }))
-        .into_response(),
+        Ok(Err(RestoreFailure::Failed(e))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "restored": 0,
+                "error": e.to_string(),
+                "queries_fenced": state.restoring.load(std::sync::atomic::Ordering::Acquire),
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "restored": 0,
+                "error": format!("restore task failed: {e}"),
+                "queries_fenced": state.restoring.load(std::sync::atomic::Ordering::Acquire),
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -2307,10 +2392,17 @@ async fn shards_split(
     };
     let map = match planning.meta.get_shard_map(table_id) {
         Ok(map) => map,
-        Err(_) => {
+        Err(e) if e.downcast_ref::<nodus_meta::ShardMapNotFound>().is_some() => {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": "table has no shard map; initialize it first" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to load shard map: {e}") })),
             )
                 .into_response();
         }
@@ -2410,10 +2502,17 @@ async fn shards_merge(
     };
     let map = match planning.meta.get_shard_map(table_id) {
         Ok(map) => map,
-        Err(_) => {
+        Err(e) if e.downcast_ref::<nodus_meta::ShardMapNotFound>().is_some() => {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": "table has no shard map; initialize it first" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to load shard map: {e}") })),
             )
                 .into_response();
         }
@@ -2692,7 +2791,7 @@ async fn import_dump(
     Extension(AuthPrincipal(principal_id)): Extension<AuthPrincipal>,
     Query(query): Query<ImportQuery>,
     body: String,
-) -> Json<Value> {
+) -> Response {
     let executor = state.executor.clone();
     // Run the import AS the authenticated caller, not as the `nodus` superuser:
     // every translated DDL/DML statement is authorized against the caller's own
@@ -2702,7 +2801,11 @@ async fn import_dump(
     let database_id = match state.catalog.get_database("default") {
         Ok(database) => database.id,
         Err(error) => {
-            return Json(json!({"error": format!("default database unavailable: {error}")}));
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("default database unavailable: {error}")})),
+            )
+                .into_response();
         }
     };
     let ctx = nodus_executor::ExecutionContext {
@@ -2731,8 +2834,12 @@ async fn import_dump(
     .await;
 
     match result {
-        Ok(report) => Json(json!({ "report": report })),
-        Err(e) => Json(json!({ "error": format!("import task failed: {e}") })),
+        Ok(report) => (StatusCode::OK, Json(json!({ "report": report }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("import task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
