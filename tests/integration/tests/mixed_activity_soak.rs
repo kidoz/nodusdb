@@ -971,22 +971,13 @@ async fn execute(
     let body = cluster
         .admin_post(0, &format!("/api/v1/shards/{table}/init"))
         .await?;
-    if !body["error"].is_null() {
-        bail!("shard init failed: {body}");
-    }
-    let group_deadline = Instant::now() + Duration::from_secs(60);
-    let group = loop {
-        let map = cluster
-            .admin_get(0, &format!("/api/v1/shards/{table}"))
-            .await?;
-        if let Some(shard_id) = map["shards"][0]["id"].as_str() {
-            break format!("shard-{shard_id}");
-        }
-        if Instant::now() >= group_deadline {
-            bail!("initial shard map was not published: {map}");
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
+    cluster
+        .wait_for_shards(&table, &body, &["shard_id"], Duration::from_secs(60))
+        .await?;
+    let group = format!(
+        "shard-{}",
+        body["shard_id"].as_str().context("missing initial shard")?
+    );
     wait_for_data_group_quorum(&cluster, &group).await?;
 
     let phase = Arc::new(Mutex::new("workload".to_string()));
@@ -1157,30 +1148,10 @@ async fn execute(
             &format!("/api/v1/shards/{table}/split?shard={source}&key={table}:3000"),
         )
         .await?;
-    if !split["error"].is_null()
-        && split["note"] != "journaled; the meta leader's discovery worker resumes it"
-    {
-        bail!("split failed: {split}");
-    }
-    let deadline = Instant::now() + Duration::from_secs(300);
-    let split_map = loop {
-        let map = cluster
-            .admin_get(0, &format!("/api/v1/shards/{table}"))
-            .await?;
-        if map["shards"]
-            .as_array()
-            .is_some_and(|shards| shards.len() == 2)
-        {
-            break map;
-        }
-        if Instant::now() >= deadline {
-            bail!("split did not publish two shards: initial_response={split}, final_map={map}");
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    let rebalance = cluster
-        .admin_post(0, &format!("/api/v1/shards/{table}/rebalance?nodes=1,2,3"))
+    let split_map = cluster
+        .wait_for_shards(&table, &split, &["left", "right"], Duration::from_secs(300))
         .await?;
+    let rebalance = cluster.rebalance_after_split(&table, "1,2,3").await?;
     if rebalance["rebalanced"] != true {
         bail!("rebalance failed: {rebalance}");
     }

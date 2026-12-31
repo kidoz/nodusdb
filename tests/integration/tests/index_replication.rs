@@ -43,19 +43,14 @@ async fn initialize_table(cluster: &ClusterFixture) -> (String, String) {
         .admin_post(0, &format!("/api/v1/shards/{table}/init"))
         .await
         .unwrap();
-    assert!(body["error"].is_null(), "shard init: {body}");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let map = cluster
-            .admin_get(0, &format!("/api/v1/shards/{table}"))
-            .await
-            .unwrap();
-        if let Some(shard) = map["shards"][0]["id"].as_str() {
-            return (table, format!("shard-{shard}"));
-        }
-        assert!(Instant::now() < deadline, "shard map not published: {map}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    cluster
+        .wait_for_shards(&table, &body, &["shard_id"], Duration::from_secs(60))
+        .await
+        .unwrap();
+    (
+        table,
+        format!("shard-{}", body["shard_id"].as_str().unwrap()),
+    )
 }
 
 async fn wait_for_catchup(cluster: &ClusterFixture, group: &str) {
@@ -247,27 +242,12 @@ async fn create_index_after_snapshot_catchup_replicates_every_entry() {
         )
         .await
         .unwrap();
-    assert!(split["error"].is_null(), "split: {split}");
-    let deadline = Instant::now() + Duration::from_secs(300);
-    let split_map = loop {
-        let map = cluster
-            .admin_get(0, &format!("/api/v1/shards/{table}"))
-            .await
-            .unwrap();
-        if map["shards"]
-            .as_array()
-            .is_some_and(|shards| shards.len() == 2)
-        {
-            break map;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "split did not finish: {split}; {map}"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
+    let split_map = cluster
+        .wait_for_shards(&table, &split, &["left", "right"], Duration::from_secs(300))
+        .await
+        .unwrap();
     let rebalance = cluster
-        .admin_post(0, &format!("/api/v1/shards/{table}/rebalance?nodes=1,2,3"))
+        .rebalance_after_split(&table, "1,2,3")
         .await
         .unwrap();
     assert_eq!(rebalance["rebalanced"], true, "rebalance: {rebalance}");

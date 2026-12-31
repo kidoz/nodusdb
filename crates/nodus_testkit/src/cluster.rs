@@ -226,7 +226,90 @@ pub struct ClusterFixture {
     http: reqwest::Client,
 }
 
+/// Routing can precede release of the destination fences. Only a known
+/// serialization abort permits retrying a fresh insert.
+pub async fn insert_after_routing(client: &tokio_postgres::Client, sql: &str) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        match client.batch_execute(sql).await {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.code()
+                    == Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
+                    && std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 impl ClusterFixture {
+    /// Both HTTP 200 and 202 acknowledge a journaled operation. Check the
+    /// requested IDs so an earlier map cannot satisfy a later request.
+    pub async fn wait_for_shards(
+        &self,
+        table: &str,
+        operation: &serde_json::Value,
+        fields: &[&str],
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        anyhow::ensure!(
+            operation["operation"].is_string() && operation["table"] == table,
+            "unconfirmed migration: {operation}"
+        );
+        let mut ids = std::collections::HashSet::new();
+        for field in fields {
+            let id = operation[*field]
+                .as_str()
+                .with_context(|| format!("missing {field}: {operation}"))?;
+            anyhow::ensure!(ids.insert(id), "duplicate shard {id}: {operation}");
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let map = self
+                .admin_get(0, &format!("/api/v1/shards/{table}"))
+                .await?;
+            if map["shards"].as_array().is_some_and(|shards| {
+                shards.len() == ids.len()
+                    && ids
+                        .iter()
+                        .all(|id| shards.iter().any(|shard| shard["id"].as_str() == Some(*id)))
+            }) {
+                return Ok(map);
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "routing {operation} did not publish: {map}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The new map may become visible before its migration completes.
+    pub async fn rebalance_after_split(
+        &self,
+        table: &str,
+        nodes: &str,
+    ) -> Result<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let path = format!("/api/v1/shards/{table}/rebalance?nodes={nodes}");
+        loop {
+            match self.admin_post(0, &path).await {
+                Err(error)
+                    if Instant::now() < deadline
+                        && error
+                            .to_string()
+                            .contains(&format!("migration in flight for table {table};")) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Starts an `n`-node cluster (node 1 seeds; 2..=n join it) and waits until
     /// the seed reports all `n` nodes live.
     pub async fn start(n: usize) -> Result<Self> {

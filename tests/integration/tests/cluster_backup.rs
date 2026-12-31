@@ -2,7 +2,7 @@
 //! shard exactly once (per-shard objects + manifest coverage), and restores
 //! into a fresh cluster.
 
-use nodus_testkit::cluster::{ADMIN_TOKEN, ClusterFixture};
+use nodus_testkit::cluster::{ADMIN_TOKEN, ClusterFixture, insert_after_routing};
 use serde_json::Value;
 use tokio_postgres::NoTls;
 
@@ -25,6 +25,34 @@ async fn connect(addr: std::net::SocketAddr) -> tokio_postgres::Client {
 
 async fn post(cluster: &ClusterFixture, idx: usize, path: &str) -> Value {
     cluster.admin_post(idx, path).await.unwrap()
+}
+
+// A journaled request can return 202 before the election and routing change.
+async fn wait_for_routing(cluster: &ClusterFixture, table: &str, body: &Value, expected: &[&str]) {
+    assert!(
+        body["operation"].is_string(),
+        "operation was not journaled: {body}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let map = cluster
+            .admin_get(0, &format!("/api/v1/shards/{table}"))
+            .await
+            .unwrap();
+        if map["shards"].as_array().is_some_and(|shards| {
+            shards.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|id| shards.iter().any(|s| s["id"].as_str() == Some(*id)))
+        }) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "routing {body} did not publish: {map}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
 }
 
 async fn rows_on(client: &tokio_postgres::Client, expect: usize) -> Vec<i32> {
@@ -99,77 +127,26 @@ async fn backup_round_trip(tracked: bool) {
         .unwrap();
     let table = table["id"].as_str().unwrap().to_string();
     let body = post(&cluster, 0, &format!("/api/v1/shards/{table}/init")).await;
-    assert!(body["error"].is_null(), "init: {body}");
-    seed.batch_execute("INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c')")
+    let source = body["shard_id"].as_str().expect("journaled initial shard");
+    wait_for_routing(&cluster, &table, &body, &[source]).await;
+    insert_after_routing(&seed, "INSERT INTO t VALUES (1,'a'),(2,'b'),(3,'c')")
         .await
         .unwrap();
 
     // Split so the table has two shards, then write on both sides.
-    let map: Value = reqwest::Client::new()
-        .get(format!(
-            "http://{}/api/v1/shards/{table}",
-            cluster.nodes[0].http_addr()
-        ))
-        .bearer_auth(ADMIN_TOKEN)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let source = map["shards"][0]["id"].as_str().unwrap().to_string();
     let body = post(
         &cluster,
         0,
         &format!("/api/v1/shards/{table}/split?shard={source}&key={table}:2"),
     )
     .await;
-    // Group elections can outlast the synchronous part of an accepted
-    // request. Wait for the journal's routing publication before issuing SQL.
-    assert!(
-        body["operation"].is_string(),
-        "split was not journaled: {body}"
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-    loop {
-        let map = cluster
-            .admin_get(0, &format!("/api/v1/shards/{table}"))
-            .await
-            .unwrap();
-        if map["shards"].as_array().is_some_and(|shards| {
-            shards.len() == 2
-                && [&body["left"], &body["right"]]
-                    .iter()
-                    .all(|id| shards.iter().any(|s| &s["id"] == *id))
-        }) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "split {body} did not publish: {map}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    }
-    // Routing publication precedes release of the destination fences. A
-    // serialization failure aborts the insert, so retry it as a fresh
-    // transaction until the migrated shards can accept writes.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-    loop {
-        match seed
-            .batch_execute("INSERT INTO t VALUES (10,'x'),(20,'y')")
-            .await
-        {
-            Ok(()) => break,
-            Err(error)
-                if error.code()
-                    == Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
-                    && std::time::Instant::now() < deadline =>
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            }
-            Err(error) => panic!("post-split insert failed: {error:?}"),
-        }
-    }
+    let left = body["left"].as_str().expect("journaled left shard");
+    let right = body["right"].as_str().expect("journaled right shard");
+    assert_ne!(left, right);
+    wait_for_routing(&cluster, &table, &body, &[left, right]).await;
+    insert_after_routing(&seed, "INSERT INTO t VALUES (10,'x'),(20,'y')")
+        .await
+        .unwrap();
     let ids = rows_on(&seed, 5).await;
     assert_eq!(ids, [1, 2, 3, 10, 20]);
 

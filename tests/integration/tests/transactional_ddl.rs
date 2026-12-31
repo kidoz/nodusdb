@@ -1,6 +1,6 @@
 //! Catalog visibility and index backfill through pgwire on the production Raft path.
 use anyhow::{Context, Result, ensure};
-use nodus_testkit::cluster::ClusterFixture;
+use nodus_testkit::cluster::{ClusterFixture, insert_after_routing};
 use std::time::{Duration, Instant};
 use tokio_postgres::{Client, error::SqlState};
 
@@ -205,9 +205,7 @@ async fn sharded_catalog_and_index_publish_with_their_row_changes() -> Result<()
         .batch_execute("CREATE TABLE sharded (id INT PRIMARY KEY, note TEXT)")
         .await?;
     init_first_shard(&cluster, "sharded").await?;
-    writer
-        .batch_execute("INSERT INTO sharded VALUES (1,'a'),(2,'b')")
-        .await?;
+    insert_after_routing(&writer, "INSERT INTO sharded VALUES (1,'a'),(2,'b')").await?;
     for (index, finish) in [("aborted_idx", "ROLLBACK"), ("durable_idx", "COMMIT")] {
         writer
             .batch_execute(&format!(
@@ -274,9 +272,7 @@ async fn journaled_snapshot_restores_one_side_of_a_distributed_ddl_commit() -> R
         .batch_execute("CREATE TABLE captured (id INT PRIMARY KEY, note TEXT)")
         .await?;
     init_first_shard(&source, "captured").await?;
-    writer
-        .batch_execute("INSERT INTO captured VALUES (1,'match')")
-        .await?;
+    insert_after_routing(&writer, "INSERT INTO captured VALUES (1,'match')").await?;
     writer.batch_execute("BEGIN; CREATE INDEX captured_idx ON captured(note); INSERT INTO captured VALUES (2,'match')").await?;
     let full = post_to_meta_leader(&source, "/api/v1/backups").await?;
     let full_id = full["backup_id"]
