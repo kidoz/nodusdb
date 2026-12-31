@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install cargo-afl
-        run: cargo install cargo-afl --locked --version 0.18.2
+        run: cargo install cargo-afl --locked --version 0.19.2
       - name: Build AFL runtime for the selected Rust compiler
         run: cargo afl config --build --force
       - name: Build fuzzer targets

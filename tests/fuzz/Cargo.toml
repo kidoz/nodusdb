@@ -8,10 +8,7 @@ license = "Apache-2.0"
 [workspace]
 
 [dependencies]
-afl = "0.18.2"
-
-[dependencies.nodus_server]
-path = "../../crates/nodus_server"
+afl = "0.19.2"
 
 [dependencies.nodus_sql]
 path = "../../crates/nodus_sql"
@@ -23,7 +20,7 @@ path = "../../crates/nodus_raftstore"
 path = "../../crates/nodus_storage_wal"
 
 [dependencies.serde_json]
-version = "1.0.154"
+version = "1.0.158"
 
 [[bin]]
 name = "fuzz_sql_parser"
