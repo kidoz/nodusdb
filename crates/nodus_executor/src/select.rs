@@ -1236,6 +1236,7 @@ impl MemExecutor {
                         let mut table: std::collections::HashMap<String, Vec<Vec<Value>>> =
                             std::collections::HashMap::new();
                         for r2 in &out.rows {
+                            crate::runtime_limits::step()?;
                             if let Some(filter) = &hash.right_filter
                                 && !self
                                     .eval_filter(
@@ -1257,6 +1258,7 @@ impl MemExecutor {
                             table.entry(key).or_default().push(r2.values.clone());
                         }
                         for r1 in &stored_rows {
+                            crate::runtime_limits::step()?;
                             if let Some(filter) = &hash.left_filter
                                 && !self
                                     .eval_filter(ctx, r1, &col_names, &joined_columns, Some(filter))
@@ -1267,6 +1269,7 @@ impl MemExecutor {
                             let mut matched = false;
                             if let Some(key) = self.hash_key(ctx, r1, &col_names, &hash.left_keys) {
                                 for r2 in table.get(&key).into_iter().flatten() {
+                                    crate::runtime_limits::step()?;
                                     let mut combined = r1.clone();
                                     combined.extend(r2.iter().cloned());
                                     if !self.pair_tests_hold(
@@ -1302,6 +1305,7 @@ impl MemExecutor {
                     (None, Some(merge)) => {
                         let mut right_keyed: Vec<(String, Vec<Value>)> = Vec::new();
                         for r2 in &out.rows {
+                            crate::runtime_limits::step()?;
                             if let Some(filter) = &merge.right_filter
                                 && !self
                                     .eval_filter(
@@ -1323,6 +1327,7 @@ impl MemExecutor {
                         }
                         right_keyed.sort_by(|a, b| a.0.cmp(&b.0));
                         for r1 in &stored_rows {
+                            crate::runtime_limits::step()?;
                             if let Some(filter) = &merge.left_filter
                                 && !self
                                     .eval_filter(ctx, r1, &col_names, &joined_columns, Some(filter))
@@ -1371,8 +1376,10 @@ impl MemExecutor {
                     }
                     (None, None) => {
                         for r1 in &stored_rows {
+                            crate::runtime_limits::step()?;
                             let mut matched = false;
                             for r2 in &out.rows {
+                                crate::runtime_limits::step()?;
                                 if matches_inner(r1, r2)? {
                                     matched = true;
                                     break;
@@ -1454,6 +1461,7 @@ impl MemExecutor {
                 for (r1, out) in stored_rows.iter().zip(per_row) {
                     let mut matched = false;
                     for r2 in out.rows {
+                        crate::runtime_limits::step()?;
                         let mut combined = r1.clone();
                         combined.extend(r2.values);
                         let is_match = self
@@ -1532,6 +1540,7 @@ impl MemExecutor {
                         next_rows.push(combined);
                     }
                     for fr in fn_rows {
+                        crate::runtime_limits::step()?;
                         let mut combined = r1.clone();
                         combined.extend(fr);
                         next_rows.push(combined);
@@ -1774,6 +1783,7 @@ impl MemExecutor {
                     let mut table: std::collections::HashMap<String, Vec<(usize, Vec<Value>)>> =
                         std::collections::HashMap::new();
                     for (j_idx, r2) in j_rows.iter().enumerate() {
+                        crate::runtime_limits::step()?;
                         if let Some(filter) = &hash.right_filter
                             && !self
                                 .eval_filter(ctx, r2, &j_col_names, &j_cols, Some(filter))
@@ -1788,6 +1798,7 @@ impl MemExecutor {
                         table.entry(key).or_default().push((j_idx, r2.clone()));
                     }
                     for r1 in &stored_rows {
+                        crate::runtime_limits::step()?;
                         if let Some(filter) = &hash.left_filter
                             && !self
                                 .eval_filter(ctx, r1, &col_names, &joined_columns, Some(filter))
@@ -1798,6 +1809,7 @@ impl MemExecutor {
                         let mut matched = false;
                         if let Some(key) = self.hash_key(ctx, r1, &col_names, &hash.left_keys) {
                             for (j_idx, r2) in table.get(&key).into_iter().flatten() {
+                                crate::runtime_limits::step()?;
                                 let mut combined_row = r1.clone();
                                 combined_row.extend(r2.clone());
                                 // The hash may collide: the equalities must hold.
@@ -1846,6 +1858,7 @@ impl MemExecutor {
                     // are NULL are held back, matching nothing.
                     let mut right_keyed: Vec<(String, usize, Vec<Value>)> = Vec::new();
                     for (j_idx, r2) in j_rows.iter().enumerate() {
+                        crate::runtime_limits::step()?;
                         if let Some(filter) = &merge.right_filter
                             && !self
                                 .eval_filter(ctx, r2, &j_col_names, &j_cols, Some(filter))
@@ -1861,6 +1874,7 @@ impl MemExecutor {
                     let mut left_keyed: Vec<(String, Vec<Value>)> = Vec::new();
                     let mut left_unkeyed: Vec<Vec<Value>> = Vec::new();
                     for r1 in &stored_rows {
+                        crate::runtime_limits::step()?;
                         if let Some(filter) = &merge.left_filter
                             && !self
                                 .eval_filter(ctx, r1, &col_names, &joined_columns, Some(filter))
@@ -1877,6 +1891,7 @@ impl MemExecutor {
                     // Read together: the left row's key group in the right
                     // side's order is what a hash probe would find.
                     for (key, r1) in &left_keyed {
+                        crate::runtime_limits::step()?;
                         let start = right_keyed.partition_point(|(other, _, _)| other < key);
                         let mut matched = false;
                         let mut at = start;
@@ -1998,6 +2013,7 @@ impl MemExecutor {
                             !matches!(join.join_type, JoinType::RightOuter | JoinType::FullOuter)
                         });
                     for r1 in &stored_rows {
+                        crate::runtime_limits::step()?;
                         if let Some(filter) = &left_only
                             && !self
                                 .eval_filter(ctx, r1, &col_names, &joined_columns, Some(filter))
@@ -2060,6 +2076,7 @@ impl MemExecutor {
                         };
                         let mut matched = false;
                         for (j_idx, r2) in rows.iter().enumerate() {
+                            crate::runtime_limits::step()?;
                             let mut combined_row = r1.clone();
                             combined_row.extend(r2.clone());
                             // The index lookup settled the equality; the
@@ -2121,6 +2138,7 @@ impl MemExecutor {
             if matches!(join.join_type, JoinType::RightOuter | JoinType::FullOuter) {
                 let left_len = col_names.len();
                 for (j_idx, matched) in right_matched.into_iter().enumerate() {
+                    crate::runtime_limits::step()?;
                     if !matched {
                         let mut combined_row = vec![Value::Null; left_len];
                         combined_row.extend(j_rows[j_idx].clone());
@@ -2708,6 +2726,7 @@ impl MemExecutor {
                 continue;
             }
             for row in stored_rows.iter_mut() {
+                crate::runtime_limits::step()?;
                 let value = self.eval_expr(ctx, expr, row, &col_names);
                 row.push(value);
             }
@@ -2796,6 +2815,7 @@ impl MemExecutor {
                     groups.insert(vec![], vec![]);
                 } else {
                     for r in &stored_rows {
+                        crate::runtime_limits::step()?;
                         let key = set_indices
                             .iter()
                             .map(|i| {
@@ -2818,6 +2838,7 @@ impl MemExecutor {
                 }
 
                 for (_k, group_rows) in groups {
+                    crate::runtime_limits::step()?;
                     // HAVING filters whole groups after aggregation.
                     if let Some(h) = having.as_ref() {
                         let h = filter_for_grouping_set(h, &|e| grouping_view(e, set));
@@ -2848,6 +2869,7 @@ impl MemExecutor {
                 })?
             };
             for (g, (set_index, group_rows)) in kept.iter().enumerate() {
+                crate::runtime_limits::step()?;
                 let set = &sets[*set_index];
                 // The group's view of an expression: its grouping set's, with
                 // its window values in place of their hidden columns.
@@ -3056,7 +3078,7 @@ impl MemExecutor {
                             .collect();
 
                         let mut row_indices: Vec<usize> = (0..stored_rows.len()).collect();
-                        row_indices.sort_by(|&a_idx, &b_idx| {
+                        crate::runtime_limits::sort_indices(&mut row_indices, |&a_idx, &b_idx| {
                             let a = &stored_rows[a_idx];
                             let b = &stored_rows[b_idx];
                             for &p_idx in &p_indices {
@@ -3080,7 +3102,7 @@ impl MemExecutor {
                                 }
                             }
                             std::cmp::Ordering::Equal
-                        });
+                        })?;
 
                         let mut results = vec![Value::Null; stored_rows.len()];
                         let partition_key_of = |row: &[Value]| -> Vec<Value> {
@@ -3757,7 +3779,7 @@ impl MemExecutor {
                 })
                 .collect();
             let mut perm: Vec<usize> = (0..out_rows.len()).collect();
-            perm.sort_by(|&x, &y| {
+            crate::runtime_limits::sort_indices(&mut perm, |&x, &y| {
                 for (i, key) in sort.iter().enumerate() {
                     let ord = key_cmp(i, &keys[x][i], &keys[y][i], key.ascending, key.nulls_first);
                     if ord != std::cmp::Ordering::Equal {
@@ -3765,7 +3787,7 @@ impl MemExecutor {
                     }
                 }
                 std::cmp::Ordering::Equal
-            });
+            })?;
             // DISTINCT ON keeps the first row (in sort order) of each key.
             if !distinct_on.is_empty() {
                 let mut seen = std::collections::HashSet::new();

@@ -1902,3 +1902,36 @@ fn repeatable_read_pins_catalog_and_sequence_ddl_rolls_back_with_rows() {
         ["8"]
     );
 }
+
+#[test]
+fn cancelled_insert_rolls_back_buffered_and_flushed_rows() {
+    let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
+    let (exec, ctx) = executor_with_kv(kv.clone());
+    sql(&exec, &ctx, "CREATE TABLE limited (id INT PRIMARY KEY)").unwrap();
+    let values = (0..700)
+        .map(|id| format!("({id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let cancel = ExecutionContext {
+        cancellation: Some(Arc::new(move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1
+        })),
+        ..ctx.clone()
+    };
+    let err = sql(
+        &exec,
+        &cancel,
+        &format!("INSERT INTO limited VALUES {values}"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("canceling statement"), "{err}");
+    assert!(!kv.has_pending_intents(b"").unwrap());
+    assert_eq!(
+        sql(&exec, &ctx, "SELECT count(*) FROM limited")
+            .unwrap()
+            .rows[0]
+            .values[0],
+        Value::Int(0)
+    );
+}

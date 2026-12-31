@@ -612,6 +612,7 @@ impl MemExecutor {
         let mut insert_tables: Vec<nodus_catalog::TableDescriptor> = Vec::new();
 
         for (row_idx, values) in values_list.iter().enumerate() {
+            crate::runtime_limits::step()?;
             if values.len() > targets.len() {
                 anyhow::bail!("INSERT has more expressions than target columns");
             }
@@ -930,6 +931,7 @@ impl MemExecutor {
         // Two-phase: pick the matching rows before mutating, so a subquery in
         // the filter evaluates against the pre-statement state.
         for target in self.matching_targets(ctx, &tbl, &scope, filter.as_ref(), only)? {
+            crate::runtime_limits::step()?;
             let old_row = target.projected.clone();
             let joined = target.joined.clone();
             // Assignments evaluate against the row's OLD values, joined to
@@ -1052,6 +1054,7 @@ impl MemExecutor {
         // subquery in the filter (e.g. `WHERE a = (SELECT max(a) ...)`) sees
         // the pre-statement state rather than partially-deleted data.
         for target in self.matching_targets(ctx, &tbl, &scope, filter.as_ref(), only)? {
+            crate::runtime_limits::step()?;
             self.remove_row(ctx, &target.table, &target.key, &target.row)?;
             deleted += 1;
             *lost.entry(target.table.id).or_default() += 1;
@@ -1384,13 +1387,15 @@ impl MemExecutor {
         let source_refs: Vec<&str> = source_quals.iter().map(String::as_str).collect();
         let hash = crate::joins::hash_plan(filter, &target_refs, &source_refs);
         // The relations' rows by their key, in their own order.
-        let buckets: Option<std::collections::HashMap<String, Vec<Vec<Value>>>> =
-            hash.as_ref().map(|plan| {
+        let buckets: Option<std::collections::HashMap<String, Vec<Vec<Value>>>> = hash
+            .as_ref()
+            .map(|plan| -> Result<_> {
                 let right_keys: Vec<crate::joins::HashKey> =
                     plan.hash_pairs.iter().map(|(_, r)| r.clone()).collect();
                 let mut table: std::collections::HashMap<String, Vec<Vec<Value>>> =
                     std::collections::HashMap::new();
                 for source in &scope.source_rows {
+                    crate::runtime_limits::step()?;
                     if let Some(f) = plan.right_filter()
                         && !self
                             .eval_filter(ctx, source, &source_names, &source_columns, Some(&f))
@@ -1402,8 +1407,9 @@ impl MemExecutor {
                         table.entry(key).or_default().push(source.clone());
                     }
                 }
-                table
-            });
+                Ok(table)
+            })
+            .transpose()?;
         let mut matches = Vec::new();
         for table in &tables {
             let projection: Vec<Option<usize>> = tbl
@@ -1412,6 +1418,7 @@ impl MemExecutor {
                 .map(|c| table.columns.iter().position(|t| t.name == c.name))
                 .collect();
             for (key, row) in self.scan_rows_keyed(table.id, &ctx.session_id)? {
+                crate::runtime_limits::step()?;
                 let projected: Vec<Value> = projection
                     .iter()
                     .map(|at| at.and_then(|i| row.get(i)).cloned().unwrap_or(Value::Null))

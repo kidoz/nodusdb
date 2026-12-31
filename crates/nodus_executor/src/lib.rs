@@ -62,6 +62,7 @@ mod ranges;
 mod referential;
 mod result_types;
 mod roles;
+mod runtime_limits;
 mod schemas;
 mod search_path;
 mod select;
@@ -2350,7 +2351,7 @@ impl MemExecutor {
                 _ => None,
             }
         };
-        let started = std::time::Instant::now();
+        let _limits = runtime_limits::begin();
         let result = match read_only_error {
             Some(command) => Err(anyhow::anyhow!(
                 "cannot execute {command} in a read-only transaction"
@@ -2360,19 +2361,10 @@ impl MemExecutor {
         let result = result
             .and_then(|out| eval_error::check().map(|()| out))
             .and_then(|out| {
-                // A statement that ran past `statement_timeout` is canceled.
-                match session_vars::duration_millis(
-                    &session_env::setting("statement_timeout").unwrap_or_default(),
-                ) {
-                    Some(limit)
-                        if limit > 0 && started.elapsed().as_millis() > u128::from(limit) =>
-                    {
-                        Err(anyhow::anyhow!(
-                            "canceling statement due to statement timeout"
-                        ))
-                    }
-                    _ => Ok(out),
+                if !is_txn_control {
+                    runtime_limits::check()?;
                 }
+                Ok(out)
             })
             .map(|out| {
                 // Settings `set_config` changed take effect with the statement,

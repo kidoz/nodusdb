@@ -136,6 +136,7 @@ impl MemExecutor {
                 .map(|c| table.columns.iter().position(|t| t.name == c.name))
                 .collect();
             for (key, row) in self.scan_rows_keyed(table.id, &ctx.session_id)? {
+                crate::runtime_limits::step()?;
                 let projected: Vec<Value> = projection
                     .iter()
                     .map(|at| at.and_then(|i| row.get(i)).cloned().unwrap_or(Value::Null))
@@ -148,6 +149,7 @@ impl MemExecutor {
         for (s, source) in scope.source_rows.iter().enumerate() {
             let before = join.len();
             for (t, target) in targets.iter().enumerate() {
+                crate::runtime_limits::step()?;
                 let joined = [target.3.as_slice(), source].concat();
                 if self
                     .eval_filter(ctx, &joined, &scope.names, &scope.columns, on.as_ref())
@@ -189,6 +191,7 @@ impl MemExecutor {
         let mut count = 0;
         let mut returning_rows = Vec::new();
         for (t, s) in join {
+            crate::runtime_limits::step()?;
             let target = t.map_or(target_nulls.as_slice(), |t| targets[t].3.as_slice());
             let source = s.map_or(source_nulls.as_slice(), |s| scope.source_rows[s].as_slice());
             let kind = match (t, s) {

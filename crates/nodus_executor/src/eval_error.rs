@@ -9,16 +9,20 @@
 use std::cell::RefCell;
 
 thread_local! {
-    static EVAL_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static EVAL_ERROR: RefCell<Option<anyhow::Error>> = const { RefCell::new(None) };
 }
 
 /// Records a runtime error for the current statement (the first one wins) and
 /// returns NULL as the placeholder result of the failed evaluation.
 pub(crate) fn raise(message: impl Into<String>) -> crate::Value {
+    raise_error(anyhow::Error::msg(message.into()))
+}
+
+pub(crate) fn raise_error(error: anyhow::Error) -> crate::Value {
     EVAL_ERROR.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
-            *slot = Some(message.into());
+            *slot = Some(error);
         }
     });
     crate::Value::Null
@@ -32,7 +36,7 @@ pub(crate) fn reset() {
 /// Fails with the error recorded since the last [`reset`], if any.
 pub(crate) fn check() -> anyhow::Result<()> {
     match EVAL_ERROR.with(|slot| slot.borrow_mut().take()) {
-        Some(message) => Err(anyhow::anyhow!(message)),
+        Some(error) => Err(error),
         None => Ok(()),
     }
 }

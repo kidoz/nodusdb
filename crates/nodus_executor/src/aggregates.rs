@@ -3,6 +3,15 @@
 
 use crate::*;
 
+// Aggregates return Value and surface SQL errors through eval_error.
+macro_rules! aggregate_step {
+    () => {
+        if let Err(error) = crate::runtime_limits::step() {
+            return crate::eval_error::raise_error(error);
+        }
+    };
+}
+
 /// Computes one aggregate over a group's rows. `inner` is the aggregated column
 /// name (or `*` for `COUNT(*)`). Shared by SELECT projection and HAVING.
 pub(crate) fn compute_aggregate(
@@ -79,6 +88,7 @@ fn spread(op: &AggregateOp, values: Vec<&Value>) -> Value {
     if values.iter().any(|v| matches!(v, Value::Float(_))) {
         let (mut count, mut sum, mut squares) = (0f64, 0f64, 0f64);
         for value in &values {
+            aggregate_step!();
             let Some(x) = float_of(value) else {
                 return no_such_function(op, &[value]);
             };
@@ -94,6 +104,7 @@ fn spread(op: &AggregateOp, values: Vec<&Value>) -> Value {
     }
     let (mut sum, mut squares) = (Numeric::zero(), Numeric::zero());
     for value in &values {
+        aggregate_step!();
         let x = match value {
             Value::Int(i) => Numeric::from(*i),
             Value::Numeric(d) => d.clone(),
@@ -143,6 +154,7 @@ fn ordered_set(op: &AggregateOp, inputs: &[(Value, Vec<Value>)]) -> Value {
         // The most frequent value; of equally frequent ones, the first.
         let (mut best, mut best_count, mut run_start) = (0, 0, 0);
         for i in 1..=values.len() {
+            aggregate_step!();
             if i == values.len() || !crate::values_equal(values[i], values[run_start]) {
                 if i - run_start > best_count {
                     (best, best_count) = (run_start, i - run_start);
@@ -229,6 +241,7 @@ fn hypothetical(op: &AggregateOp, inputs: &[(Value, Vec<Value>)]) -> Value {
     let (mut before, mut peers) = (0usize, 0usize);
     let mut distinct_before: Vec<&Value> = Vec::new();
     for (value, _) in inputs {
+        aggregate_step!();
         match crate::select::order_cmp(value, &hypothetical, ascending, nulls_first) {
             std::cmp::Ordering::Less => {
                 before += 1;
@@ -260,6 +273,7 @@ fn hypothetical(op: &AggregateOp, inputs: &[(Value, Vec<Value>)]) -> Value {
 fn regression(op: &AggregateOp, inputs: &[(Value, Vec<Value>)]) -> Value {
     let (mut n, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
     for (y, extra) in inputs {
+        aggregate_step!();
         let x = extra.first().unwrap_or(&Value::Null);
         if matches!(y, Value::Null) || matches!(x, Value::Null) {
             continue;
@@ -356,6 +370,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
         {
             let mut best: Option<&Value> = None;
             for (value, _) in inputs {
+                aggregate_step!();
                 if *value == Value::Null {
                     continue;
                 }
@@ -391,6 +406,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
         {
             let mut total: Option<i64> = None;
             for value in values() {
+                aggregate_step!();
                 if *value == Value::Null {
                     continue;
                 }
@@ -431,6 +447,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
             };
             let mut out: Option<Vec<u8>> = None;
             for (value, extra) in inputs {
+                aggregate_step!();
                 if *value == Value::Null {
                     continue;
                 }
@@ -450,6 +467,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
         AggregateOp::StringAgg => {
             let mut out: Option<String> = None;
             for (value, extra) in inputs {
+                aggregate_step!();
                 if *value == Value::Null {
                     continue;
                 }
@@ -479,6 +497,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
         AggregateOp::BoolAnd | AggregateOp::BoolOr => {
             let mut result: Option<bool> = None;
             for value in non_null() {
+                aggregate_step!();
                 let Value::Bool(b) = value else {
                     return crate::eval_error::raise(format!(
                         "function {}({}) does not exist",
@@ -502,6 +521,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
             let structured = values().any(|v| matches!(v, Value::Array(_) | Value::Record(_)));
             let mut out = String::from("[");
             for (i, value) in values().enumerate() {
+                aggregate_step!();
                 if i > 0 {
                     out.push_str(", ");
                     if structured && *value != Value::Null {
@@ -528,6 +548,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
             }
             let mut out = String::from("{ ");
             for (i, (key, extra)) in inputs.iter().enumerate() {
+                aggregate_step!();
                 if i > 0 {
                     out.push_str(", ");
                 }
@@ -550,6 +571,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
             }
             let mut object = serde_json::Map::new();
             for (key, extra) in inputs {
+                aggregate_step!();
                 if *key == Value::Null {
                     return crate::eval_error::raise("null value not allowed for object key");
                 }
@@ -656,6 +678,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
         AggregateOp::BitAnd | AggregateOp::BitOr | AggregateOp::BitXor => {
             let mut result: Option<i64> = None;
             for value in non_null() {
+                aggregate_step!();
                 let Value::Int(i) = value else {
                     return crate::eval_error::raise(format!(
                         "function {}({}) does not exist",
@@ -714,6 +737,7 @@ fn aggregate_intervals(
         _ => {
             let mut best = 0;
             for (i, iv) in intervals.iter().enumerate().skip(1) {
+                aggregate_step!();
                 let ord = iv.span().cmp(&intervals[best].span());
                 if ord == std::cmp::Ordering::Equal
                     || (ord == std::cmp::Ordering::Less) == (*op == AggregateOp::Min)
@@ -744,6 +768,7 @@ fn aggregate_numeric(op: &AggregateOp, vals: &[Value]) -> Value {
                 let mut sum = crate::numeric::Numeric::zero();
                 let mut any_numeric = false;
                 for v in &non_null {
+                    aggregate_step!();
                     match v {
                         Value::Int(i) => sum += &crate::numeric::Numeric::from(*i),
                         Value::Numeric(d) => {
@@ -766,6 +791,7 @@ fn aggregate_numeric(op: &AggregateOp, vals: &[Value]) -> Value {
             let mut float_sum = 0f64;
             let mut is_float = false;
             for v in &non_null {
+                aggregate_step!();
                 match v {
                     Value::Int(i) => {
                         int_sum = match int_sum.checked_add(*i) {
@@ -796,6 +822,7 @@ fn aggregate_numeric(op: &AggregateOp, vals: &[Value]) -> Value {
         AggregateOp::Min | AggregateOp::Max => {
             let mut best: Option<&Value> = None;
             for v in non_null {
+                aggregate_step!();
                 best = Some(match best {
                     None => v,
                     Some(b) => {
@@ -906,6 +933,7 @@ impl crate::planner::ScalarScope for GroupScope<'_> {
             // `agg(DISTINCT x)`: the first of each distinct value, in order.
             let mut kept: Vec<(Value, Vec<Value>)> = Vec::with_capacity(inputs.len());
             for input in inputs {
+                aggregate_step!();
                 if !kept.iter().any(|(v, _)| crate::values_equal(v, &input.0)) {
                     kept.push(input);
                 }
