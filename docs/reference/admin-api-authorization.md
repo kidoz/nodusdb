@@ -151,6 +151,14 @@ on `INSERT`, `UPDATE`, `DELETE`, and `MERGE` requires `SELECT` on the target
 table in addition to the statement's write privileges; statements without
 `RETURNING` do not add that `SELECT` requirement.
 
+SQL role and membership DDL (`CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE` of
+role membership, and `SET`/`RESET` of `ROLE` or `SESSION AUTHORIZATION`) records
+one audit event per statement with result `Success`, `Denied` (authorization
+denial), or `Failure` (other execution error). These events name the action and
+target role names only — never SQL text, passwords, or password verifiers.
+Allowed plain `SELECT` authorization decisions record no audit event; denied
+reads are still audited as `Denied`.
+
 ## Route privileges
 
 | Route prefix | Required action |

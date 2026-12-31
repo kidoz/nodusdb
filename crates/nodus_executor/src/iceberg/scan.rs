@@ -43,6 +43,22 @@ impl MemExecutor {
             return Ok(None);
         };
         self.authorize(ctx, Action::Select, ResourceRef::Table(table.id))?;
+        self.audit.record_or_log(nodus_audit::AuditEvent {
+            id: nodus_catalog::AuditEventId::new(),
+            time: nodus_temporal::UtcTimestamp::now(),
+            actor: ctx.principal_id,
+            action: "SELECT".to_string(),
+            resource: Some(ResourceRef::Table(table.id)),
+            source_ip: None,
+            request_id: None,
+            session_id: Some(ctx.session_id.clone()),
+            query_id: None,
+            reason: Some("Iceberg external view read".to_string()),
+            result: "Success".to_string(),
+            error: None,
+            authz_catalog_version: None,
+            target_ts: None,
+        });
         if !ctes.is_empty()
             || !joins.is_empty()
             || !group_by.is_empty()

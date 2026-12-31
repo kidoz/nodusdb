@@ -187,6 +187,17 @@ impl MemExecutor {
         name: String,
         attributes: RoleAttributes,
     ) -> Result<crate::QueryOutput> {
+        let result = self.exec_create_role_inner(ctx, name.clone(), attributes);
+        self.audit_role_ddl(ctx, "CREATE ROLE", &name, role_ddl_outcome(&result));
+        result
+    }
+
+    fn exec_create_role_inner(
+        &self,
+        ctx: &ExecutionContext,
+        name: String,
+        attributes: RoleAttributes,
+    ) -> Result<crate::QueryOutput> {
         if !self.may_create_role(ctx) {
             return Err(DbError::new("permission denied to create role")
                 .detail("Only roles with the CREATEROLE attribute may create roles.")
@@ -237,6 +248,17 @@ impl MemExecutor {
 
     /// `ALTER ROLE name ...`.
     pub(crate) fn exec_alter_role(
+        &self,
+        ctx: &ExecutionContext,
+        name: String,
+        action: AlterRoleAction,
+    ) -> Result<crate::QueryOutput> {
+        let result = self.exec_alter_role_inner(ctx, name.clone(), action);
+        self.audit_role_ddl(ctx, "ALTER ROLE", &name, role_ddl_outcome(&result));
+        result
+    }
+
+    fn exec_alter_role_inner(
         &self,
         ctx: &ExecutionContext,
         name: String,
@@ -318,6 +340,18 @@ impl MemExecutor {
 
     /// `DROP ROLE [IF EXISTS] name [, ...]`.
     pub(crate) fn exec_drop_role(
+        &self,
+        ctx: &ExecutionContext,
+        names: Vec<String>,
+        if_exists: bool,
+    ) -> Result<crate::QueryOutput> {
+        let target = names.join(", ");
+        let result = self.exec_drop_role_inner(ctx, names, if_exists);
+        self.audit_role_ddl(ctx, "DROP ROLE", &target, role_ddl_outcome(&result));
+        result
+    }
+
+    fn exec_drop_role_inner(
         &self,
         ctx: &ExecutionContext,
         names: Vec<String>,
@@ -530,6 +564,24 @@ impl MemExecutor {
         admin_only: bool,
         grant: bool,
     ) -> Result<crate::QueryOutput> {
+        let action_label = if grant { "GRANT ROLE" } else { "REVOKE ROLE" };
+        let target = format!("{} -> {}", roles.join(", "), members.join(", "));
+        let result =
+            self.exec_grant_role_inner(ctx, roles, members, admin_option, admin_only, grant);
+        self.audit_role_ddl(ctx, action_label, &target, role_ddl_outcome(&result));
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_grant_role_inner(
+        &self,
+        ctx: &ExecutionContext,
+        roles: Vec<String>,
+        members: Vec<String>,
+        admin_option: bool,
+        admin_only: bool,
+        grant: bool,
+    ) -> Result<crate::QueryOutput> {
         let mut resolved = Vec::new();
         for name in &roles {
             resolved.push(self.resolve_grantee_name(ctx, name)?);
@@ -655,6 +707,24 @@ impl MemExecutor {
         role: Option<String>,
         session_authorization: bool,
     ) -> Result<crate::QueryOutput> {
+        let action_label = match (role.is_some(), session_authorization) {
+            (true, false) => "SET ROLE",
+            (false, false) => "RESET ROLE",
+            (true, true) => "SET SESSION AUTHORIZATION",
+            (false, true) => "RESET SESSION AUTHORIZATION",
+        };
+        let target = role.clone().unwrap_or_default();
+        let result = self.exec_set_role_inner(ctx, role, session_authorization);
+        self.audit_role_ddl(ctx, action_label, &target, role_ddl_outcome(&result));
+        result
+    }
+
+    fn exec_set_role_inner(
+        &self,
+        ctx: &ExecutionContext,
+        role: Option<String>,
+        session_authorization: bool,
+    ) -> Result<crate::QueryOutput> {
         let tag = if role.is_none() { "RESET" } else { "SET" };
         match role {
             None => {
@@ -696,6 +766,51 @@ impl MemExecutor {
             }
         }
         Ok(crate::QueryOutput::tag(tag))
+    }
+
+    fn audit_role_ddl(
+        &self,
+        ctx: &ExecutionContext,
+        action_label: &str,
+        target: &str,
+        outcome: &str,
+    ) {
+        let clean_target: String = target
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+        let detail = match outcome {
+            "Success" => "ok",
+            "Denied" => "permission denied",
+            _ => "execution failed",
+        };
+        let reason = if clean_target.is_empty() {
+            detail.to_string()
+        } else {
+            format!("{clean_target}: {detail}")
+        };
+        let error = match outcome {
+            "Success" => None,
+            "Denied" => Some("permission denied".to_string()),
+            _ => Some("execution failed".to_string()),
+        };
+        self.audit.record_or_log(nodus_audit::AuditEvent {
+            id: nodus_catalog::AuditEventId::new(),
+            time: nodus_temporal::UtcTimestamp::now(),
+            actor: ctx.principal_id,
+            action: action_label.to_string(),
+            resource: Some(ResourceRef::System),
+            source_ip: None,
+            request_id: None,
+            session_id: Some(ctx.session_id.clone()),
+            query_id: None,
+            reason: Some(reason),
+            result: outcome.to_string(),
+            error,
+            authz_catalog_version: None,
+            target_ts: None,
+        });
     }
 
     /// The role named `name`, with PostgreSQL's error when there is none.
@@ -1024,6 +1139,20 @@ impl MemExecutor {
     }
 }
 
+fn role_ddl_outcome(result: &Result<crate::QueryOutput>) -> &'static str {
+    match result {
+        Ok(_) => "Success",
+        Err(error) => {
+            let text = error.to_string();
+            let denied = crate::error_fields::error_fields(&text)
+                .into_iter()
+                .any(|(name, value)| name == "code" && value == "42501")
+                || crate::error_fields::error_message(&text).starts_with("permission denied");
+            if denied { "Denied" } else { "Failure" }
+        }
+    }
+}
+
 /// The kind of a `GRANT` object list.
 fn kind_kind(kind: &str) -> Result<GrantKind> {
     match kind.to_ascii_uppercase().as_str() {
@@ -1066,5 +1195,267 @@ fn apply_patch(attributes: &mut RoleAttributes, patch: &crate::plan_types::RoleA
     }
     if let Some(value) = &patch.password {
         attributes.password = Some(value.clone());
+    }
+}
+
+#[cfg(test)]
+mod rbac_security_fix_tests {
+    use super::*;
+    use crate::{Executor, MemExecutor};
+    use nodus_audit::{AuditEvent, AuditQuery, AuditQueryable, MemoryAuditSink};
+    use nodus_catalog::{CatalogReader, CatalogWriter, CreateRoleRequest};
+    use std::sync::Arc;
+
+    struct Env {
+        exec: Arc<MemExecutor>,
+        catalog: Arc<nodus_catalog::MemoryCatalog>,
+        audit: Arc<MemoryAuditSink>,
+        admin: ExecutionContext,
+    }
+
+    fn ctx_for(principal: PrincipalId) -> ExecutionContext {
+        ExecutionContext {
+            session_id: "role-audit-test".to_string(),
+            principal_id: principal,
+            active_roles: Vec::new(),
+            authz_catalog_version: 1,
+            ..Default::default()
+        }
+    }
+
+    impl Env {
+        fn new() -> Self {
+            let audit = Arc::new(MemoryAuditSink::new());
+            let (exec, catalog) = MemExecutor::shared(audit.clone());
+            let admin = catalog
+                .create_role(CreateRoleRequest {
+                    id: PrincipalId::new(),
+                    name: "nodus".into(),
+                    principal_type: PrincipalType::User,
+                    database_id: None,
+                    attributes: RoleAttributes {
+                        superuser: true,
+                        can_login: true,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            catalog
+                .grant_privilege(nodus_catalog::GrantPrivilegeRequest {
+                    id: nodus_catalog::GrantId::new(),
+                    principal_id: admin.id,
+                    resource: ResourceRef::System,
+                    privilege: "ALL".into(),
+                    grantable: false,
+                    grantor: None,
+                })
+                .unwrap();
+            Self {
+                exec,
+                catalog,
+                audit,
+                admin: ctx_for(admin.id),
+            }
+        }
+
+        fn run(&self, ctx: &ExecutionContext, sql: &str) -> Result<crate::QueryOutput> {
+            let mut stmts = nodus_sql::parse_sql(sql)?;
+            let plan = crate::plan_statement(&stmts.remove(0), &[])?;
+            self.exec.execute_logical(ctx, plan)
+        }
+
+        fn user(&self, name: &str, create_role_attr: bool) -> ExecutionContext {
+            let p = self
+                .catalog
+                .create_role(CreateRoleRequest {
+                    id: PrincipalId::new(),
+                    name: name.to_string(),
+                    principal_type: PrincipalType::User,
+                    database_id: None,
+                    attributes: RoleAttributes {
+                        can_login: true,
+                        create_role: create_role_attr,
+                        ..Default::default()
+                    },
+                })
+                .unwrap();
+            ctx_for(p.id)
+        }
+
+        fn events_for(&self, actor: PrincipalId) -> Vec<AuditEvent> {
+            self.audit
+                .query(&AuditQuery {
+                    actor: Some(actor),
+                    ..Default::default()
+                })
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn plain_select_authorization_audits_only_denials() {
+        let env = Env::new();
+        env.run(&env.admin, "CREATE TABLE aud_t (id int)").unwrap();
+        let tbl = env.catalog.get_table("default", "public", "aud_t").unwrap();
+
+        let allowed_ctx = env.user("sel_allowed", false);
+        env.catalog
+            .grant_privilege(nodus_catalog::GrantPrivilegeRequest {
+                id: nodus_catalog::GrantId::new(),
+                principal_id: allowed_ctx.principal_id,
+                resource: ResourceRef::Table(tbl.id),
+                privilege: "SELECT".into(),
+                grantable: false,
+                grantor: None,
+            })
+            .unwrap();
+        env.exec
+            .authorize(&allowed_ctx, Action::Select, ResourceRef::Table(tbl.id))
+            .unwrap();
+        env.run(&allowed_ctx, "SELECT * FROM aud_t").unwrap();
+        assert!(
+            env.events_for(allowed_ctx.principal_id).is_empty(),
+            "allowed SELECT must not emit audit events"
+        );
+
+        let denied_ctx = env.user("sel_denied", false);
+        assert!(
+            env.exec
+                .authorize(&denied_ctx, Action::Select, ResourceRef::Table(tbl.id))
+                .is_err()
+        );
+        assert!(env.run(&denied_ctx, "SELECT * FROM aud_t").is_err());
+        let denied_events = env.events_for(denied_ctx.principal_id);
+        assert_eq!(denied_events.len(), 2);
+        for event in &denied_events {
+            assert_eq!(event.action, "SELECT");
+            assert_eq!(event.result, "Denied");
+            assert_eq!(event.error.as_deref(), Some("permission denied"));
+            assert!(
+                !event
+                    .reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("SELECT *")
+            );
+        }
+
+        env.catalog
+            .grant_privilege(nodus_catalog::GrantPrivilegeRequest {
+                id: nodus_catalog::GrantId::new(),
+                principal_id: allowed_ctx.principal_id,
+                resource: ResourceRef::Table(tbl.id),
+                privilege: "INSERT".into(),
+                grantable: false,
+                grantor: None,
+            })
+            .unwrap();
+        env.run(&allowed_ctx, "INSERT INTO aud_t VALUES (1)")
+            .unwrap();
+        let insert_events: Vec<_> = env
+            .events_for(allowed_ctx.principal_id)
+            .into_iter()
+            .filter(|e| e.action == "INSERT")
+            .collect();
+        assert_eq!(insert_events.len(), 1);
+        assert_eq!(insert_events[0].result, "Success");
+    }
+
+    #[test]
+    fn role_ddl_audits_one_event_per_statement_without_secrets() {
+        let env = Env::new();
+        env.run(
+            &env.admin,
+            "CREATE ROLE r_p LOGIN PASSWORD 'pw_secret_9f8e7d_aaaa'",
+        )
+        .unwrap();
+        env.run(
+            &env.admin,
+            "ALTER ROLE r_p PASSWORD 'pw_second_1a2b3c_bbbb'",
+        )
+        .unwrap();
+        env.run(&env.admin, "CREATE ROLE r_m").unwrap();
+        env.run(&env.admin, "GRANT r_p TO r_m").unwrap();
+        env.run(&env.admin, "REVOKE r_p FROM r_m").unwrap();
+        env.run(&env.admin, "SET ROLE r_p").unwrap();
+        env.run(&env.admin, "RESET ROLE").unwrap();
+        env.run(&env.admin, "DROP ROLE r_m").unwrap();
+
+        let admin_events = env.events_for(env.admin.principal_id);
+        let role_events: Vec<&AuditEvent> = admin_events
+            .iter()
+            .filter(|e| e.action.contains("ROLE"))
+            .collect();
+        assert!(
+            role_events.len() >= 8,
+            "expected role audit events, got {role_events:?}"
+        );
+        assert!(role_events.iter().all(|e| e.result == "Success"));
+        let labels: Vec<&str> = role_events.iter().map(|e| e.action.as_str()).collect();
+        for expected in [
+            "CREATE ROLE",
+            "ALTER ROLE",
+            "GRANT ROLE",
+            "REVOKE ROLE",
+            "SET ROLE",
+            "RESET ROLE",
+            "DROP ROLE",
+        ] {
+            assert!(
+                labels.contains(&expected),
+                "missing {expected} in {labels:?}"
+            );
+        }
+
+        for event in &admin_events {
+            let json = serde_json::to_string(event).unwrap();
+            assert!(!json.contains("pw_secret_9f8e7d_aaaa"));
+            assert!(!json.contains("pw_second_1a2b3c_bbbb"));
+            assert!(!json.contains("SCRAM-SHA-256"));
+        }
+
+        let plain = env.user("plain_ddl_user", false);
+        assert!(env.run(&plain, "CREATE ROLE r_nope").is_err());
+        assert!(env.run(&plain, "GRANT r_p TO plain_ddl_user").is_err());
+        assert!(env.run(&plain, "SET ROLE r_p").is_err());
+        assert!(
+            env.run(&plain, "ALTER ROLE r_p SET search_path TO public")
+                .is_err()
+        );
+
+        let plain_events = env.events_for(plain.principal_id);
+        assert_eq!(
+            plain_events.len(),
+            4,
+            "exactly one audit event per statement"
+        );
+        for event in &plain_events {
+            assert_eq!(event.result, "Denied");
+            assert_eq!(event.error.as_deref(), Some("permission denied"));
+        }
+
+        env.run(&env.admin, "CREATE ROLE r_dup").unwrap();
+        assert!(env.run(&env.admin, "CREATE ROLE r_dup").is_err());
+        let last = env
+            .events_for(env.admin.principal_id)
+            .into_iter()
+            .last()
+            .unwrap();
+        assert_eq!(last.action, "CREATE ROLE");
+        assert_eq!(last.result, "Failure");
+        assert_eq!(last.error.as_deref(), Some("execution failed"));
+        assert_eq!(last.reason.as_deref(), Some("r_dup: execution failed"));
+
+        let long_name = format!("{}\u{0007}\n{}", "r".repeat(200), "tail");
+        env.exec
+            .audit_role_ddl(&env.admin, "DROP ROLE", &long_name, "Success");
+        let last = env
+            .events_for(env.admin.principal_id)
+            .into_iter()
+            .last()
+            .unwrap();
+        let reason = last.reason.unwrap();
+        assert!(!reason.contains('\u{0007}') && !reason.contains('\n'));
+        assert!(reason.chars().count() <= 132);
     }
 }

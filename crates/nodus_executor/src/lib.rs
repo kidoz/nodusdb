@@ -2191,31 +2191,33 @@ impl MemExecutor {
         resource: ResourceRef,
         decision: AuthzDecision,
     ) -> Result<()> {
-        // Record every authorization decision to the audit trail.
-        self.audit.record_or_log(AuditEvent {
-            id: AuditEventId::new(),
-            time: UtcTimestamp::now(),
-            actor: ctx.principal_id,
-            action: action.to_privilege().to_string(),
-            resource: Some(resource),
-            source_ip: None,
-            request_id: None,
-            session_id: Some(ctx.session_id.clone()),
-            query_id: None,
-            reason: Some(format!("{:?}", decision.reason)),
-            result: if decision.allowed {
-                "Success".to_string()
-            } else {
-                "Denied".to_string()
-            },
-            error: if decision.allowed {
-                None
-            } else {
-                Some("permission denied".to_string())
-            },
-            authz_catalog_version: Some(decision.catalog_version),
-            target_ts: None,
-        });
+        // Successful plain reads are not audited; denials and other decisions are.
+        if !decision.allowed || !matches!(action, Action::Select) {
+            self.audit.record_or_log(AuditEvent {
+                id: AuditEventId::new(),
+                time: UtcTimestamp::now(),
+                actor: ctx.principal_id,
+                action: action.to_privilege().to_string(),
+                resource: Some(resource),
+                source_ip: None,
+                request_id: None,
+                session_id: Some(ctx.session_id.clone()),
+                query_id: None,
+                reason: Some(format!("{:?}", decision.reason)),
+                result: if decision.allowed {
+                    "Success".to_string()
+                } else {
+                    "Denied".to_string()
+                },
+                error: if decision.allowed {
+                    None
+                } else {
+                    Some("permission denied".to_string())
+                },
+                authz_catalog_version: Some(decision.catalog_version),
+                target_ts: None,
+            });
+        }
 
         if !decision.allowed {
             return Err(crate::error_fields::DbError::new("permission denied")
