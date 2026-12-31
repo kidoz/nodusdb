@@ -361,7 +361,7 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<NodusTypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
         let admission_command = rpc.entries.iter().any(|entry| {
             matches!(
@@ -419,6 +419,7 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
         let resp = self
             .transport
             .authorize(self.client.post(url))
+            .timeout(option.hard_ttl())
             .json(&rpc)
             .send()
             .await
@@ -445,7 +446,7 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
     async fn install_snapshot(
         &mut self,
         rpc: InstallSnapshotRequest<NodusTypeConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<
         InstallSnapshotResponse<u64>,
         RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
@@ -504,6 +505,7 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
         let resp = self
             .transport
             .authorize(self.client.post(url))
+            .timeout(option.hard_ttl())
             .json(&rpc)
             .send()
             .await
@@ -522,7 +524,7 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
     async fn vote(
         &mut self,
         rpc: VoteRequest<u64>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
         let level = self.transport.consensus_level().map_err(|e| {
             RPCError::Network(NetworkError::new(&std::io::Error::other(e.to_string())))
@@ -542,6 +544,7 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
         let resp = self
             .transport
             .authorize(self.client.post(url))
+            .timeout(option.hard_ttl())
             .json(&rpc)
             .send()
             .await
