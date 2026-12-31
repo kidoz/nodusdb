@@ -563,6 +563,7 @@ fn syntax_at_end() -> Error {
 struct Parser {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -761,6 +762,19 @@ impl Parser {
 
     /// `unary` := '-' `unary` | `primary`
     fn unary(&mut self) -> Result<Expr> {
+        if self.depth >= 100 {
+            return Err(Error::runtime(db(
+                "jsonpath expression nesting too deep",
+                "54000",
+            )));
+        }
+        self.depth += 1;
+        let result = self.unary_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn unary_inner(&mut self) -> Result<Expr> {
         if self.eat(&Tok::Minus) {
             let inner = self.unary()?;
             return Ok(Expr::Neg(Box::new(inner)));
@@ -1095,7 +1109,11 @@ pub(crate) fn parse(text: &str) -> Result<Path> {
             break;
         }
     }
-    let mut parser = Parser { toks, pos: 0 };
+    let mut parser = Parser {
+        toks,
+        pos: 0,
+        depth: 0,
+    };
     let mode = match parser.peek().clone() {
         Tok::Ident(word) if word.eq_ignore_ascii_case("strict") => {
             parser.bump();
@@ -2428,5 +2446,29 @@ mod tests {
         assert_eq!(matches(&doc, "$.a[*] > 5", None, true), Ok(Some(false)));
         assert_eq!(matches(&target(r#"{"a":1}"#), "$.a", None, true), Ok(None));
         assert!(matches(&target(r#"{"a":1}"#), "$.a", None, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+
+    #[test]
+    fn jsonpath_unary_and_paren_depth_limits_return_errors() {
+        let deep_minus = format!("$ == {}1", "-".repeat(5000));
+        assert!(parse(&deep_minus).is_err());
+
+        let deep_parens = format!("$ == {}1{}", "(".repeat(5000), ")".repeat(5000));
+        assert!(parse(&deep_parens).is_err());
+    }
+
+    #[test]
+    fn jsonpath_shallow_expressions_still_parse() {
+        assert!(parse("$ == (1)").is_ok());
+        assert!(parse("$.a[*] ? (@ > 2)").is_ok());
+        let minus = format!("$ == {}1", "-".repeat(50));
+        assert!(parse(&minus).is_ok());
+        let parens = format!("$ == {}1{}", "(".repeat(50), ")".repeat(50));
+        assert!(parse(&parens).is_ok());
     }
 }

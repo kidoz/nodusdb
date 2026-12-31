@@ -656,14 +656,18 @@ pub(crate) fn parse_array_literal(text: &str) -> Option<Vec<Value>> {
     if chars.first() == Some(&'[') {
         pos = chars.iter().position(|&c| c == '=')? + 1;
     }
-    let items = parse_array_items(&chars, &mut pos)?;
+    let items = parse_array_items(&chars, &mut pos, 0)?;
     chars[pos..]
         .iter()
         .all(|c| c.is_whitespace())
         .then_some(items)
 }
 
-fn parse_array_items(chars: &[char], pos: &mut usize) -> Option<Vec<Value>> {
+fn parse_array_items(chars: &[char], pos: &mut usize, depth: usize) -> Option<Vec<Value>> {
+    // PostgreSQL's MAXDIM: deeper nesting cannot be represented as a SQL array.
+    if depth >= 32 {
+        return None;
+    }
     let skip_ws = |pos: &mut usize| {
         while chars.get(*pos).is_some_and(|c| c.is_whitespace()) {
             *pos += 1;
@@ -683,7 +687,7 @@ fn parse_array_items(chars: &[char], pos: &mut usize) -> Option<Vec<Value>> {
     loop {
         skip_ws(pos);
         match chars.get(*pos)? {
-            '{' => items.push(Value::Array(parse_array_items(chars, pos)?)),
+            '{' => items.push(Value::Array(parse_array_items(chars, pos, depth + 1)?)),
             '"' => {
                 *pos += 1;
                 let mut item = String::new();
@@ -1593,6 +1597,23 @@ mod tests {
 #[cfg(test)]
 mod availability_fix_tests {
     use super::*;
+
+    #[test]
+    fn array_literal_depth_is_capped_at_maxdim() {
+        assert!(parse_array_literal("{1,{2,3}}").is_some());
+        assert!(coerce_array_text("{1,{2,3}}", "INT[]").is_some());
+
+        let deep = format!("{}1{}", "{".repeat(5000), "}".repeat(5000));
+        assert!(parse_array_literal(&deep).is_none());
+        assert!(coerce_array_text(&deep, "INT[]").is_none());
+        let unclosed = "{".repeat(50000);
+        assert!(parse_array_literal(&unclosed).is_none());
+
+        let at_limit = format!("{}1{}", "{".repeat(32), "}".repeat(32));
+        assert!(parse_array_literal(&at_limit).is_some());
+        let over_limit = format!("{}1{}", "{".repeat(33), "}".repeat(33));
+        assert!(parse_array_literal(&over_limit).is_none());
+    }
 
     #[test]
     fn finite_float_encoding_is_unchanged() {

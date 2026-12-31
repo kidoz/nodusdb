@@ -822,6 +822,7 @@ pub(crate) fn parse_tsquery(text: &str) -> Result<QNode, String> {
         chars: &chars,
         pos: 0,
         text,
+        depth: 0,
     };
     let node = parser.parse_or()?;
     if parser.pos != parser.chars.len() {
@@ -834,6 +835,7 @@ struct QueryParser<'a> {
     chars: &'a [char],
     pos: usize,
     text: &'a str,
+    depth: usize,
 }
 
 impl QueryParser<'_> {
@@ -896,6 +898,20 @@ impl QueryParser<'_> {
 
     /// `unary` := `!` `unary` | `(` `or` `)` | operand
     fn parse_unary(&mut self) -> Result<QNode, String> {
+        if self.depth >= 100 {
+            return Err(
+                crate::error_fields::DbError::new("tsquery expression nesting too deep")
+                    .code("54000")
+                    .into_text(),
+            );
+        }
+        self.depth += 1;
+        let result = self.parse_unary_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<QNode, String> {
         self.skip_space();
         match self.peek() {
             None => Err(no_operand_error(self.text)),
@@ -3004,5 +3020,30 @@ mod rewrite_tests {
         // The empty substitute erases the target.
         assert_eq!(rewrite("a & b", "a", ""), "'b'");
         assert_eq!(rewrite("a & b", "a & b", ""), "");
+    }
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+
+    #[test]
+    fn tsquery_depth_limits_reject_deep_nesting_without_abort() {
+        let deep_not = format!("{}a", "!".repeat(50000));
+        assert!(parse_tsquery(&deep_not).is_err());
+
+        let deep_parens = format!("{}a{}", "(".repeat(50000), ")".repeat(50000));
+        assert!(parse_tsquery(&deep_parens).is_err());
+
+        let deep_mixed = format!("{}{}{}", "(!".repeat(10000), "a", ")".repeat(10000));
+        assert!(parse_tsquery(&deep_mixed).is_err());
+    }
+
+    #[test]
+    fn tsquery_shallow_queries_still_parse() {
+        assert!(parse_tsquery("!(a | !b)").is_ok());
+        assert!(parse_tsquery("(a & b) | c").is_ok());
+        let fifty_not = format!("{}a", "!".repeat(50));
+        assert!(parse_tsquery(&fifty_not).is_ok());
     }
 }

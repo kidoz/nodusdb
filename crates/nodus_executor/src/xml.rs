@@ -466,6 +466,7 @@ struct Parser {
     preserve_whitespace: bool,
     /// The size the value may grow to through entity expansion.
     limit: usize,
+    depth: usize,
 }
 
 type R = Result<(), Invalid>;
@@ -482,6 +483,7 @@ impl Parser {
             models: HashMap::new(),
             preserve_whitespace,
             limit,
+            depth: 0,
         }
     }
 
@@ -798,6 +800,16 @@ impl Parser {
 
     /// An element, its start tag, content, and end tag.
     fn parse_element(&mut self, inherited_preserve: bool) -> Result<Node, Invalid> {
+        if self.depth >= 64 {
+            return Err(Invalid);
+        }
+        self.depth += 1;
+        let result = self.parse_element_inner(inherited_preserve);
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_element_inner(&mut self, inherited_preserve: bool) -> Result<Node, Invalid> {
         self.expect('<')?;
         let name = self.parse_name()?;
         let mut attrs: Vec<(String, String)> = Vec::new();
@@ -2043,5 +2055,30 @@ mod tests {
             indent("<!DOCTYPE a><a/>", Mode::Content),
             "<!DOCTYPE a>\n<a/>\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+
+    #[test]
+    fn xml_element_depth_limit_rejects_deep_nesting_without_abort() {
+        let deep_doc = format!("{}x{}", "<a>".repeat(5000), "</a>".repeat(5000));
+        assert!(parse(&deep_doc, Mode::Document, true).is_err());
+
+        let deep_content = format!("{}x{}", "<a>".repeat(5000), "</a>".repeat(5000));
+        assert!(parse(&deep_content, Mode::Content, true).is_err());
+    }
+
+    #[test]
+    fn xml_shallow_documents_still_parse() {
+        assert!(parse("<a><b>x</b></a>", Mode::Document, true).is_ok());
+        assert!(parse("<a><b>x</b></a>", Mode::Content, true).is_ok());
+
+        let at_limit = format!("{}x{}", "<a>".repeat(64), "</a>".repeat(64));
+        assert!(parse(&at_limit, Mode::Document, true).is_ok());
+        let over_limit = format!("{}x{}", "<a>".repeat(65), "</a>".repeat(65));
+        assert!(parse(&over_limit, Mode::Document, true).is_err());
     }
 }
