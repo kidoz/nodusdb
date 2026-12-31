@@ -13,6 +13,24 @@ fn log_level(level: &str) -> Level {
     }
 }
 
+async fn shutdown_signal() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Config layering: defaults <- TOML file (NODUS_CONFIG or ./nodus.toml) <- env.
@@ -49,9 +67,15 @@ async fn main() -> anyhow::Result<()> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(());
 
     tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("Received Ctrl-C, shutting down gracefully...");
-        let _ = shutdown_tx.send(());
+        match shutdown_signal().await {
+            Ok(()) => {
+                info!("Received Ctrl-C or SIGTERM, shutting down gracefully...");
+                let _ = shutdown_tx.send(());
+            }
+            Err(error) => {
+                tracing::error!(%error, "shutdown signal handler failed");
+            }
+        }
     });
 
     let handle =
