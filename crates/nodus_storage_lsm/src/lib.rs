@@ -1213,14 +1213,15 @@ impl LsmKvEngine {
                         } => {
                             let k = Bytes::from(key);
                             let chain = mem_guard.entry(k.clone()).or_default();
-                            let _ = chain.write_intent(txn_id, value);
-                            // Records from before `started_at` existed fall back
-                            // to the replay time: the intent reads as young,
-                            // deferring janitor action (the safe direction).
-                            int_guard
-                                .entry(txn_id)
-                                .or_default()
-                                .push((k, started_at.unwrap_or_else(wallclock_micros)));
+                            if chain.write_intent(txn_id, value).is_ok() {
+                                // Records from before `started_at` existed fall back
+                                // to the replay time: the intent reads as young,
+                                // deferring janitor action (the safe direction).
+                                int_guard
+                                    .entry(txn_id)
+                                    .or_default()
+                                    .push((k, started_at.unwrap_or_else(wallclock_micros)));
+                            }
                         }
                         WalRecordV1::DeleteIntent {
                             txn_id,
@@ -1229,11 +1230,12 @@ impl LsmKvEngine {
                         } => {
                             let k = Bytes::from(key);
                             let chain = mem_guard.entry(k.clone()).or_default();
-                            let _ = chain.delete_intent(txn_id);
-                            int_guard
-                                .entry(txn_id)
-                                .or_default()
-                                .push((k, started_at.unwrap_or_else(wallclock_micros)));
+                            if chain.delete_intent(txn_id).is_ok() {
+                                int_guard
+                                    .entry(txn_id)
+                                    .or_default()
+                                    .push((k, started_at.unwrap_or_else(wallclock_micros)));
+                            }
                         }
                         WalRecordV1::ClearIntentV6 { txn_id, key } => {
                             Self::forget_intent(&mut mem_guard, &mut int_guard, txn_id, &key);
@@ -1642,6 +1644,15 @@ impl KvEngine for LsmKvEngine {
         let started_at = wallclock_micros();
         {
             let _mutation = self.intent_mutation_lock.lock().unwrap();
+            {
+                let store_guard = self.memtable.read().unwrap();
+                if let Some(intent) = store_guard.get(&key).and_then(VersionChain::active_intent)
+                    && intent.txn_id != Some(txn_id)
+                {
+                    return Err(nodus_storage_api::KvError::WriteConflict(txn_id));
+                }
+            }
+
             // In flight from the WAL append until the intent is registered:
             // flush consults `inflight_appends` before advancing the replay
             // floor, so this record's segment is never rotated out of the
@@ -1665,7 +1676,9 @@ impl KvEngine for LsmKvEngine {
             let mut intents_guard = self.intents.write().unwrap();
 
             let chain = store_guard.entry(key.clone()).or_default();
-            chain.write_intent(txn_id, value.to_vec())?;
+            if let Err(err) = chain.write_intent(txn_id, value.to_vec()) {
+                return Err(err.into());
+            }
             intents_guard
                 .entry(txn_id)
                 .or_default()
@@ -1683,6 +1696,15 @@ impl KvEngine for LsmKvEngine {
         let started_at = wallclock_micros();
         {
             let _mutation = self.intent_mutation_lock.lock().unwrap();
+            {
+                let store_guard = self.memtable.read().unwrap();
+                if let Some(intent) = store_guard.get(&key).and_then(VersionChain::active_intent)
+                    && intent.txn_id != Some(txn_id)
+                {
+                    return Err(nodus_storage_api::KvError::WriteConflict(txn_id));
+                }
+            }
+
             // In flight exactly as in `write_intent`.
             let _inflight = self.track_append();
             self.mutate_wal(|wal| {
@@ -1699,7 +1721,9 @@ impl KvEngine for LsmKvEngine {
             let mut intents_guard = self.intents.write().unwrap();
 
             let chain = store_guard.entry(key.clone()).or_default();
-            chain.delete_intent(txn_id)?;
+            if let Err(err) = chain.delete_intent(txn_id) {
+                return Err(err.into());
+            }
             intents_guard
                 .entry(txn_id)
                 .or_default()
@@ -3402,5 +3426,243 @@ mod sst_tests {
             event,
             LsmTelemetryEvent::MemtableBytes { bytes } if *bytes > 0
         )));
+    }
+
+    #[test]
+    fn rejected_single_intent_is_never_journaled_or_replayed() {
+        for reject_delete in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let t1 = TxnId::new();
+            let t2 = TxnId::new();
+            {
+                let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+                engine
+                    .write_intent(t1, Bytes::from("k"), Bytes::from("v1"))
+                    .unwrap();
+                engine
+                    .write_intent(t2, Bytes::from("j"), Bytes::from("v2"))
+                    .unwrap();
+                let result = if reject_delete {
+                    engine.delete_intent(t2, Bytes::from("k"))
+                } else {
+                    engine.write_intent(t2, Bytes::from("k"), Bytes::from("rejected"))
+                };
+                assert!(matches!(
+                    result,
+                    Err(nodus_storage_api::KvError::WriteConflict(id)) if id == t2
+                ));
+                assert_eq!(
+                    engine.pending_intent_keys(t2),
+                    vec![Bytes::from("j")],
+                    "rejected intent leaked into live intents (reject_delete={reject_delete})"
+                );
+                engine.commit(t2, 10).unwrap();
+                assert_eq!(engine.get(b"j", 10).unwrap(), Some(Bytes::from("v2")));
+            }
+
+            {
+                let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+                assert_eq!(engine.get(b"j", 10).unwrap(), Some(Bytes::from("v2")));
+                assert_eq!(engine.get(b"k", u64::MAX).unwrap(), None);
+                assert!(engine.pending_intent_keys(t2).is_empty());
+                assert_eq!(
+                    engine.pending_intent_keys(t1),
+                    vec![Bytes::from("k")],
+                    "phantom key pinned to rejected transaction after reopen"
+                );
+                let rows = engine.memtable.read().unwrap();
+                let intent = rows[b"k".as_slice()].active_intent().unwrap();
+                assert_eq!(intent.txn_id, Some(t1));
+                assert_eq!(intent.value.as_deref(), Some(b"v1".as_slice()));
+                drop(rows);
+                engine.abort(t1).unwrap();
+            }
+
+            let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+            assert_eq!(engine.get(b"j", 10).unwrap(), Some(Bytes::from("v2")));
+            assert_eq!(engine.get(b"k", u64::MAX).unwrap(), None);
+            assert!(engine.pending_intent_keys(t1).is_empty());
+        }
+    }
+
+    #[test]
+    fn rejected_intent_does_not_pin_replay_floor_after_crash_before_abort() {
+        for reject_delete in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let t1 = TxnId::new();
+            let t2 = TxnId::new();
+            {
+                let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+                engine
+                    .write_intent(t1, Bytes::from("k"), Bytes::from("v1"))
+                    .unwrap();
+                engine
+                    .write_intent(t2, Bytes::from("j"), Bytes::from("v2"))
+                    .unwrap();
+                let result = if reject_delete {
+                    engine.delete_intent(t2, Bytes::from("k"))
+                } else {
+                    engine.write_intent(t2, Bytes::from("k"), Bytes::from("rejected"))
+                };
+                assert!(matches!(
+                    result,
+                    Err(nodus_storage_api::KvError::WriteConflict(_))
+                ));
+            }
+
+            {
+                let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+                assert_eq!(
+                    engine.pending_intent_keys(t2),
+                    vec![Bytes::from("j")],
+                    "crash before abort replayed a rejected intent"
+                );
+                assert_eq!(engine.pending_intent_keys(t1), vec![Bytes::from("k")]);
+                engine.abort(t2).unwrap();
+                assert!(engine.pending_intent_keys(t2).is_empty());
+                engine.abort(t1).unwrap();
+                engine.flush().unwrap();
+                let active = engine.active_wal_id.load(Ordering::Relaxed);
+                assert!(active > 1);
+                assert_eq!(engine.min_replay_wal.load(Ordering::Relaxed), active);
+            }
+
+            let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+            assert!(engine.pending_intent_keys(t1).is_empty());
+            assert!(engine.pending_intent_keys(t2).is_empty());
+            assert_eq!(engine.get(b"j", 100).unwrap(), None);
+            assert_eq!(engine.get(b"k", 100).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn repeated_intent_records_keep_live_and_replay_tracking_identical() {
+        let dir = TempDir::new().unwrap();
+        let txn = TxnId::new();
+        let live_intents = {
+            let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+            engine
+                .write_intent(txn, Bytes::from("k"), Bytes::from("one"))
+                .unwrap();
+            engine
+                .write_intent(txn, Bytes::from("k"), Bytes::from("two"))
+                .unwrap();
+            engine.delete_intent(txn, Bytes::from("k")).unwrap();
+            engine
+                .write_intent(txn, Bytes::from("k"), Bytes::from("three"))
+                .unwrap();
+            engine
+                .write_intent_batch(
+                    txn,
+                    vec![
+                        IntentOperation::Put {
+                            key: Bytes::from("k"),
+                            value: Bytes::from("four"),
+                        },
+                        IntentOperation::Delete {
+                            key: Bytes::from("k"),
+                        },
+                        IntentOperation::Put {
+                            key: Bytes::from("k"),
+                            value: Bytes::from("five"),
+                        },
+                    ],
+                )
+                .unwrap();
+            engine
+                .write_intent(txn, Bytes::from("other"), Bytes::from("o"))
+                .unwrap();
+            let intents = engine.intents.read().unwrap().clone();
+            assert!(intents[&txn].len() > 2);
+            intents
+        };
+
+        let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        assert_eq!(*engine.intents.read().unwrap(), live_intents);
+        engine.commit(txn, 77).unwrap();
+        drop(engine);
+
+        let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        assert_eq!(engine.get(b"k", 77).unwrap(), Some(Bytes::from("five")));
+        assert_eq!(engine.get(b"other", 77).unwrap(), Some(Bytes::from("o")));
+        assert!(engine.pending_intent_keys(txn).is_empty());
+    }
+
+    #[test]
+    fn legacy_wal_with_rejected_intent_records_replays_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let holder = TxnId::new();
+        let rejected = TxnId::new();
+        let uncommitted = TxnId::new();
+        {
+            let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+            engine
+                .write_intent(holder, Bytes::from("k"), Bytes::from("holder"))
+                .unwrap();
+            let started_at = wallclock_micros();
+            engine
+                .mutate_wal(|wal| {
+                    wal.append(WalRecord::V1(WalRecordV1::WriteIntent {
+                        txn_id: rejected,
+                        key: b"k".to_vec(),
+                        value: b"rejected".to_vec(),
+                        started_at: Some(started_at),
+                    }))?;
+                    wal.append(WalRecord::V1(WalRecordV1::DeleteIntent {
+                        txn_id: rejected,
+                        key: b"k".to_vec(),
+                        started_at: Some(started_at),
+                    }))?;
+                    wal.sync()?;
+                    Ok(())
+                })
+                .unwrap();
+            engine
+                .write_intent(rejected, Bytes::from("good"), Bytes::from("value"))
+                .unwrap();
+            engine.commit(rejected, 20).unwrap();
+        }
+
+        {
+            let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+            assert_eq!(engine.get(b"good", 20).unwrap(), Some(Bytes::from("value")));
+            assert!(engine.pending_intent_keys(rejected).is_empty());
+            assert_eq!(engine.pending_intent_keys(holder), vec![Bytes::from("k")]);
+
+            let started_at = wallclock_micros();
+            engine
+                .mutate_wal(|wal| {
+                    wal.append(WalRecord::V1(WalRecordV1::WriteIntent {
+                        txn_id: uncommitted,
+                        key: b"k".to_vec(),
+                        value: b"rejected-again".to_vec(),
+                        started_at: Some(started_at),
+                    }))?;
+                    wal.append(WalRecord::V1(WalRecordV1::DeleteIntent {
+                        txn_id: uncommitted,
+                        key: b"k".to_vec(),
+                        started_at: Some(started_at),
+                    }))?;
+                    wal.sync()?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        assert!(engine.pending_intent_keys(uncommitted).is_empty());
+        assert_eq!(engine.pending_intent_keys(holder), vec![Bytes::from("k")]);
+        engine.abort(uncommitted).unwrap();
+        engine.abort(holder).unwrap();
+        drop(engine);
+
+        let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        assert!(engine.pending_intent_keys(uncommitted).is_empty());
+        assert!(engine.pending_intent_keys(holder).is_empty());
+        assert_eq!(
+            engine.get(b"good", 100).unwrap(),
+            Some(Bytes::from("value"))
+        );
+        assert_eq!(engine.get(b"k", 100).unwrap(), None);
     }
 }
