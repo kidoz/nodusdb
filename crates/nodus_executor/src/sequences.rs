@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
+use nodus_authz::{Action, AuthzContext, AuthzRequest};
 use nodus_catalog::{CatalogReader, TableDescriptor, TableId};
 use nodus_storage_api::{KeyRange, KvEngine};
 use nodus_txn::TxnManager;
@@ -328,7 +329,7 @@ pub(crate) fn identity_kind(default: &crate::ScalarExpr) -> Option<bool> {
 #[derive(Default)]
 struct SessionValues {
     by_sequence: HashMap<TableId, i64>,
-    last: Option<i64>,
+    last: Option<(TableId, i64)>,
 }
 
 /// Sequence operations that scalar functions reach during a statement.
@@ -452,9 +453,74 @@ impl SequenceStore {
         Ok(())
     }
 
+    // A sequence operation can have alternative privileges. Record one
+    // decision per operation, including the final denial when none apply.
+    fn authorize(id: TableId, actions: &[Action]) -> Result<()> {
+        crate::session_env::with(|env| {
+            let env =
+                env.ok_or_else(|| anyhow::anyhow!("sequence operation requires a session"))?;
+            let (authz, principal) = env
+                .authz
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("sequence authorization unavailable"))?;
+            let catalog = env
+                .catalog
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("sequence catalog unavailable"))?;
+            let table = catalog.get_table_by_id(id)?;
+            let schema = catalog.get_schema_by_id(table.schema_id)?;
+            if !crate::search_path::is_temp_schema(&schema.name) {
+                let container = nodus_catalog::ResourceRef::Schema(schema.id);
+                let access = authz.authorize(AuthzRequest {
+                    principal_id: *principal,
+                    active_roles: vec![],
+                    action: Action::Usage,
+                    resource: container.clone(),
+                    context: AuthzContext {
+                        database_id: env.database_id,
+                    },
+                })?;
+                if !access.allowed {
+                    return crate::MemExecutor::audit_and_enforce(
+                        env.audit.as_ref(),
+                        env.actor,
+                        &env.session_id,
+                        Action::Usage,
+                        container,
+                        access,
+                    );
+                }
+            }
+            let resource = nodus_catalog::ResourceRef::Table(id);
+            for (i, action) in actions.iter().enumerate() {
+                let decision = authz.authorize(AuthzRequest {
+                    principal_id: *principal,
+                    active_roles: vec![],
+                    action: action.clone(),
+                    resource: resource.clone(),
+                    context: AuthzContext {
+                        database_id: env.database_id,
+                    },
+                })?;
+                if decision.allowed || i + 1 == actions.len() {
+                    return crate::MemExecutor::audit_and_enforce(
+                        env.audit.as_ref(),
+                        env.actor,
+                        &env.session_id,
+                        action.clone(),
+                        resource,
+                        decision,
+                    );
+                }
+            }
+            bail!("sequence authorization requires a privilege")
+        })
+    }
+
     /// `nextval(name)`.
     pub(crate) fn nextval(&self, session: &str, name: &str) -> Result<i64> {
         let tbl = self.resolve(name)?;
+        Self::authorize(tbl.id, &[Action::Usage, Action::Update])?;
         let value = self.update(session, &tbl, false, |state| {
             let next = state.next(name)?;
             Ok(SequenceState {
@@ -466,7 +532,7 @@ impl SequenceStore {
         let mut sessions = self.sessions.write();
         let values = sessions.entry(session.to_string()).or_default();
         values.by_sequence.insert(tbl.id, value.last_value);
-        values.last = Some(value.last_value);
+        values.last = Some((tbl.id, value.last_value));
         Ok(value.last_value)
     }
 
@@ -479,6 +545,7 @@ impl SequenceStore {
         is_called: bool,
     ) -> Result<i64> {
         let tbl = self.resolve(name)?;
+        Self::authorize(tbl.id, &[Action::Update])?;
         self.update(session, &tbl, false, |state| {
             if !(state.min..=state.max).contains(&value) {
                 bail!(
@@ -497,7 +564,7 @@ impl SequenceStore {
             let mut sessions = self.sessions.write();
             let values = sessions.entry(session.to_string()).or_default();
             values.by_sequence.insert(tbl.id, value);
-            values.last = Some(value);
+            values.last = Some((tbl.id, value));
         }
         Ok(value)
     }
@@ -572,6 +639,7 @@ impl SequenceStore {
     /// `currval(name)`: this session's last `nextval` of the sequence.
     pub(crate) fn currval(&self, session: &str, name: &str) -> Result<i64> {
         let tbl = self.resolve(name)?;
+        Self::authorize(tbl.id, &[Action::Usage, Action::Select])?;
         self.sessions
             .read()
             .get(session)
@@ -586,11 +654,15 @@ impl SequenceStore {
 
     /// `lastval()`: this session's last `nextval` of any sequence.
     pub(crate) fn lastval(&self, session: &str) -> Result<i64> {
-        self.sessions
+        let (id, value) = self
+            .sessions
             .read()
             .get(session)
             .and_then(|values| values.last)
-            .ok_or_else(|| anyhow::anyhow!("lastval is not yet defined in this session"))
+            .ok_or_else(|| anyhow::anyhow!("lastval is not yet defined in this session"))?;
+        let tbl = self.catalog.get_table_by_id(id)?;
+        Self::authorize(tbl.id, &[Action::Usage, Action::Select])?;
+        Ok(value)
     }
 
     /// Reads the sequence's row, applies `change`, and commits the new row in

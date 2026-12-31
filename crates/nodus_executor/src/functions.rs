@@ -4583,7 +4583,7 @@ fn sequence_op(
     match env {
         Some((store, session)) => match op(&store, &session) {
             Ok(value) => Value::Int(value),
-            Err(e) => raise(e.to_string()),
+            Err(e) => crate::eval_error::raise_error(e),
         },
         None => raise("sequence functions cannot be evaluated here"),
     }

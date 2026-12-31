@@ -126,6 +126,10 @@ GRANT CONNECT ON DATABASE "default" TO reader;
 GRANT USAGE ON SCHEMA public TO reader;
 ```
 
+Sequence functions check privileges when executed. `nextval` requires USAGE
+or UPDATE, `setval` requires UPDATE and `currval` and `lastval` require USAGE
+or SELECT. The pgwire metadata probes leave sequence values unchanged.
+
 ## SQL privilege delegation
 
 A role with `CREATEROLE` can create ordinary login and group roles. Only a

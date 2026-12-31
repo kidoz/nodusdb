@@ -371,6 +371,38 @@ async fn noinherit_preserves_membership_but_requires_set_role() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequence_access_is_checked_before_mutation_and_after_revoke() {
+    let (server, admin, user) = fixture().await;
+    admin.batch_execute("CREATE SEQUENCE ticket").await.unwrap();
+    let next = "SELECT nextval('ticket')";
+    let set = "SELECT setval('ticket', 20)";
+    for sql in [next, set] {
+        let err = user.batch_execute(sql).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "42501", "{err:?}");
+    }
+    admin
+        .batch_execute("GRANT USAGE ON SEQUENCE ticket TO delegator")
+        .await
+        .unwrap();
+    assert_eq!(user.query_one(next, &[]).await.unwrap().get::<_, i64>(0), 1);
+    user.batch_execute("SELECT currval('ticket'), lastval()")
+        .await
+        .unwrap();
+    assert!(user.batch_execute(set).await.is_err());
+    admin.batch_execute("REVOKE USAGE ON SEQUENCE ticket FROM delegator; GRANT UPDATE ON SEQUENCE ticket TO delegator").await.unwrap();
+    for sql in ["SELECT currval('ticket')", "SELECT lastval()"] {
+        let err = user.batch_execute(sql).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "42501", "{err:?}");
+    }
+    user.batch_execute(set).await.unwrap();
+    assert_eq!(
+        user.query_one(next, &[]).await.unwrap().get::<_, i64>(0),
+        21
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn schema_usage_and_database_temp_are_independent() {
     let (server, admin, user) = fixture().await;
     admin.batch_execute("CREATE SCHEMA restricted; CREATE TABLE restricted.demo (id INT); GRANT SELECT ON restricted.demo TO delegator; REVOKE TEMP ON DATABASE \"default\" FROM PUBLIC").await.unwrap();
