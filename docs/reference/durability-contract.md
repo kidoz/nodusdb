@@ -377,6 +377,13 @@ an intent retained during a flush can still require an earlier segment on restar
 Invalid or unavailable checkpoint metadata prevents cleanup. This uses the
 existing manifest format and does not require upgrade finalization.
 
+## Raft replay and entry size
+
+Raft checks the JSON size of each proposed command against the 2 MiB append
+request limit, reserving 4 KiB for the envelope. A single oversized command is
+rejected before replication. A byte array can occupy several times its raw
+size in JSON. The batching target is 480 KiB of raw operations.
+
 ## Raft log purge
 
 On open, the group seeds its metadata clock from the greatest committed

@@ -249,6 +249,9 @@ pub fn raft_routes(auth: RaftRouteAuth) -> Router<RaftState> {
         .route("/raft/{shard_id}/write", post(write))
         .route("/raft/{shard_id}/read_index", post(read_index))
         .route("/raft/{shard_id}/instantiate", post(instantiate))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            crate::proposal::BODY_LIMIT,
+        ))
         .route_layer(axum::middleware::from_fn_with_state(
             auth,
             require_raft_auth,
@@ -506,6 +509,9 @@ async fn write(
                 return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
             }
         }
+    }
+    if let Err(error) = cmd.check_proposal_size() {
+        return (StatusCode::PAYLOAD_TOO_LARGE, error.to_string()).into_response();
     }
     let request_id = headers
         .get(REQUEST_ID_HEADER)

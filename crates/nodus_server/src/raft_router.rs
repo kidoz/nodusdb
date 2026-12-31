@@ -711,6 +711,7 @@ async fn replicate(
     cmd: ShardCommand,
     transport: &nodus_raftstore::network::RaftTransport,
 ) -> WriteResult {
+    cmd.check_proposal_size()?;
     // A stable id for this logical write, shared across every retry/forward
     // below, so the leader can dedup a re-forwarded write whose prior response
     // was lost (see `RequestDedup`) instead of applying it twice.

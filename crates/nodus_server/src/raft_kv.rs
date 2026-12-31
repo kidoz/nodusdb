@@ -781,7 +781,7 @@ impl KvEngine for RaftKvEngine {
         }
 
         const MAX_OPS: usize = 256;
-        const MAX_BYTES: usize = 1024 * 1024;
+        const MAX_BYTES: usize = nodus_raftstore::proposal::WRITE_BATCH_TARGET;
         let mut grouped: BTreeMap<String, (u64, Vec<IntentOperation>)> = BTreeMap::new();
         for op in ops {
             let group = self.route(op.key())?;

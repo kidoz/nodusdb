@@ -35,6 +35,7 @@ mod catalog_apply;
 mod control_recovery;
 pub mod migration;
 pub mod network;
+pub mod proposal;
 mod purge;
 pub mod read_barrier;
 pub mod server;

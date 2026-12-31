@@ -1082,14 +1082,16 @@ impl MultiRaftManager {
     ) -> Result<()> {
         let txn_id = uuid::Uuid::new_v4().to_string();
         let shard_id = Some(dest_group.to_string());
-        dest.client_write(ShardCommand::PutIntent {
+        let put = ShardCommand::PutIntent {
             txn_id: txn_id.clone(),
             key: key.to_vec(),
             value: value.to_vec(),
             shard_id: shard_id.clone(),
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("relocate put into {dest_group}: {e}"))?;
+        };
+        put.check_proposal_size()?;
+        dest.client_write(put)
+            .await
+            .map_err(|e| anyhow::anyhow!("relocate put into {dest_group}: {e}"))?;
         dest.client_write(ShardCommand::CommitTxn {
             txn_id,
             commit_ts: version,

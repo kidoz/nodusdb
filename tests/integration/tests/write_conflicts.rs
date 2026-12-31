@@ -375,3 +375,23 @@ async fn constraint_claims_cover_unique_and_foreign_key_races() {
         server.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversize_proposal_leaves_the_row_and_session_reusable() {
+    let server = TestServer::start().await.unwrap();
+    let c = connect(&server.pgwire_addr).await;
+    c.batch_execute("CREATE TABLE big_row (id INT PRIMARY KEY, data TEXT)")
+        .await
+        .unwrap();
+    let large = "a".repeat(768 * 1024);
+    let insert = "INSERT INTO big_row VALUES (1, $1)";
+    let error = c.execute(insert, &[&large]).await.unwrap_err();
+    assert!(
+        error.as_db_error().unwrap().message().contains("2 MiB"),
+        "{error:?}"
+    );
+    c.execute(insert, &[&"small"]).await.unwrap();
+    let row = c.query_one("SELECT data FROM big_row", &[]).await.unwrap();
+    assert_eq!(row.get::<_, String>(0), "small");
+    server.shutdown().await;
+}
