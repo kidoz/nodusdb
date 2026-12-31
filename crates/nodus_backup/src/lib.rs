@@ -223,8 +223,9 @@ impl FsBackupRepository {
         Self { root: root.into() }
     }
 
-    fn path_for(&self, key: &str) -> PathBuf {
-        self.root.join(key)
+    fn path_for(&self, key: &str) -> Result<PathBuf> {
+        validate_object_key(key)?;
+        Ok(self.root.join(key))
     }
 
     fn collect(dir: &Path, root: &Path, out: &mut Vec<ObjectMetadata>) -> Result<()> {
@@ -271,7 +272,7 @@ impl BackupRepository for FsBackupRepository {
         _options: PutOptions,
     ) -> Result<ObjectMetadata> {
         use tokio::io::AsyncWriteExt;
-        let path = self.path_for(key);
+        let path = self.path_for(key)?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -311,7 +312,7 @@ impl BackupRepository for FsBackupRepository {
     }
 
     async fn get_object(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes> {
-        let path = self.path_for(key);
+        let path = self.path_for(key)?;
         let data = tokio::fs::read(&path)
             .await
             .map_err(|e| anyhow::anyhow!("Object {} not found: {}", key, e))?;
@@ -335,7 +336,7 @@ impl BackupRepository for FsBackupRepository {
     }
 
     async fn delete_object(&self, key: &str) -> Result<()> {
-        let path = self.path_for(key);
+        let path = self.path_for(key)?;
         if path.exists() {
             tokio::fs::remove_file(&path).await?;
         }
@@ -343,8 +344,38 @@ impl BackupRepository for FsBackupRepository {
     }
 
     async fn object_exists(&self, key: &str) -> Result<bool> {
-        Ok(self.path_for(key).try_exists()?)
+        Ok(self.path_for(key)?.try_exists()?)
     }
+}
+
+fn validate_object_key(key: &str) -> Result<()> {
+    anyhow::ensure!(!key.is_empty(), "object key must not be empty");
+    anyhow::ensure!(
+        !key.contains('\\') && !key.contains('\0'),
+        "object key contains forbidden characters"
+    );
+    anyhow::ensure!(
+        !key.starts_with('/') && !Path::new(key).is_absolute(),
+        "object key must be relative: {key}"
+    );
+    for segment in key.split('/') {
+        anyhow::ensure!(
+            !segment.is_empty() && segment != "." && segment != "..",
+            "object key contains an invalid path segment: {key}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_backup_id(backup_id: &str) -> Result<()> {
+    anyhow::ensure!(!backup_id.is_empty(), "backup id must not be empty");
+    anyhow::ensure!(
+        backup_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid backup id {backup_id:?}: only ASCII letters, digits, '-' and '_' are allowed"
+    );
+    Ok(())
 }
 
 // Models
@@ -825,6 +856,7 @@ impl BackupOrchestrator {
     }
 
     async fn put_final_manifest(&self, manifest: &BackupManifest) -> Result<()> {
+        validate_backup_id(&manifest.backup_id)?;
         let key = manifest_key(&manifest.backup_id);
         if self.repo.object_exists(&key).await? {
             anyhow::bail!(
@@ -836,6 +868,7 @@ impl BackupOrchestrator {
     }
 
     async fn verified_file(&self, manifest: &BackupManifest, key: &str) -> Result<Bytes> {
+        validate_object_key(key)?;
         let bytes = self
             .repo
             .get_object(key, None)
@@ -1000,6 +1033,7 @@ impl BackupOrchestrator {
     }
 
     pub async fn load_manifest(&self, backup_id: &str) -> Result<BackupManifest> {
+        validate_backup_id(backup_id)?;
         let body = self.repo.get_object(&manifest_key(backup_id), None).await?;
         let manifest = serde_json::from_slice::<BackupManifest>(&body)?;
         if !matches!(
@@ -1023,6 +1057,7 @@ impl BackupOrchestrator {
     /// Verifies that the manifest is `Completed` and every recorded file is
     /// present with a matching checksum. Returns an error otherwise.
     pub async fn verify(&self, backup_id: &str) -> Result<()> {
+        validate_backup_id(backup_id)?;
         let manifest = self.load_manifest(backup_id).await?;
         if manifest.status != BackupStatus::Completed {
             anyhow::bail!("backup {backup_id} is not COMPLETE: {:?}", manifest.status);
@@ -1160,6 +1195,7 @@ impl BackupOrchestrator {
         let prefix = format!("{}/data/", manifest.backup_id);
         let mut out = Vec::new();
         for key in &manifest.files {
+            validate_object_key(key)?;
             let bytes = self.repo.get_object(key, None).await?;
             let name = key.strip_prefix(&prefix).unwrap_or(key).to_string();
             out.push(BackupObject { name, bytes });
@@ -1775,6 +1811,7 @@ impl BackupOrchestrator {
     /// denied rather than risking a parent that a retained restore point
     /// still needs.
     pub async fn delete_backup(&self, backup_id: &str) -> Result<()> {
+        validate_backup_id(backup_id)?;
         let scan = self.scan_manifests().await?;
         if !scan.unreadable.is_empty() {
             anyhow::bail!(
@@ -2173,6 +2210,68 @@ mod tests {
     use nodus_storage_mem::MemKvEngine;
     use nodus_storage_wal::WalEngine;
     use nodus_storage_wal::{WalRecord, WalRecordV1};
+
+    #[tokio::test]
+    async fn fs_repository_rejects_path_and_backup_id_traversal() {
+        let base = std::env::temp_dir().join(format!("nodus-backup-path-test-{}", Uuid::new_v4()));
+        let root = base.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(base.join("outside.txt"), b"secret").unwrap();
+
+        let repo = FsBackupRepository::new(&root);
+        for bad in [
+            "../outside.txt",
+            "a/../../outside.txt",
+            "/etc/passwd",
+            "..\\outside.txt",
+            "a\\..\\outside.txt",
+            "",
+            "./manifest.json",
+            "a//b",
+        ] {
+            assert!(repo.get_object(bad, None).await.is_err(), "get {bad:?}");
+            assert!(
+                repo.put_object(bad, Bytes::from_static(b"evil"), PutOptions::default())
+                    .await
+                    .is_err(),
+                "put {bad:?}"
+            );
+            assert!(repo.delete_object(bad).await.is_err(), "delete {bad:?}");
+            assert!(repo.object_exists(bad).await.is_err(), "exists {bad:?}");
+        }
+        assert_eq!(std::fs::read(base.join("outside.txt")).unwrap(), b"secret");
+        assert!(!base.join("evil.txt").exists());
+
+        let meta = repo
+            .put_object(
+                "my-backup_1/manifest.json",
+                Bytes::from_static(b"{}"),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.key, "my-backup_1/manifest.json");
+        assert_eq!(
+            repo.get_object("my-backup_1/manifest.json", None)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"{}")
+        );
+        assert!(root.join("my-backup_1/manifest.json").is_file());
+
+        let orch = BackupOrchestrator::new(Arc::new(repo));
+        for bad_id in ["../evil", "..", "a/b", "a\\b", "a:b", ""] {
+            assert!(orch.load_manifest(bad_id).await.is_err(), "load {bad_id:?}");
+            assert!(orch.verify(bad_id).await.is_err(), "verify {bad_id:?}");
+            assert!(orch.restore(bad_id).await.is_err(), "restore {bad_id:?}");
+            assert!(
+                orch.delete_backup(bad_id).await.is_err(),
+                "delete {bad_id:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn test_wal_bytes(records: Vec<WalRecord>) -> Bytes {
         let path = std::env::temp_dir().join(format!("nodus-backup-test-wal-{}", Uuid::new_v4()));
