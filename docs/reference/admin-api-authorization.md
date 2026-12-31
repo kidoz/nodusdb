@@ -114,6 +114,10 @@ by that object kind, and publishes those explicit privileges instead of a
 wildcard grant. New table `ALL` grants confer neither ownership nor destructive
 DDL authority. `TEMP` and `TEMPORARY` name the same database privilege.
 
+NOINHERIT stops automatic privilege inheritance at that role. Membership still
+permits an explicit SET ROLE. This model uses the current role attribute for
+all its memberships. It does not store per-membership inheritance flags.
+
 Existing object wildcard grants remain readable and are not rewritten
 automatically. An owner or grant administrator can replace a legacy wildcard by
 revoking it and regranting the intended object privileges.

@@ -429,10 +429,17 @@ impl CatalogReader for MemoryCatalog {
     fn get_effective_principals(&self, principal: PrincipalId) -> Result<Vec<PrincipalId>> {
         let _snapshot = self.raft_snapshot_gate.lock();
         let edges = self.memberships.read();
-        // Breadth-first transitive closure over the role-membership graph.
+        let principals = self.principals.read();
         let mut result = vec![principal];
         let mut frontier = vec![principal];
         while let Some(current) = frontier.pop() {
+            if edges.is_empty()
+                || !principals
+                    .values()
+                    .any(|p| p.id == current && p.attributes.inherit)
+            {
+                continue;
+            }
             for (role_principal_id, member_id, ..) in edges.iter() {
                 if *member_id == current && !result.contains(role_principal_id) {
                     result.push(*role_principal_id);

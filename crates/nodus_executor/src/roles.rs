@@ -749,7 +749,7 @@ impl MemExecutor {
                 } else if target.id != self.effective_principal(ctx) && !self.is_superuser(ctx) {
                     let member = self
                         .catalog_reader
-                        .get_effective_principals(self.effective_principal(ctx))
+                        .get_member_principals(self.effective_principal(ctx))
                         .unwrap_or_default();
                     if !member.contains(&target.id) {
                         anyhow::bail!("permission denied to set role \"{name}\"");

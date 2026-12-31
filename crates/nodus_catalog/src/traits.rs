@@ -38,9 +38,23 @@ pub trait CatalogReader: Send + Sync {
     }
     fn get_grant_by_id(&self, id: GrantId) -> Result<GrantDescriptor>;
     fn get_effective_roles(&self, principal: PrincipalId) -> Result<Vec<RoleId>>;
-    /// Returns the principal itself plus the transitive closure of role
-    /// principals it is a member of. Used by the authorization engine to match
-    /// grants made either directly to a principal or to any of its roles.
+    /// Complete membership, including NOINHERIT edges, for SET ROLE and cycle checks.
+    fn get_member_principals(&self, principal: PrincipalId) -> Result<Vec<PrincipalId>> {
+        let edges = self.list_role_memberships()?;
+        let mut members = vec![principal];
+        let mut next = 0;
+        while next < members.len() {
+            for &(role, member, ..) in &edges {
+                if member == members[next] && !members.contains(&role) {
+                    members.push(role);
+                }
+            }
+            next += 1;
+        }
+        Ok(members)
+    }
+
+    /// Privileges usable without SET ROLE. NOINHERIT stops traversal at each member.
     fn get_effective_principals(&self, principal: PrincipalId) -> Result<Vec<PrincipalId>>;
 
     /// Lists every principal (users and roles) for admin inspection. Default is

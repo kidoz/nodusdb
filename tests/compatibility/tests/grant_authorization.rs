@@ -301,3 +301,25 @@ async fn owner_and_superuser_can_grant_without_explicit_grant_options() {
     );
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn noinherit_preserves_membership_but_requires_set_role() {
+    let (server, admin, _) = fixture().await;
+    admin.batch_execute("CREATE ROLE reader; GRANT SELECT ON grant_a TO reader; GRANT reader TO recipient; ALTER ROLE recipient NOINHERIT").await.unwrap();
+    let client = connect(&server, "recipient").await;
+    let sql = "SELECT id FROM grant_a";
+    let err = client.batch_execute(sql).await.unwrap_err();
+    assert_eq!(err.code().unwrap().code(), "42501");
+    let row = client.query_one("SELECT pg_has_role('recipient', 'reader', 'MEMBER'), pg_has_role('recipient', 'reader', 'USAGE')", &[]).await.unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert!(!row.get::<_, bool>(1));
+    client.batch_execute("SET ROLE reader").await.unwrap();
+    client.batch_execute(sql).await.unwrap();
+    client.batch_execute("RESET ROLE").await.unwrap();
+    admin
+        .batch_execute("ALTER ROLE recipient INHERIT")
+        .await
+        .unwrap();
+    client.batch_execute(sql).await.unwrap();
+    server.shutdown().await;
+}

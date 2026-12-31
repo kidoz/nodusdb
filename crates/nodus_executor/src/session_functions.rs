@@ -206,9 +206,12 @@ pub(crate) fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
             let member = catalog.get_principal_by_name(&user).is_ok_and(|p| {
                 p.id == role_principal.id
                     || is_superuser(&user)
-                    || catalog
-                        .get_effective_principals(p.id)
-                        .is_ok_and(|all| all.contains(&role_principal.id))
+                    || (if text(&rest[1]).eq_ignore_ascii_case("usage") {
+                        catalog.get_effective_principals(p.id)
+                    } else {
+                        catalog.get_member_principals(p.id)
+                    })
+                    .is_ok_and(|all| all.contains(&role_principal.id))
             });
             Value::Bool(member)
         }
