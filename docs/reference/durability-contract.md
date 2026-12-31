@@ -291,6 +291,20 @@ The repair checks the scanned file length again and never creates missing
 segments. Exclude concurrent writers and filesystem changes throughout
 startup. See [Durable WAL boundary](#durable-wal-boundary).
 
+## SSTable v2 integrity
+
+New tables append a SHA-256 digest per data block to the index. A 72-byte
+extension between the Bloom filter and the fixed footer contains the
+`NOSSCHK1` tag, the index digest and a digest covering the tag, index digest,
+Bloom filter and footer. Readers validate metadata before using the index
+or filter and check each data block when they read it. A damaged block can
+remain undetected until a read reaches it. An integrity error fails the read.
+
+Existing readers can still locate the index, Bloom filter and footer. Tables
+without the extension remain readable without checksum verification until
+rewritten. Checksums detect accidental corruption. The WAL encryption setting
+does not encrypt SSTables or backups.
+
 ## SSTable v2 version chains
 
 The private `nodus_storage_lsm` chain codec preserves the Bincode 2 standard

@@ -5,6 +5,7 @@
 //!   [data region]   contiguous entries, key-sorted, grouped into ~4 KiB blocks
 //!   [index block]   one (first_key, offset, len) per data block — sparse index
 //!   [bloom block]   bloom filter over all keys
+//!   [integrity v1]  optional magic, index digest and metadata digest
 //!   [footer]        fixed 32 bytes locating the index and bloom blocks
 //! ```
 //! Each entry is `[key_len: u32][key][val_len: u32][bincode(VersionChain)]`.
@@ -16,6 +17,8 @@
 //! instead of JSON.
 
 mod chain_codec;
+mod integrity;
+use sha2::{Digest, Sha256};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -41,6 +44,7 @@ struct BlockHandle {
     first_key: Vec<u8>,
     offset: u64,
     len: u32,
+    digest: Option<[u8; 32]>,
 }
 
 /// FNV-1a (64-bit) — a fast, *stable-across-process* hash, required because the
@@ -238,6 +242,7 @@ impl Sstable {
                     first_key,
                     offset,
                     len,
+                    digest: Some(Sha256::digest(&block).into()),
                 });
                 file.write_all(&block)?;
                 offset += u64::from(len);
@@ -250,6 +255,7 @@ impl Sstable {
                 first_key,
                 offset,
                 len,
+                digest: Some(Sha256::digest(&block).into()),
             });
             file.write_all(&block)?;
             offset += u64::from(len);
@@ -283,12 +289,18 @@ impl Sstable {
         };
         let mut out = Vec::new();
         put_u32(&mut out, u32::try_from(index.len())?);
-        for bh in index {
+        for bh in &index {
             put_u32(&mut out, u32::try_from(bh.first_key.len())?);
             out.extend_from_slice(&bh.first_key);
             out.extend_from_slice(&bh.offset.to_le_bytes());
             put_u32(&mut out, bh.len);
         }
+        // Older v2 readers stop after the declared number of block handles.
+        // Keep the new checksums outside those handles.
+        for bh in index {
+            out.extend_from_slice(&bh.digest.context("missing SSTable block checksum")?);
+        }
+        let index_hash = Sha256::digest(&out);
         let index_len = u32::try_from(out.len())?;
         file.write_all(&out)?;
         let bloom_offset = offset + u64::from(index_len);
@@ -302,6 +314,7 @@ impl Sstable {
         put_u32(&mut out, bloom_len);
         put_u32(&mut out, MAGIC);
         put_u32(&mut out, FORMAT_VERSION);
+        integrity::write(&mut file, &index_hash, &encoded, &out)?;
         file.write_all(&out)?;
         file.flush()?;
         file.get_ref().sync_all()?;
@@ -337,16 +350,23 @@ impl Sstable {
         if magic != MAGIC || version != FORMAT_VERSION {
             bail!("unrecognized sstable format (magic={magic:#x}, version={version})");
         }
-        Ok(Footer {
+        let mut footer = Footer {
             index_offset: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
             index_len: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
             bloom_offset: u64::from_le_bytes(buf[12..20].try_into().unwrap()),
             bloom_len: u32::from_le_bytes(buf[20..24].try_into().unwrap()),
-        })
+            index_hash: None,
+            bloom: None,
+        };
+        integrity::load(file, &mut footer, &buf, file_len - FOOTER_LEN)?;
+        Ok(footer)
     }
 
     fn read_index(file: &mut File, footer: &Footer) -> Result<Vec<BlockHandle>> {
         let buf = read_range(file, footer.index_offset, footer.index_len as usize)?;
+        if let Some(expected) = footer.index_hash {
+            integrity::verify(&buf, &expected, "index")?;
+        }
         let mut reader = ByteReader::new(&buf);
         let num_blocks = reader.take_u32()? as usize;
         // Each block entry is at least 16 bytes (klen + offset + len), so a valid
@@ -368,8 +388,26 @@ impl Sstable {
                 first_key,
                 offset,
                 len,
+                digest: None,
             });
         }
+        let mut next = 0;
+        for bh in &mut index {
+            anyhow::ensure!(
+                bh.offset == next && bh.len > 0,
+                "sstable: invalid block extent"
+            );
+            next = next
+                .checked_add(u64::from(bh.len))
+                .context("sstable: extent overflow")?;
+            if footer.index_hash.is_some() {
+                bh.digest = Some(reader.take(32)?.try_into()?);
+            }
+        }
+        anyhow::ensure!(
+            next == footer.index_offset && reader.remaining() == 0,
+            "sstable: inconsistent index"
+        );
         Ok(index)
     }
 
@@ -378,8 +416,12 @@ impl Sstable {
         let footer = Self::read_footer(&mut file)?;
 
         // Bloom: skip the whole file if the key is definitely not present.
-        let bloom_buf = read_range(&mut file, footer.bloom_offset, footer.bloom_len as usize)?;
-        if !Bloom::decode(&bloom_buf)?.maybe_contains(key) {
+        if !footer
+            .bloom
+            .as_ref()
+            .context("missing SSTable Bloom filter")?
+            .maybe_contains(key)
+        {
             return Ok(None);
         }
 
@@ -393,7 +435,7 @@ impl Sstable {
         let block = &index[candidate - 1];
 
         // Scan just that block.
-        let buf = read_range(&mut file, block.offset, block.len as usize)?;
+        let buf = block.read(&mut file)?;
         let mut reader = ByteReader::new(&buf);
         while reader.remaining() >= 4 {
             let klen = reader.take_u32()? as usize;
@@ -408,53 +450,31 @@ impl Sstable {
     }
 
     pub fn iter(&self) -> Result<SstableIterator> {
-        let mut file = File::open(&self.path)?;
-        let data_end = Self::read_footer(&mut file)?.index_offset;
-        file.seek(SeekFrom::Start(0))?;
-        Ok(SstableIterator {
-            file,
-            position: 0,
-            data_end,
-            end: None,
-        })
+        self.scan_from(&[], None)
     }
 
-    /// A lazy iterator over entries with key in `[start, end)`. The block index
-    /// is used to seek directly to the block that may contain `start` (instead of
-    /// the file head), and iteration stops as soon as a key reaches `end`. The
-    /// first block may include a few keys below `start`; callers filter those.
-    /// This keeps a ranged scan's I/O proportional to the range, not the file.
+    /// Starts at the block containing `start`. The caller filters earlier
+    /// keys from that block. No blocks starting at or above `end` are read.
     pub fn range_iter(&self, start: &[u8], end: Bytes) -> Result<SstableIterator> {
+        self.scan_from(start, Some(end))
+    }
+
+    fn scan_from(&self, start: &[u8], end: Option<Bytes>) -> Result<SstableIterator> {
         let mut file = File::open(&self.path)?;
         let footer = Self::read_footer(&mut file)?;
         let index = Self::read_index(&mut file, &footer)?;
-        // The last block whose first key is <= `start` is the one that could hold
-        // `start`; if `start` precedes every block, begin at the first.
-        let candidate = index.partition_point(|bh| bh.first_key.as_slice() <= start);
-        let position = if candidate == 0 {
-            0
-        } else {
-            index[candidate - 1].offset
-        };
-        file.seek(SeekFrom::Start(position))?;
+        let first = index
+            .partition_point(|bh| bh.first_key.as_slice() <= start)
+            .saturating_sub(1);
         Ok(SstableIterator {
             file,
-            position,
-            data_end: footer.index_offset,
-            end: Some(end),
+            blocks: index.into_iter().skip(first),
+            buf: vec![],
+            pos: 0,
+            end,
+            done: false,
         })
     }
-}
-
-/// Reads `n` bytes from `file`, refusing a length that exceeds `avail` (the bytes
-/// remaining in the data region) so a corrupt length can't drive a huge buffer.
-fn read_entry_bytes(file: &mut File, n: usize, avail: u64) -> Result<Vec<u8>> {
-    if n as u64 > avail {
-        bail!("sstable: entry length exceeds data region");
-    }
-    let mut b = vec![0u8; n];
-    file.read_exact(&mut b)?;
-    Ok(b)
 }
 
 struct Footer {
@@ -462,44 +482,56 @@ struct Footer {
     index_len: u32,
     bloom_offset: u64,
     bloom_len: u32,
+    index_hash: Option<[u8; 32]>,
+    bloom: Option<Bloom>,
 }
 
-/// Iterates the data region in key order (blocks are written in sorted order),
-/// optionally stopping at an exclusive upper-bound key (`end`).
+impl BlockHandle {
+    fn read(&self, file: &mut File) -> Result<Vec<u8>> {
+        let buf = read_range(file, self.offset, self.len as usize)?;
+        if let Some(expected) = self.digest {
+            integrity::verify(&buf, &expected, "data block")?;
+        }
+        Ok(buf)
+    }
+}
+
+/// A block must pass its checksum before any of its rows can be returned.
 pub struct SstableIterator {
     file: File,
-    position: u64,
-    data_end: u64,
-    /// Exclusive upper bound; iteration ends once a key reaches it. `None` scans
-    /// the whole data region.
+    blocks: std::iter::Skip<std::vec::IntoIter<BlockHandle>>,
+    buf: Vec<u8>,
+    pos: usize,
     end: Option<Bytes>,
+    done: bool,
 }
 
 impl SstableIterator {
-    /// Reads one entry at the current position. `Ok(None)` means the key reached
-    /// the `end` bound (stop without error).
     fn read_entry(&mut self) -> Result<Option<(Bytes, VersionChain)>> {
-        let avail = self.data_end.saturating_sub(self.position);
-        let klen = u32::from_le_bytes(
-            read_entry_bytes(&mut self.file, 4, avail)?
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        let key = read_entry_bytes(&mut self.file, klen, avail)?;
-        if let Some(end) = self.end.as_ref()
-            && key.as_slice() >= end.as_ref()
-        {
+        if self.pos == self.buf.len() {
+            let Some(block) = self.blocks.next() else {
+                return Ok(None);
+            };
+            if self
+                .end
+                .as_ref()
+                .is_some_and(|end| block.first_key.as_slice() >= end.as_ref())
+            {
+                return Ok(None);
+            }
+            self.buf = block.read(&mut self.file)?;
+            self.pos = 0;
+        }
+        let mut reader = ByteReader::new(&self.buf[self.pos..]);
+        let klen = reader.take_u32()? as usize;
+        let key = reader.take(klen)?;
+        if self.end.as_ref().is_some_and(|end| key >= end.as_ref()) {
             return Ok(None);
         }
-        let vlen = u32::from_le_bytes(
-            read_entry_bytes(&mut self.file, 4, avail)?
-                .try_into()
-                .unwrap(),
-        ) as usize;
-        let val = read_entry_bytes(&mut self.file, vlen, avail)?;
-        self.position += (8 + klen + vlen) as u64;
-        let chain = chain_codec::decode(&val)?;
-        Ok(Some((Bytes::from(key), chain)))
+        let vlen = reader.take_u32()? as usize;
+        let chain = chain_codec::decode(reader.take(vlen)?)?;
+        self.pos += reader.pos;
+        Ok(Some((Bytes::copy_from_slice(key), chain)))
     }
 }
 
@@ -507,22 +539,12 @@ impl Iterator for SstableIterator {
     type Item = Result<(Bytes, VersionChain)>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.position >= self.data_end {
+        if self.done {
             return None;
         }
-        match self.read_entry() {
-            Ok(Some(entry)) => Some(Ok(entry)),
-            // Reached `end`, or a read error — either way, stop the iterator (mark
-            // it exhausted so a consumer that ignores the error can't spin).
-            Ok(None) => {
-                self.position = self.data_end;
-                None
-            }
-            Err(e) => {
-                self.position = self.data_end;
-                Some(Err(e))
-            }
-        }
+        let result = self.read_entry();
+        self.done = !matches!(result, Ok(Some(_)));
+        result.transpose()
     }
 }
 
