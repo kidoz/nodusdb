@@ -245,8 +245,9 @@ type HmacSha256 = Hmac<Sha256>;
 /// is exactly the SCRAM `SaltedPassword` for SHA-256. Implemented over `hmac`
 /// directly since no `pbkdf2` crate is vendored.
 pub(crate) fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let base = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
     let prf = |parts: &[&[u8]]| -> [u8; 32] {
-        let mut mac = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
+        let mut mac = base.clone();
         for part in parts {
             mac.update(part);
         }
@@ -755,6 +756,33 @@ mod tests {
             out
         };
         assert_ne!(pbkdf2_sha256(b"pw", b"salt", PBKDF2_ITERATIONS), single);
+    }
+
+    #[test]
+    fn pbkdf2_matches_standard_vectors() {
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        for (count, expected) in [
+            (
+                1u32,
+                "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b",
+            ),
+            (
+                2,
+                "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43",
+            ),
+            (
+                4096,
+                "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",
+            ),
+            (
+                1000,
+                "0a38253555ce37f5c72a6b703f996814ebf241f203af146e93dcdeb031c5567e",
+            ),
+        ] {
+            let password: &[u8] = if count == 1000 { b"pw" } else { b"password" };
+            let actual = hex(&pbkdf2_sha256(password, b"salt", count));
+            assert_eq!(actual, expected, "iterations={count}");
+        }
     }
 
     #[test]

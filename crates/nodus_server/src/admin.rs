@@ -163,9 +163,16 @@ async fn require_token(
             let mut parts = s.splitn(2, ':');
             let user = parts.next().unwrap_or("");
             let pass = parts.next().unwrap_or("");
-            match state.authenticator.authenticate(user, pass) {
-                Ok(session) => session.principal_id,
-                Err(_) => return Err(StatusCode::UNAUTHORIZED),
+            let authenticator = state.authenticator.clone();
+            let user_owned = user.to_owned();
+            let pass_owned = pass.to_owned();
+            match tokio::task::spawn_blocking(move || {
+                authenticator.authenticate(&user_owned, &pass_owned)
+            })
+            .await
+            {
+                Ok(Ok(session)) => session.principal_id,
+                _ => return Err(StatusCode::UNAUTHORIZED),
             }
         } else if let Some(bearer) = auth.strip_prefix("Bearer ") {
             if let Some(expected) = &state.admin_token {
