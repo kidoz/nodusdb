@@ -107,6 +107,10 @@ impl Drop for NodeGuard {
     }
 }
 
+// Process-local loopback fixture. The drain handler forwards requests
+// only when it has credentials for its peers.
+const TEST_ADMIN_TOKEN: &str = "cluster-smoke-loopback-only";
+
 fn spawn_node(id: u64, http: &str, pg: &str, peers: Option<&str>) -> NodeGuard {
     let dir = tempfile::tempdir().unwrap();
 
@@ -117,8 +121,8 @@ fn spawn_node(id: u64, http: &str, pg: &str, peers: Option<&str>) -> NodeGuard {
         .env("NODUS_CLUSTER__RAFT_ADVERTISE_ADDR", http)
         .env("NODUS_STORAGE__DATA_DIR", dir.path())
         .env("NODUS_ADMIN__PASSWORD", "nodus")
-        // Test harness: drain is called without admin credentials below.
-        .env("NODUS_ADMIN__ALLOW_INSECURE", "true")
+        .env("NODUS_ADMIN__TOKEN", TEST_ADMIN_TOKEN)
+        .env("NODUS_ADMIN__ALLOW_INSECURE", "false")
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
@@ -258,6 +262,7 @@ async fn test_cluster_draining() {
     // Call drain on node 1
     let resp: serde_json::Value = http
         .post("http://127.0.0.1:8191/api/v1/node/drain")
+        .bearer_auth(TEST_ADMIN_TOKEN)
         .send()
         .await
         .unwrap()
