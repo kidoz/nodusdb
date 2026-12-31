@@ -7,7 +7,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use nodus_catalog::*;
 use nodus_storage_api::catalog::{self, SQL_STATE_KEY};
-use nodus_storage_api::{IntentOperation, KvEngine, TxnId};
+use nodus_storage_api::{KvEngine, TxnId};
 use nodus_txn::TxnManager;
 use parking_lot::Mutex;
 use std::{cell::RefCell, sync::Arc};

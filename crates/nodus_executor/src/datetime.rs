@@ -4,7 +4,7 @@
 //! truncation (`date_trunc`), and `age`.
 
 use crate::Value;
-use chrono::{Datelike, Duration, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{Datelike, Duration, Months, NaiveDate, NaiveDateTime, Timelike};
 
 pub(crate) const MICROS_PER_SECOND: i64 = 1_000_000;
 pub(crate) const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
@@ -906,7 +906,7 @@ pub(crate) fn extract(
         }
     };
     Ok(match temporal {
-        Temporal::Infinite(kind, negative) => {
+        Temporal::Infinite(_kind, negative) => {
             if float {
                 Value::Float(if negative {
                     f64::NEG_INFINITY

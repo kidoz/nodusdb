@@ -58,20 +58,6 @@ impl Kind {
         self.oid() + 1
     }
 
-    /// The range type an OID names, for `pg_type` and `format_type`.
-    pub(crate) fn of_oid(oid: i64) -> Option<Kind> {
-        [
-            Kind::Int4,
-            Kind::Int8,
-            Kind::Numeric,
-            Kind::Date,
-            Kind::Timestamp,
-            Kind::TimestampTz,
-        ]
-        .into_iter()
-        .find(|k| k.oid() == oid)
-    }
-
     /// The declared name of the subtype, for casting each bound.
     pub(crate) fn subtype(self) -> &'static str {
         match self {
@@ -191,11 +177,6 @@ impl Kind {
         KINDS
             .into_iter()
             .find(|kind| kind.multirange_name().to_ascii_uppercase() == name.trim_matches('"'))
-    }
-
-    /// The multirange type an OID names, for `pg_type` and `format_type`.
-    pub(crate) fn of_multirange_oid(oid: i64) -> Option<Kind> {
-        KINDS.into_iter().find(|kind| kind.multirange_oid() == oid)
     }
 }
 
@@ -972,6 +953,7 @@ pub(crate) fn operator(
     Ok(result)
 }
 
+#[cfg(test)]
 /// An order-preserving key for sorting range values.
 pub(crate) fn sort_key(kind: Kind, text: &str) -> String {
     let Ok(range) = parse(text) else {
@@ -997,6 +979,7 @@ pub(crate) fn sort_key(kind: Kind, text: &str) -> String {
     }
 }
 
+#[cfg(test)]
 /// A single bound value as text that sorts by the subtype's order.
 fn sortable(kind: Kind, value: &str) -> String {
     match kind {
@@ -1020,6 +1003,7 @@ fn sortable(kind: Kind, value: &str) -> String {
 
 /// A decimal's text as an order-preserving key: a sign, the position of the
 /// first significant digit, then its digits.
+#[cfg(test)]
 fn numeric_key(text: &str) -> String {
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),

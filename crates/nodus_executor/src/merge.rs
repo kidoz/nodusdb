@@ -7,6 +7,10 @@ use nodus_authz::Action;
 use nodus_catalog::ResourceRef;
 
 impl MemExecutor {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_merge(
         &self,
         ctx: &ExecutionContext,

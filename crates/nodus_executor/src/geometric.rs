@@ -79,14 +79,6 @@ impl Kind {
         }
     }
 
-    pub(crate) fn of_oid(oid: i64) -> Option<Kind> {
-        KINDS.into_iter().find(|kind| kind.oid() == oid)
-    }
-
-    pub(crate) fn of_array_oid(oid: i64) -> Option<Kind> {
-        KINDS.into_iter().find(|kind| kind.array_oid() == oid)
-    }
-
     /// `pg_type.typlen`, as PostgreSQL's fixed-size types declare it.
     pub(crate) fn typlen(self) -> i64 {
         match self {
@@ -505,11 +497,6 @@ pub(crate) fn boxed(a: Pt, b: Pt) -> Shape {
 /// The shape in its canonical written form: a literal is kept as written.
 fn canonicalize(shape: Shape) -> Shape {
     shape
-}
-
-/// `point(x, y)`.
-pub(crate) fn point(x: f64, y: f64) -> Value {
-    Value::Text(point_text(Pt { x, y }))
 }
 
 fn points_of(shape: &Shape) -> Vec<Pt> {
@@ -1281,7 +1268,7 @@ fn line_through(p: Pt, q: Pt) -> (f64, f64, f64) {
 /// `##`: the point of `b` closest to `a`.
 fn closest_point(a: &Shape, b: &Shape) -> Option<Pt> {
     match (a, b) {
-        (Shape::Point(p), Shape::Point(q)) => Some(*q),
+        (Shape::Point(_p), Shape::Point(q)) => Some(*q),
         (Shape::Point(p), Shape::Lseg(q1, q2)) => Some(closest_on_lseg(*p, *q1, *q2)),
         (Shape::Point(p), Shape::Box { high, low }) => Some(Pt {
             x: p.x.clamp(low.x, high.x),
@@ -1448,7 +1435,7 @@ pub(crate) fn operator(
             let Some(b) = b.as_ref() else {
                 return Err("unsupported geometric operator ~=".to_string());
             };
-            Ok(Value::Bool(approx_eq(&a, &b)))
+            Ok(Value::Bool(approx_eq(&a, b)))
         }
         "@>" | "<@" => {
             let Some(b) = b.as_ref() else {
@@ -1465,7 +1452,7 @@ pub(crate) fn operator(
             let Some(b) = b.as_ref() else {
                 return Err("unsupported geometric operator &&".to_string());
             };
-            Ok(Value::Bool(overlaps(&a, &b)))
+            Ok(Value::Bool(overlaps(&a, b)))
         }
         "<<" | ">>" | "&<" | "&>" | "<<|" | "|>>" | "&<|" | "|&>" | "<^" | ">^" => {
             let Some(b) = b.as_ref() else {
@@ -1805,7 +1792,7 @@ pub(crate) fn call(name: &str, kind: Kind, args: &[Value]) -> Option<Result<Valu
             _ => Err("unsupported".to_string()),
         },
         "PCLOSE" | "POPEN" if args.len() == 1 => match shape(0, kind)? {
-            Shape::Path { closed, points } => Ok(Value::Text(format(&Shape::Path {
+            Shape::Path { closed: _, points } => Ok(Value::Text(format(&Shape::Path {
                 closed: name == "PCLOSE",
                 points,
             }))),
@@ -1962,6 +1949,127 @@ fn bad_cast(from: Kind, to: Kind) -> String {
     crate::error_fields::DbError::new(format!("cannot cast type {} to {}", from.name(), to.name()))
         .code("42846")
         .into_text()
+}
+
+/// Whether PostgreSQL has the operator for the two argument types.
+pub(crate) fn supported(op: &str, left: Kind, right: Kind) -> bool {
+    use Kind::*;
+    let same = left == right;
+    let boxy = || same && matches!(left, Box | Circle | Polygon | Point);
+    match op {
+        "+" => (left == Path && right == Path) || right == Point,
+        "-" | "*" | "/" => right == Point,
+        "~=" => same && matches!(left, Box | Circle | Point | Polygon),
+        "=" => same && matches!(left, Box | Circle | Line | Lseg | Path),
+        "<>" => same && matches!(left, Point | Box | Circle | Line | Lseg | Path),
+        "<" | ">" | "<=" | ">=" => same && matches!(left, Box | Circle | Lseg | Path),
+        "@>" => matches!(
+            (left, right),
+            (Box, Box | Point)
+                | (Circle, Circle | Point)
+                | (Path, Point)
+                | (Polygon, Polygon | Point)
+        ),
+        "<@" => matches!(
+            (left, right),
+            (Box, Box | Point)
+                | (Circle, Circle | Point)
+                | (Lseg, Box | Line)
+                | (Point, Box | Circle | Line | Lseg | Path | Polygon)
+                | (Polygon, Polygon)
+        ),
+        "&&" => boxy() && !matches!(left, Point),
+        "<<" | ">>" | "<<|" | "|>>" => {
+            (same && matches!(left, Box | Circle | Polygon)) || (same && left == Point)
+        }
+        "&<" | "&>" | "&<|" | "|&>" => boxy() && !matches!(left, Point),
+        "<^" | ">^" => same && matches!(left, Box | Point),
+        "?#" => matches!(
+            (left, right),
+            (Box, Box) | (Line, Box | Line) | (Lseg, Box | Line | Lseg) | (Path, Path)
+        ),
+        "?-|" | "?||" => same && matches!(left, Line | Lseg),
+        "?-" | "?|" => left == Point && right == Point,
+        "##" => matches!(
+            (left, right),
+            (Line, Lseg) | (Lseg, Box | Lseg) | (Point, Box | Line | Lseg)
+        ),
+        "#" => same && matches!(left, Box | Line | Lseg),
+        "<->" => matches!(
+            (left, right),
+            (Point, Point | Lseg | Box | Line | Circle | Polygon | Path)
+                | (Lseg, Point | Lseg | Box | Line)
+                | (Box, Point | Lseg | Box)
+                | (Line, Point | Lseg | Line)
+                | (Circle, Point | Circle | Polygon)
+                | (Polygon, Point | Circle | Polygon)
+                | (Path, Point | Path)
+        ),
+        _ => false,
+    }
+}
+
+/// Whether the two kinds take the operator as a *unary* operator (the
+/// geometric ones sqlparser parses that way).
+pub(crate) fn unary_supported(kind: Kind, op: &str) -> bool {
+    use Kind::*;
+    match op {
+        "@@" => matches!(kind, Box | Circle | Lseg | Polygon),
+        "@-@" => matches!(kind, Lseg | Path),
+        "#" => matches!(kind, Path | Polygon),
+        "?-" | "?|" => matches!(kind, Line | Lseg),
+        _ => false,
+    }
+}
+
+/// Whether PostgreSQL has the function for the argument types (the
+/// constructors and accessors, by their fixed signatures).
+pub(crate) fn function_supported(name: &str, kind: Kind, arg_kinds: &[Option<Kind>]) -> bool {
+    use Kind::*;
+    let first = arg_kinds.first().copied().flatten();
+    match name {
+        "POINT" => arg_kinds.len() == 2 || matches!(first, Some(Box | Circle | Lseg | Polygon)),
+        "LSEG" => arg_kinds.len() == 2 || first == Some(Box),
+        "BOX" => arg_kinds.len() == 2 || matches!(first, Some(Point | Polygon | Circle)),
+        "PATH" => first == Some(Polygon),
+        "POLYGON" => {
+            matches!(first, Some(Box | Path | Circle))
+                || (arg_kinds.len() == 2
+                    && arg_kinds.first().copied().flatten().is_none()
+                    && arg_kinds.get(1).copied().flatten() == Some(Circle))
+        }
+        "LINE" => arg_kinds.len() == 2,
+        "CIRCLE" => arg_kinds.len() == 2 || matches!(first, Some(Box | Polygon)),
+        "CENTER" => matches!(kind, Box | Circle),
+        "RADIUS" | "DIAMETER" => kind == Circle,
+        "HEIGHT" | "WIDTH" | "DIAGONAL" => kind == Box,
+        "AREA" => matches!(kind, Box | Circle | Path),
+        "NPOINTS" => matches!(kind, Path | Polygon),
+        "ISCLOSED" | "ISOPEN" | "PCLOSE" | "POPEN" => kind == Path,
+        "BOUND_BOX" => arg_kinds.len() == 2 && first == Some(Box),
+        _ => false,
+    }
+}
+
+/// The declared type of a geometric function's result, for `pg_typeof` and
+/// the wire.
+pub(crate) fn return_type(name: &str, kind: &str) -> Option<String> {
+    let kind = Kind::of(kind)?;
+    Some(
+        match name {
+            "CENTER" | "POINT" => "point",
+            "RADIUS" | "DIAMETER" | "HEIGHT" | "WIDTH" | "AREA" => "double precision",
+            "DIAGONAL" => "lseg",
+            "NPOINTS" => "integer",
+            "ISCLOSED" | "ISOPEN" => "boolean",
+            "PCLOSE" | "POPEN" => "path",
+            "BOUND_BOX" => "box",
+            // A constructor or conversion keeps its own type.
+            "LSEG" | "BOX" | "PATH" | "POLYGON" | "LINE" | "CIRCLE" => kind.name(),
+            _ => return None,
+        }
+        .to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -2144,125 +2252,4 @@ mod tests {
         let error = cast_between(Kind::Point, Kind::Lseg, "(1,2)").unwrap_err();
         assert!(crate::error_message(&error).contains("cannot cast type point to lseg"));
     }
-}
-
-/// Whether PostgreSQL has the operator for the two argument types.
-pub(crate) fn supported(op: &str, left: Kind, right: Kind) -> bool {
-    use Kind::*;
-    let same = left == right;
-    let boxy = || same && matches!(left, Box | Circle | Polygon | Point);
-    match op {
-        "+" => (left == Path && right == Path) || right == Point,
-        "-" | "*" | "/" => right == Point,
-        "~=" => same && matches!(left, Box | Circle | Point | Polygon),
-        "=" => same && matches!(left, Box | Circle | Line | Lseg | Path),
-        "<>" => same && matches!(left, Point | Box | Circle | Line | Lseg | Path),
-        "<" | ">" | "<=" | ">=" => same && matches!(left, Box | Circle | Lseg | Path),
-        "@>" => matches!(
-            (left, right),
-            (Box, Box | Point)
-                | (Circle, Circle | Point)
-                | (Path, Point)
-                | (Polygon, Polygon | Point)
-        ),
-        "<@" => matches!(
-            (left, right),
-            (Box, Box | Point)
-                | (Circle, Circle | Point)
-                | (Lseg, Box | Line)
-                | (Point, Box | Circle | Line | Lseg | Path | Polygon)
-                | (Polygon, Polygon)
-        ),
-        "&&" => boxy() && !matches!(left, Point),
-        "<<" | ">>" | "<<|" | "|>>" => {
-            (same && matches!(left, Box | Circle | Polygon)) || (same && left == Point)
-        }
-        "&<" | "&>" | "&<|" | "|&>" => boxy() && !matches!(left, Point),
-        "<^" | ">^" => same && matches!(left, Box | Point),
-        "?#" => matches!(
-            (left, right),
-            (Box, Box) | (Line, Box | Line) | (Lseg, Box | Line | Lseg) | (Path, Path)
-        ),
-        "?-|" | "?||" => same && matches!(left, Line | Lseg),
-        "?-" | "?|" => left == Point && right == Point,
-        "##" => matches!(
-            (left, right),
-            (Line, Lseg) | (Lseg, Box | Lseg) | (Point, Box | Line | Lseg)
-        ),
-        "#" => same && matches!(left, Box | Line | Lseg),
-        "<->" => matches!(
-            (left, right),
-            (Point, Point | Lseg | Box | Line | Circle | Polygon | Path)
-                | (Lseg, Point | Lseg | Box | Line)
-                | (Box, Point | Lseg | Box)
-                | (Line, Point | Lseg | Line)
-                | (Circle, Point | Circle | Polygon)
-                | (Polygon, Point | Circle | Polygon)
-                | (Path, Point | Path)
-        ),
-        _ => false,
-    }
-}
-
-/// Whether the two kinds take the operator as a *unary* operator (the
-/// geometric ones sqlparser parses that way).
-pub(crate) fn unary_supported(kind: Kind, op: &str) -> bool {
-    use Kind::*;
-    match op {
-        "@@" => matches!(kind, Box | Circle | Lseg | Polygon),
-        "@-@" => matches!(kind, Lseg | Path),
-        "#" => matches!(kind, Path | Polygon),
-        "?-" | "?|" => matches!(kind, Line | Lseg),
-        _ => false,
-    }
-}
-
-/// Whether PostgreSQL has the function for the argument types (the
-/// constructors and accessors, by their fixed signatures).
-pub(crate) fn function_supported(name: &str, kind: Kind, arg_kinds: &[Option<Kind>]) -> bool {
-    use Kind::*;
-    let first = arg_kinds.first().copied().flatten();
-    match name {
-        "POINT" => arg_kinds.len() == 2 || matches!(first, Some(Box | Circle | Lseg | Polygon)),
-        "LSEG" => arg_kinds.len() == 2 || first == Some(Box),
-        "BOX" => arg_kinds.len() == 2 || matches!(first, Some(Point | Polygon | Circle)),
-        "PATH" => first == Some(Polygon),
-        "POLYGON" => {
-            matches!(first, Some(Box | Path | Circle))
-                || (arg_kinds.len() == 2
-                    && arg_kinds.first().copied().flatten().is_none()
-                    && arg_kinds.get(1).copied().flatten() == Some(Circle))
-        }
-        "LINE" => arg_kinds.len() == 2,
-        "CIRCLE" => arg_kinds.len() == 2 || matches!(first, Some(Box | Polygon)),
-        "CENTER" => matches!(kind, Box | Circle),
-        "RADIUS" | "DIAMETER" => kind == Circle,
-        "HEIGHT" | "WIDTH" | "DIAGONAL" => kind == Box,
-        "AREA" => matches!(kind, Box | Circle | Path),
-        "NPOINTS" => matches!(kind, Path | Polygon),
-        "ISCLOSED" | "ISOPEN" | "PCLOSE" | "POPEN" => kind == Path,
-        "BOUND_BOX" => arg_kinds.len() == 2 && first == Some(Box),
-        _ => false,
-    }
-}
-
-/// The declared type of a geometric function's result, for `pg_typeof` and
-/// the wire.
-pub(crate) fn return_type(name: &str, kind: &str) -> Option<String> {
-    let kind = Kind::of(kind)?;
-    Some(
-        match name {
-            "CENTER" | "POINT" => "point",
-            "RADIUS" | "DIAMETER" | "HEIGHT" | "WIDTH" | "AREA" => "double precision",
-            "DIAGONAL" => "lseg",
-            "NPOINTS" => "integer",
-            "ISCLOSED" | "ISOPEN" => "boolean",
-            "PCLOSE" | "POPEN" => "path",
-            "BOUND_BOX" => "box",
-            // A constructor or conversion keeps its own type.
-            "POINT" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "LINE" | "CIRCLE" => kind.name(),
-            _ => return None,
-        }
-        .to_string(),
-    )
 }

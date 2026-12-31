@@ -85,8 +85,8 @@ impl PartitionKey {
         Ok(PartitionKey { strategy, columns })
     }
 
-    /// The canonical text, as PostgreSQL renders it.
-    pub(crate) fn render(&self) -> String {
+    #[cfg(test)]
+    fn render(&self) -> String {
         format!("{} ({})", self.strategy.name(), self.columns.join(", "))
     }
 }
@@ -348,7 +348,7 @@ pub(crate) fn contains(bound: &Bound, values: &[Value], types: &[String]) -> boo
         },
         Bound::Range { from, to } => {
             // NULL never falls in a range.
-            if values.is_empty() || values.iter().any(|v| *v == Value::Null) {
+            if values.is_empty() || values.contains(&Value::Null) {
                 return false;
             }
             // The row must be at least `from` and strictly below `to`, per
@@ -718,8 +718,8 @@ pub(crate) fn row_hash(values: &[Value], types: &[String]) -> Option<u64> {
 /// lexicographically, `MINVALUE` below and `MAXVALUE` above everything.
 fn tuple_less(values: &[Value], bound: &[BoundValue]) -> bool {
     use std::cmp::Ordering;
-    for at in 0..bound.len() {
-        match &bound[at] {
+    for (at, item) in bound.iter().enumerate() {
+        match item {
             // Below everything, and everything before this element agreed.
             BoundValue::Min => return false,
             // Above everything: whatever is left is below it.
@@ -742,7 +742,7 @@ fn tuple_less(values: &[Value], bound: &[BoundValue]) -> bool {
 /// Whether two siblings' bounds claim a common key. Ranges are
 /// half-open intervals, lists share an element (NULL matching NULL), and
 /// hash remainders collide when the congruences have a common solution.
-pub(crate) fn bounds_overlap(a: &Bound, b: &Bound, types: &[String]) -> bool {
+pub(crate) fn bounds_overlap(a: &Bound, b: &Bound, _types: &[String]) -> bool {
     match (a, b) {
         (
             Bound::Hash {

@@ -1555,7 +1555,7 @@ mod tests {
         );
         assert_eq!(Numeric::from_f64(1e20).to_string(), "100000000000000000000");
         assert_eq!(
-            Numeric::from_f64(123456789.123456789).to_string(),
+            Numeric::from_f64(123_456_789.123_456_79).to_string(),
             "123456789.123457"
         );
         assert_eq!(

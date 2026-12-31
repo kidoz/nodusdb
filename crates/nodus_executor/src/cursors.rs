@@ -157,6 +157,10 @@ impl Cursor {
 
 impl MemExecutor {
     /// `DECLARE`: runs the query and keeps its result under the name.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_declare_cursor(
         &self,
         ctx: &ExecutionContext,

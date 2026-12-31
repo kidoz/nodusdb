@@ -304,6 +304,10 @@ pub(crate) fn row_to_xml(
 
 /// `query_to_xml_internal` with no schema: the mapped rows of a query, with
 /// its columns as they were read.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the existing SQL execution interface"
+)]
 pub(crate) fn map_rows(
     columns: &[(String, String)],
     rows: &[Vec<Value>],

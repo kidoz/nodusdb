@@ -1,6 +1,5 @@
 //! OID, type, and descriptor helpers shared by the synthesized catalog views.
-use crate::{MemExecutor, Value, parse_object_name};
-use anyhow::Result;
+use crate::MemExecutor;
 use nodus_catalog::ColumnDescriptor;
 use nodus_temporal::UtcTimestamp;
 
@@ -263,37 +262,6 @@ impl MemExecutor {
         }
     }
 
-    pub(crate) fn pg_type_name(data_type: &str) -> String {
-        match Self::pg_type_oid(data_type) {
-            16 => "bool",
-            17 => "bytea",
-            18 => "char",
-            19 => "name",
-            20 => "int8",
-            21 => "int2",
-            23 => "int4",
-            25 => "text",
-            26 => "oid",
-            700 => "float4",
-            701 => "float8",
-            1042 => "bpchar",
-            1043 => "varchar",
-            1560 => "bit",
-            1562 => "varbit",
-            1082 => "date",
-            1083 => "time",
-            1114 => "timestamp",
-            1184 => "timestamptz",
-            1700 => "numeric",
-            2206 => "regtype",
-            2950 => "uuid",
-            3802 => "jsonb",
-            142 => "xml",
-            _ => "text",
-        }
-        .to_string()
-    }
-
     /// A declared type's modifier as `pg_attribute.atttypmod` stores it:
     /// `numeric(p,s)` packs precision and scale, `varchar(n)`/`char(n)` the
     /// length, each offset by 4; -1 without one.
@@ -455,7 +423,6 @@ impl MemExecutor {
                 | "pg_rewrite"
                 | "pg_policy"
                 | "pg_trigger"
-                | "pg_statistic_ext"
                 | "pg_publication"
                 | "pg_publication_namespace"
                 | "pg_publication_rel"

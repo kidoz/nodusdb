@@ -4,6 +4,9 @@
 //! expression has no column: its `column_id` is [`EXPRESSION_KEY`], and the
 //! index's `expressions` hold those parts' SQL in order.
 
+pub(crate) type RangeBounds = (Option<(Value, bool)>, Option<(Value, bool)>);
+type ColumnRange = (String, Option<(Value, bool)>, Option<(Value, bool)>);
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -439,7 +442,7 @@ pub(crate) fn key_component(value: &Value, data_type: &str) -> Option<String> {
 pub(crate) fn range_bounds(
     filter: &crate::plan_types::FilterExpr,
     column: &str,
-) -> Option<(Option<(Value, bool)>, Option<(Value, bool)>)> {
+) -> Option<RangeBounds> {
     use crate::plan_types::FilterExpr;
     /// Tightens the bounds with one predicate, when it bounds the column.
     fn tighten(
@@ -504,7 +507,7 @@ pub(crate) struct IndexConds {
     pub(crate) equalities: Vec<(String, crate::plan_types::Operand)>,
     /// The first key column after them that a range bounds: its column
     /// name and the bounds.
-    pub(crate) range: Option<(String, Option<(Value, bool)>, Option<(Value, bool)>)>,
+    pub(crate) range: Option<ColumnRange>,
     /// The columns the conditions read, in key order.
     pub(crate) columns: Vec<String>,
 }

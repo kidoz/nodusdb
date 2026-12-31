@@ -1515,7 +1515,7 @@ impl KvEngine for FailCommitKv {
         &self,
         txn_id: TxnId,
         key: Bytes,
-        replacement: IntentReplacement,
+        replacement: nodus_storage_api::IntentReplacement,
     ) -> nodus_storage_api::KvResult<()> {
         self.inner.replace_intent(txn_id, key, replacement)
     }

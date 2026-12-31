@@ -65,18 +65,6 @@ impl Kind {
             Kind::Money => 791,
         }
     }
-
-    pub(crate) fn of_oid(oid: i64) -> Option<Kind> {
-        [
-            Kind::Inet,
-            Kind::Cidr,
-            Kind::MacAddr,
-            Kind::MacAddr8,
-            Kind::Money,
-        ]
-        .into_iter()
-        .find(|k| k.oid() == oid)
-    }
 }
 
 /// Every network-family type, for the catalogs.
@@ -398,8 +386,9 @@ pub(crate) fn inet_function(
             Value::Text(text)
         }),
         "FAMILY" => addr().map(|a| Value::Int(if a.v6 { 6 } else { 4 })),
-        "SET_MASKLEN" => match second.and_then(|s| s.trim().parse::<u32>().ok()) {
-            Some(masklen) => addr().and_then(|a| {
+        "SET_MASKLEN" => {
+            let masklen = second.and_then(|s| s.trim().parse::<u32>().ok())?;
+            addr().and_then(|a| {
                 if masklen > a.width() {
                     return Err(invalid(Kind::Inet, &a.text()));
                 }
@@ -411,18 +400,17 @@ pub(crate) fn inet_function(
                     a.bits
                 };
                 Ok(Value::Text(a.with_bits(bits).text()))
-            }),
-            None => return None,
-        },
+            })
+        }
         "INET_SAME_FAMILY" => {
-            let Some(b) = second else { return None };
+            let b = second?;
             match (addr(), parse_addr(b)) {
                 (Ok(a), Ok(b)) => Ok(Value::Bool(a.v6 == b.v6)),
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
         "INET_MERGE" => {
-            let Some(b) = second else { return None };
+            let b = second?;
             let b = parse_addr(b);
             addr().and_then(|a| {
                 let b = b?;
@@ -463,7 +451,7 @@ fn abbrev(addr: &Addr) -> String {
         (addr.bits >> 8) as u8,
         addr.bits as u8,
     ];
-    let significant = ((addr.masklen as usize) + 7) / 8;
+    let significant = (addr.masklen as usize).div_ceil(8);
     let kept: Vec<String> = octets[..significant.max(1)]
         .iter()
         .map(|o| o.to_string())
@@ -833,6 +821,33 @@ pub(crate) fn money_operator(
     Ok(result)
 }
 
+/// A cast between two of the network-family types (`inet` to `cidr` zeroes
+/// the host bits; a 6-byte `macaddr` becomes its modified EUI-64 form).
+pub(crate) fn cast_between(from: Kind, to: Kind, text: &str) -> Result<Value, String> {
+    match (from, to) {
+        (Kind::Inet, Kind::Cidr) => {
+            let addr = parse_addr(text)?;
+            Ok(Value::Text(addr.with_bits(addr.bits & addr.mask()).text()))
+        }
+        (Kind::Cidr, Kind::Inet) => Ok(Value::Text(parse_addr(text)?.text())),
+        (Kind::MacAddr, Kind::MacAddr8) => {
+            let bytes = parse_mac(text)?;
+            let mut out = vec![bytes[0], bytes[1], bytes[2], 0xff, 0xfe];
+            out.extend_from_slice(&bytes[3..]);
+            Ok(Value::Text(mac_text(&out)))
+        }
+        (Kind::MacAddr8, Kind::MacAddr) => mac8_to_mac(text),
+        (Kind::Money, Kind::Money) => Ok(Value::Text(money_text(parse_money(text)?))),
+        _ => Err(crate::error_fields::DbError::new(format!(
+            "cannot cast type {} to {}",
+            from.name(),
+            to.name()
+        ))
+        .code("42846")
+        .into_text()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,32 +1111,5 @@ mod tests {
             cash_words(99_999_999_999_999),
             "Nine hundred ninety nine billion nine hundred ninety nine million nine hundred ninety nine thousand nine hundred ninety nine dollars and ninety nine cents"
         );
-    }
-}
-
-/// A cast between two of the network-family types (`inet` to `cidr` zeroes
-/// the host bits; a 6-byte `macaddr` becomes its modified EUI-64 form).
-pub(crate) fn cast_between(from: Kind, to: Kind, text: &str) -> Result<Value, String> {
-    match (from, to) {
-        (Kind::Inet, Kind::Cidr) => {
-            let addr = parse_addr(text)?;
-            Ok(Value::Text(addr.with_bits(addr.bits & addr.mask()).text()))
-        }
-        (Kind::Cidr, Kind::Inet) => Ok(Value::Text(parse_addr(text)?.text())),
-        (Kind::MacAddr, Kind::MacAddr8) => {
-            let bytes = parse_mac(text)?;
-            let mut out = vec![bytes[0], bytes[1], bytes[2], 0xff, 0xfe];
-            out.extend_from_slice(&bytes[3..]);
-            Ok(Value::Text(mac_text(&out)))
-        }
-        (Kind::MacAddr8, Kind::MacAddr) => mac8_to_mac(text),
-        (Kind::Money, Kind::Money) => Ok(Value::Text(money_text(parse_money(text)?))),
-        _ => Err(crate::error_fields::DbError::new(format!(
-            "cannot cast type {} to {}",
-            from.name(),
-            to.name()
-        ))
-        .code("42846")
-        .into_text()),
     }
 }

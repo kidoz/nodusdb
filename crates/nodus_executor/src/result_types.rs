@@ -222,7 +222,7 @@ fn scalar_type(expr: &ScalarExpr, column: &impl Fn(&str) -> Option<String>) -> O
             };
             let symbol = literal(0)?;
             let kind = literal(3)?;
-            return Some(
+            Some(
                 if kind == "tsvector" {
                     "TSVECTOR"
                 } else {
@@ -232,14 +232,14 @@ fn scalar_type(expr: &ScalarExpr, column: &impl Fn(&str) -> Option<String>) -> O
                     }
                 }
                 .to_string(),
-            );
+            )
         }
         ScalarExpr::Function { name, args } if name == GEO_OP => {
             let op = args.first().and_then(|arg| match arg {
                 ScalarExpr::Literal(Value::Text(op)) => Some(op.as_str()),
                 _ => None,
             })?;
-            return Some(
+            Some(
                 match op {
                     "<->" | "@-@" => "DOUBLE PRECISION",
                     "@@" => "POINT",
@@ -257,28 +257,28 @@ fn scalar_type(expr: &ScalarExpr, column: &impl Fn(&str) -> Option<String>) -> O
                     _ => "BOOLEAN",
                 }
                 .to_string(),
-            );
+            )
         }
         ScalarExpr::Function { name, args } if name == GEO_CAST => {
-            return args.get(1).and_then(|arg| match arg {
+            args.get(1).and_then(|arg| match arg {
                 ScalarExpr::Literal(Value::Text(kind)) => Some(kind.clone()),
                 _ => None,
-            });
+            })
         }
         ScalarExpr::Function { name, args } if name == GEO_FN => {
             let literal = |i: usize| match args.get(i) {
                 Some(ScalarExpr::Literal(Value::Text(text))) => Some(text.as_str()),
                 _ => None,
             };
-            return crate::geometric::return_type(&literal(0)?.to_ascii_uppercase(), literal(1)?)
-                .or_else(|| Some(literal(1)?.to_string()));
+            crate::geometric::return_type(&literal(0)?.to_ascii_uppercase(), literal(1)?)
+                .or_else(|| Some(literal(1)?.to_string()))
         }
         ScalarExpr::Function { name, args } if name == GEO_UNARY => {
             let op = args.first().and_then(|arg| match arg {
                 ScalarExpr::Literal(Value::Text(op)) => Some(op.as_str()),
                 _ => None,
             })?;
-            return Some(
+            Some(
                 match op {
                     "@-@" => "DOUBLE PRECISION",
                     "@@" => "POINT",
@@ -286,24 +286,24 @@ fn scalar_type(expr: &ScalarExpr, column: &impl Fn(&str) -> Option<String>) -> O
                     _ => "BOOLEAN",
                 }
                 .to_string(),
-            );
+            )
         }
         // `greatest`/`least` of a range family keep its type.
         ScalarExpr::Function { name, args } if name == RANGE_GREATEST => {
-            return args.get(1).and_then(|arg| match arg {
+            args.get(1).and_then(|arg| match arg {
                 ScalarExpr::Literal(Value::Text(kind)) => Some(kind.clone()),
                 _ => None,
-            });
+            })
         }
         // The multirange constructors carry their subtype's name as a
         // literal.
         ScalarExpr::Function { name, args } if name == MULTIRANGE_BUILD => {
-            return args.first().and_then(|arg| match arg {
+            args.first().and_then(|arg| match arg {
                 ScalarExpr::Literal(Value::Text(kind)) => crate::ranges::Kind::of(kind)
                     .or_else(|| crate::multiranges::kind_of(kind))
                     .map(|kind| kind.multirange_name().to_string()),
                 _ => None,
-            });
+            })
         }
         ScalarExpr::Function { name, args } => crate::functions::return_type(
             name,
@@ -722,7 +722,7 @@ pub(crate) fn check_integer_ranges(
                 };
             }
             let result_kind = crate::geometric::Kind::of(name)
-                .or_else(|| args.iter().find_map(|arg| geo_kind(arg)));
+                .or_else(|| args.iter().find_map(&geo_kind));
             let Some(result_kind) = result_kind else {
                 return checked.clone();
             };
@@ -874,7 +874,7 @@ pub(crate) fn check_integer_ranges(
         // compares bounds rather than text.
         ScalarExpr::Function { name, args }
             if matches!(name.as_str(), "GREATEST" | "LEAST")
-                && let Some(side) = args.iter().find_map(|a| range_side(a)) =>
+                && let Some(side) = args.iter().find_map(&range_side) =>
         {
             let mut with_kind = vec![
                 ScalarExpr::Literal(Value::Text(name.to_ascii_lowercase())),
@@ -1256,7 +1256,7 @@ pub(crate) fn check_integer_ranges(
             let ok = (!with_config || is_config(&args[0]))
                 && is_text(&args[document])
                 && is_query(&args[query])
-                && options.is_none_or(|e| is_text(e));
+                && options.is_none_or(is_text);
             if !ok {
                 let types: Vec<String> = args
                     .iter()
@@ -1310,7 +1310,7 @@ pub(crate) fn check_integer_ranges(
                 "TS_LEXIZE" => {
                     args.len() == 2 && is_dictionary(&args[0]) && is_text(&args[1])
                 }
-                "TS_REWRITE" => args.len() == 3 && args.iter().all(|e| is_query(e)),
+                "TS_REWRITE" => args.len() == 3 && args.iter().all(is_query),
                 _ => args.is_empty(),
             };
             if !ok {
@@ -1347,8 +1347,8 @@ pub(crate) fn check_integer_ranges(
             let ok = matches!(args.len(), 2..=4)
                 && is_jsonb(&args[0])
                 && is_path(&args[1])
-                && args.get(2).is_none_or(|e| is_jsonb(e))
-                && args.get(3).is_none_or(|e| is_silent(e));
+                && args.get(2).is_none_or(is_jsonb)
+                && args.get(3).is_none_or(is_silent);
             if !ok {
                 let types: Vec<String> = args
                     .iter()
@@ -1473,7 +1473,7 @@ pub(crate) fn check_integer_ranges(
                                 && crate::value::is_bytea_type(&t))
                     })
             };
-            if let Some(doc) = args.get(0)
+            if let Some(doc) = args.first()
                 && !json_like(doc)
                 && !declared(doc).is_some_and(|t| {
                     t.eq_ignore_ascii_case("json") || crate::value::is_jsonb_type(&t)
@@ -1696,7 +1696,7 @@ pub(crate) fn check_integer_ranges(
                             || scalar_type(e, column).is_some_and(|t| {
                                 crate::value::array_element_type(&t)
                                     .is_some_and(|element| {
-                                        crate::value::array_element_type(&element).is_some()
+                                        crate::value::array_element_type(element).is_some()
                                             || element.eq_ignore_ascii_case("text")
                                     })
                             })
@@ -2049,7 +2049,7 @@ pub(crate) fn check_integer_ranges(
         } if extra_args.is_empty()
             && let Some((kind, multirange)) = arg_expr
                 .as_deref()
-                .and_then(|e| range_side(e))
+                .and_then(range_side)
                 .or_else(|| range_side(&ScalarExpr::Column(arg.clone()))) =>
         {
             return ScalarExpr::Aggregate {
@@ -2108,13 +2108,13 @@ pub(crate) fn check_integer_ranges(
                 | AggregateOp::SqlJsonObjectAgg
         ) && arg_expr
             .as_deref()
-            .and_then(|e| geo_kind(e))
+            .and_then(geo_kind)
             .or_else(|| geo_kind(&ScalarExpr::Column(arg.clone())))
             .is_some() =>
         {
             let kind = arg_expr
                 .as_deref()
-                .and_then(|e| geo_kind(e))
+                .and_then(geo_kind)
                 .or_else(|| geo_kind(&ScalarExpr::Column(arg.clone())))
                 .expect("checked by the guard");
             return bad_function(&op.sql_name().to_ascii_lowercase(), kind.name());
@@ -2123,7 +2123,7 @@ pub(crate) fn check_integer_ranges(
         // type has.
         ScalarExpr::Function { name, args }
             if matches!(name.as_str(), "GREATEST" | "LEAST")
-                && let Some(kind) = args.iter().find_map(|arg| geo_kind(arg)) =>
+                && let Some(kind) = args.iter().find_map(&geo_kind) =>
         {
             return ScalarExpr::Function {
                 name: BAD_COMPARISON.to_string(),
@@ -2256,13 +2256,13 @@ pub(crate) fn check_integer_ranges(
                 | AggregateOp::SqlJsonObjectAgg
         ) && arg_expr
             .as_deref()
-            .and_then(|e| range_side(e))
+            .and_then(range_side)
             .or_else(|| range_side(&ScalarExpr::Column(arg.clone())))
             .is_some() =>
         {
             let side = arg_expr
                 .as_deref()
-                .and_then(|e| range_side(e))
+                .and_then(range_side)
                 .or_else(|| range_side(&ScalarExpr::Column(arg.clone())))
                 .expect("checked by the guard");
             return bad_function(&op.sql_name().to_ascii_lowercase(), &side_name(side));
@@ -2647,7 +2647,7 @@ pub(crate) fn check_integer_ranges(
                 let both_multiranges = range_side(left).is_some_and(|(_, m)| m)
                     && (range_side(right).is_some_and(|(_, m)| m) || untyped(right))
                     || untyped(left) && range_side(right).is_some_and(|(_, m)| m);
-                let set_operation = matches!(
+                let _set_operation = matches!(
                     op,
                     ScalarBinaryOp::Add | ScalarBinaryOp::Sub | ScalarBinaryOp::Mul
                 );
@@ -2682,7 +2682,7 @@ pub(crate) fn check_integer_ranges(
                 "HOST" | "NETMASK" | "HOSTMASK" | "BROADCAST" | "NETWORK" | "MASKLEN"
                     | "SET_MASKLEN" | "ABBREV" | "FAMILY" | "INET_SAME_FAMILY" | "INET_MERGE"
                     | "MACADDR8_SET7BIT"
-            ) && let Some(kind) = args.first().and_then(|a| net_kind(a))
+            ) && let Some(kind) = args.first().and_then(net_kind)
                 && args.last().is_none_or(|a| !matches!(a, ScalarExpr::Literal(Value::Text(t)) if crate::net::Kind::of(t).is_some())) =>
         {
             let mut args = args.clone();
@@ -3852,7 +3852,6 @@ pub(crate) fn check_filter_integer_ranges(
             C::Ge => ">=",
             C::Contains => "@>",
             C::ContainedBy => "<@",
-            _ => return None,
         })
     };
     let range_predicate = |left: &ScalarExpr, op: &crate::CompareOp, right: &ScalarExpr| {
@@ -3936,7 +3935,7 @@ pub(crate) fn check_filter_integer_ranges(
         F::Not(a) => F::Not(recur(a)),
         F::ExprCmp { left, op, right } => F::ExprCmp {
             left: check(left),
-            op: op.clone(),
+            op: *op,
             right: check(right),
         },
         F::Scalar(e) => F::Scalar(check(e)),

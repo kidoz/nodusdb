@@ -4,10 +4,14 @@
 //! which both the standalone path (materialized like a CTE) and the lateral
 //! join path (evaluated per driving row) call.
 
+type XmlMappingRows = (Vec<(String, String)>, Vec<Vec<Value>>, String, String);
+
 use crate::plan_types::{JsonTableColumn, JsonTableColumnKind, JsonTableSpec};
 use crate::sqljson::{JsonTablePlan, JsonTablePlanColumn};
 use crate::{MemExecutor, QueryOutput, Row, TableFnSpec, Value};
 use anyhow::Result;
+
+type TableFunctionRows = (Vec<String>, Vec<String>, Vec<Vec<Value>>);
 
 impl MemExecutor {
     /// Evaluates a table function against a (possibly lateral) driving `row`,
@@ -20,7 +24,7 @@ impl MemExecutor {
         spec: &TableFnSpec,
         row: &[Value],
         col_names: &[String],
-    ) -> Result<(Vec<String>, Vec<String>, Vec<Vec<Value>>)> {
+    ) -> Result<TableFunctionRows> {
         if !spec.rows_from.is_empty() {
             return self.eval_rows_from(ctx, spec, row, col_names);
         }
@@ -320,7 +324,7 @@ impl MemExecutor {
         spec: &TableFnSpec,
         row: &[Value],
         col_names: &[String],
-    ) -> Result<(Vec<String>, Vec<String>, Vec<Vec<Value>>)> {
+    ) -> Result<TableFunctionRows> {
         let mut names = Vec::new();
         let mut outputs = Vec::new();
         for member in &spec.rows_from {
@@ -716,7 +720,7 @@ impl MemExecutor {
         table: &JsonTableSpec,
         row: &[Value],
         col_names: &[String],
-    ) -> Result<(Vec<String>, Vec<String>, Vec<Vec<Value>>)> {
+    ) -> Result<TableFunctionRows> {
         if let Some(refuse) = &table.refuse {
             anyhow::bail!(refuse.clone());
         }
@@ -743,11 +747,11 @@ impl MemExecutor {
             .enumerate()
             .map(|(i, name)| spec.column_aliases.get(i).cloned().unwrap_or(name))
             .collect();
-        let doc = spec.arg_exprs.first().map_or(Value::Null, |e| eval(e));
+        let doc = spec.arg_exprs.first().map_or(Value::Null, eval);
         if matches!(doc, Value::Null) {
             return Ok((names, types, Vec::new()));
         }
-        let vars = spec.arg_exprs.get(1).map_or(Value::Null, |e| eval(e));
+        let vars = spec.arg_exprs.get(1).map_or(Value::Null, eval);
         let vars = (!matches!(vars, Value::Null)).then_some(vars);
         let rows = crate::sqljson::json_table_rows(&doc, vars.as_ref(), &plan)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -767,7 +771,7 @@ impl MemExecutor {
         table: &crate::plan_types::XmlTableSpec,
         row: &[Value],
         col_names: &[String],
-    ) -> Result<(Vec<String>, Vec<String>, Vec<Vec<Value>>)> {
+    ) -> Result<TableFunctionRows> {
         use crate::plan_types::XmlTableColumnKind;
         if let Some(refuse) = &table.refuse {
             anyhow::bail!(refuse.clone());
@@ -803,7 +807,7 @@ impl MemExecutor {
                 XmlTableColumnKind::Value { column_type, .. } => column_type.clone(),
             })
             .collect();
-        let doc = spec.arg_exprs.first().map_or(Value::Null, |e| eval(e));
+        let doc = spec.arg_exprs.first().map_or(Value::Null, eval);
         if matches!(doc, Value::Null) {
             return Ok((names, types, Vec::new()));
         }
@@ -947,7 +951,7 @@ impl MemExecutor {
         mapping: &crate::plan_types::XmlMappingSpec,
         row: &[Value],
         col_names: &[String],
-    ) -> Result<(Vec<String>, Vec<String>, Vec<Vec<Value>>)> {
+    ) -> Result<TableFunctionRows> {
         use crate::plan_types::{XmlMappingForm, XmlMappingKind};
         let eval = |e: &crate::ScalarExpr| crate::eval_scalar_expr(e, row, col_names);
         let nulls = matches!(eval(&mapping.nulls), Value::Bool(true));
@@ -1073,7 +1077,7 @@ impl MemExecutor {
         &self,
         ctx: &crate::ExecutionContext,
         value: &Value,
-    ) -> Result<(Vec<(String, String)>, Vec<Vec<Value>>, String, String)> {
+    ) -> Result<XmlMappingRows> {
         let catalog = self.catalog_reader.as_ref();
         // The argument is a relation: its name, or the OID a `regclass`
         // value carries.
@@ -1178,7 +1182,7 @@ impl MemExecutor {
         object: &crate::plan_types::LargeObjectSpec,
         row: &[Value],
         col_names: &[String],
-    ) -> Result<(Vec<String>, Vec<String>, Vec<Vec<Value>>)> {
+    ) -> Result<TableFunctionRows> {
         use crate::largeobjects::INV_WRITE;
         let session = ctx.session_id.as_str();
         // An argument can itself be a call (the planner lowers every one to a

@@ -6,6 +6,8 @@
 //! except those PostgreSQL defines otherwise (see [`NON_STRICT`]). Domain and
 //! input errors fail the statement through [`crate::eval_error`].
 
+type JsonPathArguments = (serde_json::Value, String, Option<serde_json::Value>, bool);
+
 use crate::eval_error::raise;
 use crate::numeric::Numeric;
 use crate::session_env;
@@ -1334,15 +1336,6 @@ mod degrees {
     }
 }
 
-/// A float result, or an error for a non-finite result of finite input.
-fn float(x: f64) -> Value {
-    if x.is_nan() {
-        raise("input is out of range")
-    } else {
-        Value::Float(x)
-    }
-}
-
 /// Keeps integer results integral when every numeric input was an integer.
 fn numeric_like(args: &[Value], x: f64) -> Value {
     if args.iter().all(|a| matches!(a, Value::Int(_))) && x.fract() == 0.0 && x.abs() < 9.2e18 {
@@ -1900,7 +1893,7 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
             other => other.clone(),
         },
         name if crate::result_types::bitwise_arity(name).is_some() => {
-            bitwise(name, args).map_or_else(raise, |v| v)
+            bitwise(name, args).unwrap_or_else(raise)
         }
         "ABS" if arity(1) => match arg(0) {
             Value::Int(i) => i
@@ -3300,7 +3293,7 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
                 Value::Text("{}".to_string())
             } else if args[1..].iter().all(|v| *v == Value::Null) {
                 Value::Null
-            } else if args[1..].iter().any(|v| *v == Value::Null) {
+            } else if args[1..].contains(&Value::Null) {
                 raise(
                     crate::error_fields::DbError::new(
                         "multirange values cannot contain null members",
@@ -3336,7 +3329,7 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
         // The range constructors: `int4range(lower, upper [, flags])`, and
         // the copy constructor `int4range(range)`.
         "INT4RANGE" | "INT8RANGE" | "NUMRANGE" | "DATERANGE" | "TSRANGE" | "TSTZRANGE"
-            if matches!(args.len(), 1 | 2 | 3) =>
+            if matches!(args.len(), 1..=3) =>
         {
             let kind = crate::ranges::Kind::of(name).expect("matched by name");
             if let [value] = args {
@@ -4084,7 +4077,7 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
         // Text-search markers and functions. Their arguments are strict
         // (a NULL anywhere gives NULL).
         "__TSLEN__" if arity(1) => textsearch_function("length", args),
-        "__TSCMP__" | "__TS__" if arity(4) => textsearch_marker(&name, args),
+        "__TSCMP__" | "__TS__" if arity(4) => textsearch_marker(name, args),
         "__TSNOT__" if arity(1) => textsearch_function("not", args),
         "STRIP" | "SETWEIGHT" | "NUMNODE" | "TSVECTOR_TO_ARRAY" | "ARRAY_TO_TSVECTOR"
         | "TSQUERY_PHRASE" | "TS_DELETE" =>
@@ -4107,7 +4100,7 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
                 default_ts_config()
             };
             let text = text(args.last().expect("arg"));
-            match &*name {
+            match name {
                 "TO_TSQUERY" => crate::textsearch::to_tsquery(config, &text),
                 "PLAINTO_TSQUERY" => crate::textsearch::plainto_tsquery(config, &text),
                 "PHRASETO_TSQUERY" => crate::textsearch::phraseto_tsquery(config, &text),
@@ -4123,7 +4116,7 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
             Value::Text(document) => {
                 let as_json = text(args.get(1).expect("the kind")) == "json";
                 match crate::json_text::parse(document) {
-                    Ok(value) if as_json => Value::Json(document.clone()),
+                    Ok(_value) if as_json => Value::Json(document.clone()),
                     Ok(value) => Value::Jsonb(value),
                     Err(error) => raise(error),
                 }
@@ -4214,7 +4207,7 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
                 Err(error) => return Some(raise(error)),
             };
             let document = &args[args.len() - 2];
-            let vector = match (&*name, document) {
+            let vector = match (name, document) {
                 ("JSONB_TO_TSVECTOR", Value::Jsonb(document)) => {
                     crate::ts_dict::jsonb_to_tsvector(config, document, flags)
                 }
@@ -4237,7 +4230,7 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
         | "JSONB_PATH_QUERY_FIRST_TZ"
             if (2..=4).contains(&args.len()) =>
         {
-            jsonpath_function(&name, &args)
+            jsonpath_function(name, args)
         }
         "JSONB_SET" if arity(3) || arity(4) => {
             let mut json = json_arg(arg(0))?;
@@ -5458,7 +5451,7 @@ fn textsearch_function(name: &str, args: &[Value]) -> Value {
         "ts_delete" => match (vector(0), args.get(1)) {
             (Some(vector), Some(Value::Text(word))) => {
                 Value::Text(crate::textsearch::print_tsvector(
-                    &crate::textsearch::vector_delete(&vector, &[word.clone()]),
+                    &crate::textsearch::vector_delete(&vector, std::slice::from_ref(word)),
                 ))
             }
             (Some(vector), Some(Value::Array(items))) => {
@@ -5575,8 +5568,7 @@ fn jsonpath_function(name: &str, args: &[Value]) -> Value {
 /// argument (the strict functions take it as NULL / no rows).
 pub(crate) fn jsonpath_arguments(
     args: &[Value],
-) -> std::result::Result<Option<(serde_json::Value, String, Option<serde_json::Value>, bool)>, String>
-{
+) -> std::result::Result<Option<JsonPathArguments>, String> {
     if args.iter().take(4).any(|a| matches!(a, Value::Null)) {
         return Ok(None);
     }
@@ -6036,8 +6028,6 @@ fn uuid_v7(ms: i64) -> uuid::Uuid {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     uuid::Uuid::from_bytes(bytes)
 }
-
-/// A uniformly distributed value in `[0, 1)`.
 
 #[cfg(test)]
 mod tests {

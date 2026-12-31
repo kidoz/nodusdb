@@ -5,9 +5,7 @@
 use crate::aggregates::*;
 use crate::*;
 use anyhow::Result;
-use bytes::Bytes;
 use nodus_catalog::{ColumnDescriptor, DescriptorState};
-use nodus_storage_api::{KeyRange, KvEngine};
 use nodus_temporal::UtcTimestamp;
 
 /// The keys a hash join hashes: each side's key over its own row (a bare
@@ -166,10 +164,7 @@ impl MemExecutor {
                     check_runtime_limits(true)?;
                 }
                 let vals = r.values;
-                if all {
-                    new_rows.push(vals);
-                } else if !result.iter().any(|x| x == &vals) && !new_rows.iter().any(|x| x == &vals)
-                {
+                if all || (!result.contains(&vals) && !new_rows.contains(&vals)) {
                     new_rows.push(vals);
                 }
             }
@@ -343,7 +338,7 @@ impl MemExecutor {
     pub(crate) fn leading_range(
         filter: &FilterExpr,
         tbl: &nodus_catalog::TableDescriptor,
-    ) -> Option<(String, (Option<(Value, bool)>, Option<(Value, bool)>))> {
+    ) -> Option<(String, crate::index_keys::RangeBounds)> {
         for idx in &tbl.indexes {
             let Some(key) = idx.key_columns.first() else {
                 continue;
@@ -404,6 +399,10 @@ impl MemExecutor {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_select(
         &self,
         ctx: &ExecutionContext,
@@ -496,7 +495,7 @@ impl MemExecutor {
         let mut hidden: Vec<usize> = Vec::new();
         // The relation this statement scans, for `EXPLAIN ANALYZE`'s counts.
         let mut scanned_table: Option<nodus_catalog::TableId> = None;
-        let (tbl_cols, mut col_names, mut stored_rows) = if let Some(cte_out) =
+        let (tbl_cols, mut col_names, stored_rows) = if let Some(cte_out) =
             crate::cte_scope::lookup(&table_name)
         {
             if sample.is_some() {
@@ -2037,7 +2036,7 @@ impl MemExecutor {
                                 // materialized path's rows do.
                                 let tableoid = parse_object_name(&join.table_name)
                                     .map(|(db, sch, name)| {
-                                        Value::Int(Self::table_oid(&db, &sch, &name))
+                                        Value::Int(Self::table_oid(db, sch, name))
                                     })
                                     .unwrap_or(Value::Null);
                                 looked_up = self
@@ -2760,7 +2759,7 @@ impl MemExecutor {
                 .any(|w| w.children().into_iter().any(scalar_has_aggregate));
 
         let mut out_rows = Vec::new();
-        let mut out_cols = Vec::new();
+        let out_cols: Vec<String>;
         // Each output row's source row (for a group, its first row), so ORDER
         // BY can sort by a column that isn't in the projection (e.g. `SELECT
         // count(*) .. GROUP BY b ORDER BY b DESC`).
@@ -2894,7 +2893,7 @@ impl MemExecutor {
                                     group_rows
                                         .first()
                                         .and_then(|r| idx.and_then(|i| r.get(i)))
-                                        .map(|v| v.clone())
+                                        .cloned()
                                         .unwrap_or(crate::Value::Null),
                                 );
                             }
@@ -2948,7 +2947,9 @@ impl MemExecutor {
                 projection
                     .iter()
                     .map(|p| match p {
-                        ProjectionItem::Column(c) => c.split('.').last().unwrap_or(c).to_string(),
+                        ProjectionItem::Column(c) => {
+                            c.split('.').next_back().unwrap_or(c).to_string()
+                        }
                         ProjectionItem::AliasedColumn(_, a) => a.clone(),
                         ProjectionItem::Literal(_) => "?column?".to_string(),
                         ProjectionItem::AliasedLiteral(_, a) => a.clone(),
@@ -2971,7 +2972,7 @@ impl MemExecutor {
                         } => alias.clone().unwrap_or_else(|| {
                             else_column
                                 .split('.')
-                                .last()
+                                .next_back()
                                 .unwrap_or(else_column)
                                 .to_string()
                         }),
@@ -2990,14 +2991,14 @@ impl MemExecutor {
             out_cols = if projection.is_empty() {
                 col_names
                     .iter()
-                    .map(|c| c.split('.').last().unwrap_or(c).to_string())
+                    .map(|c| c.split('.').next_back().unwrap_or(c).to_string())
                     .collect()
             } else {
                 projection
                     .iter()
                     .filter_map(|p| match p {
                         ProjectionItem::Column(c) => {
-                            Some(c.split('.').last().unwrap_or(c).to_string())
+                            Some(c.split('.').next_back().unwrap_or(c).to_string())
                         }
                         ProjectionItem::AliasedColumn(_, a) => Some(a.clone()),
                         ProjectionItem::Literal(_) => Some("?column?".to_string()),
@@ -3023,7 +3024,7 @@ impl MemExecutor {
                         } => Some(alias.clone().unwrap_or_else(|| {
                             else_column
                                 .split('.')
-                                .last()
+                                .next_back()
                                 .unwrap_or(else_column)
                                 .to_string()
                         })),
@@ -3061,7 +3062,7 @@ impl MemExecutor {
                         args,
                         partition_by,
                         order_by: w_order_by,
-                        alias,
+                        alias: _,
                         frame,
                         filter,
                     } => {
@@ -3186,7 +3187,7 @@ impl MemExecutor {
                         } else if func_name == "LAG" || func_name == "LEAD" {
                             // Group the partition-then-order-sorted rows by partition.
                             let groups =
-                                partition_groups(&row_indices, &partition_key_of, &stored_rows);
+                                partition_groups(&row_indices, partition_key_of, &stored_rows);
                             let arg_idx = args
                                 .first()
                                 .and_then(|c| crate::filter_eval::col_pos(&col_names, c));
@@ -3214,7 +3215,7 @@ impl MemExecutor {
                             // as evenly as possible; the first `len % n` buckets
                             // get one extra row (standard NTILE semantics).
                             let groups =
-                                partition_groups(&row_indices, &partition_key_of, &stored_rows);
+                                partition_groups(&row_indices, partition_key_of, &stored_rows);
                             let n: usize = args
                                 .first()
                                 .and_then(|s| s.parse().ok())
@@ -3241,7 +3242,7 @@ impl MemExecutor {
                             // no explicit frame).
                             let last = func_name == "LAST_VALUE";
                             let groups =
-                                partition_groups(&row_indices, &partition_key_of, &stored_rows);
+                                partition_groups(&row_indices, partition_key_of, &stored_rows);
                             let arg_idx = args
                                 .first()
                                 .and_then(|c| crate::filter_eval::col_pos(&col_names, c));
@@ -3276,7 +3277,7 @@ impl MemExecutor {
                             }
                         } else if crate::planner::aggregate_op(func_name).is_some() {
                             let groups =
-                                partition_groups(&row_indices, &partition_key_of, &stored_rows);
+                                partition_groups(&row_indices, partition_key_of, &stored_rows);
                             let arg = args.first().cloned().unwrap_or_else(|| "*".to_string());
                             // FILTER leaves out the frame's other rows.
                             let kept = |rows: &[Vec<Value>]| -> Vec<Vec<Value>> {
@@ -3340,7 +3341,7 @@ impl MemExecutor {
                     ProjectionItem::ScalarFunction {
                         func_name,
                         args,
-                        alias,
+                        alias: _,
                     } => {
                         let mut results = vec![Value::Null; stored_rows.len()];
                         for (row_idx, row) in stored_rows.iter().enumerate() {
@@ -3359,7 +3360,7 @@ impl MemExecutor {
                         left,
                         operator,
                         right,
-                        alias,
+                        alias: _,
                     } => {
                         let mut results = vec![Value::Null; stored_rows.len()];
                         for (row_idx, row) in stored_rows.iter().enumerate() {
@@ -3536,14 +3537,14 @@ impl MemExecutor {
                                     let matched = branches.iter().find_map(|(pred, then)| {
                                         let hit = self.eval_filter(
                                             ctx,
-                                            &r,
+                                            r,
                                             &col_names,
                                             &joined_columns,
                                             Some(&FilterExpr::Predicate(pred.clone())),
                                         ) == Some(true);
                                         hit.then(|| {
                                             self.eval_operand(
-                                                &r,
+                                                r,
                                                 &col_names,
                                                 &joined_columns,
                                                 then,
@@ -3555,7 +3556,7 @@ impl MemExecutor {
                                         .or_else(|| {
                                             else_result.as_ref().map(|o| {
                                                 self.eval_operand(
-                                                    &r,
+                                                    r,
                                                     &col_names,
                                                     &joined_columns,
                                                     o,
@@ -3935,7 +3936,7 @@ impl MemExecutor {
 
         let tag = format!("SELECT {}", rows.len());
         let mut types = Vec::new();
-        for (i, c) in out_cols.iter().enumerate() {
+        for (i, _c) in out_cols.iter().enumerate() {
             // Quick lookup for type. Default to VARCHAR.
             let mut ty = "VARCHAR".to_string();
 
@@ -4091,7 +4092,7 @@ fn filter_for_grouping_set(
         FilterExpr::Scalar(e) => FilterExpr::Scalar(view(e)),
         FilterExpr::ExprCmp { left, op, right } => FilterExpr::ExprCmp {
             left: view(left),
-            op: op.clone(),
+            op: *op,
             right: view(right),
         },
         FilterExpr::And(a, b) => FilterExpr::And(

@@ -1174,7 +1174,7 @@ pub(crate) fn normalize_temporal(text: &str, ty: Temporal) -> Option<String> {
         let micros = parse_time_of_day(trimmed).or_else(|| {
             parse_temporal(trimmed)
                 .and_then(|t| t.time)
-                .map(|time| crate::datetime::time_micros_of(time))
+                .map(crate::datetime::time_micros_of)
         })?;
         return Some(crate::datetime::format_time(micros));
     }

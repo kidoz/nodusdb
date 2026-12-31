@@ -116,7 +116,7 @@ pub(crate) fn parse_decl(text: &str) -> Result<Decl, &'static str> {
     const INVALID_CHAR: &str = "Invalid character value.";
 
     let chars: Vec<char> = text.chars().collect();
-    let mut pos = 0;
+    let mut pos;
     let mut version = None;
     let mut standalone = -1;
     let mut consumed = 0;
@@ -463,7 +463,6 @@ struct Parser {
     /// `<!ELEMENT name ...>` declarations: whether the content model makes
     /// whitespace inside the element ignorable, as libxml2's `areBlanks`.
     models: HashMap<String, bool>,
-    preserve_whitespace: bool,
     /// The size the value may grow to through entity expansion.
     limit: usize,
     depth: usize,
@@ -472,7 +471,7 @@ struct Parser {
 type R = Result<(), Invalid>;
 
 impl Parser {
-    fn new(value: &str, preserve_whitespace: bool) -> Parser {
+    fn new(value: &str, _preserve_whitespace: bool) -> Parser {
         let chars: Vec<char> = value.chars().collect();
         let limit = chars.len().saturating_mul(16).saturating_add(1 << 20);
         Parser {
@@ -481,7 +480,6 @@ impl Parser {
             entities: HashMap::new(),
             active: Vec::new(),
             models: HashMap::new(),
-            preserve_whitespace,
             limit,
             depth: 0,
         }
@@ -500,12 +498,10 @@ impl Parser {
     }
 
     fn starts_with(&self, text: &str) -> bool {
-        let mut i = self.pos;
-        for c in text.chars() {
+        for (i, c) in (self.pos..).zip(text.chars()) {
             if self.chars.get(i) != Some(&c) {
                 return false;
             }
-            i += 1;
         }
         true
     }
@@ -1190,9 +1186,7 @@ impl Parser {
         let name = self.parse_name()?;
         self.skip_ws();
         let start = self.pos;
-        if self.starts_with("ANY") || self.starts_with("EMPTY") {
-            self.models.insert(name.clone(), false);
-        } else if self.starts_with("(#PCDATA") {
+        if self.starts_with("ANY") || self.starts_with("EMPTY") || self.starts_with("(#PCDATA") {
             self.models.insert(name.clone(), false);
         } else if self.peek() == Some('(') {
             self.models.insert(name.clone(), true);
@@ -1542,8 +1536,8 @@ pub(crate) fn identifier_to_xml_name(ident: &str, fully_escaped: bool) -> String
 fn is_valid_xml_name_start(c: char) -> bool {
     c == '_'
         || c == ':'
-        || ('A'..='Z').contains(&c)
-        || ('a'..='z').contains(&c)
+        || c.is_ascii_uppercase()
+        || c.is_ascii_lowercase()
         || ('\u{C0}'..='\u{D6}').contains(&c)
         || ('\u{D8}'..='\u{F6}').contains(&c)
         || ('\u{F8}'..='\u{2FF}').contains(&c)
@@ -1563,7 +1557,7 @@ fn is_valid_xml_name_char(c: char) -> bool {
     is_valid_xml_name_start(c)
         || c == '-'
         || c == '.'
-        || ('0'..='9').contains(&c)
+        || c.is_ascii_digit()
         || ('\u{300}'..='\u{345}').contains(&c)
         || ('\u{660}'..='\u{669}').contains(&c)
         || ('\u{6F0}'..='\u{6F9}').contains(&c)

@@ -16,9 +16,6 @@ use serde::{Deserialize, Serialize};
 /// The one column a statistics object's relation carries.
 pub(crate) const STATISTICS_COLUMN: &str = "__nodus_statistics__";
 
-/// The serialization magics and version of PostgreSQL's `statistics.h`.
-const NDISTINCT_MAGIC: u32 = 0xA352BFA4;
-const DEPENDENCIES_MAGIC: u32 = 0xB4549A2C;
 const MCV_MAGIC: u32 = 0xE1A651C2;
 const TYPE_BASIC: u32 = 1;
 
@@ -107,11 +104,6 @@ impl StatisticsObject {
     pub(crate) fn oid(&self) -> i64 {
         MemExecutor::stable_oid(&format!("statistics:{}", self.id.0), 2_400_000_000)
     }
-
-    /// The object's serialized definition, as the relation stores it.
-    pub(crate) fn serialized(&self) -> Result<String> {
-        Ok(serde_json::to_string(&self.definition)?)
-    }
 }
 
 /// Whether a relation is a statistics object's.
@@ -195,12 +187,6 @@ impl StatisticsDefinition {
             })
             .collect::<Vec<String>>()
             .join(" ")
-    }
-
-    /// The kinds as PostgreSQL's `stxkind` prints them: `{d,f,m}`.
-    pub(crate) fn stxkind_text(&self) -> String {
-        let kinds: Vec<String> = self.kinds.iter().map(char::to_string).collect();
-        format!("{{{}}}", kinds.join(","))
     }
 
     /// The expression keys' text, in order.
@@ -648,23 +634,6 @@ fn expression_statistics(
 
 // --- serializations (PostgreSQL's binary forms) ---------------------------
 
-/// `statext_ndistinct_serialize`: magic, version, item count, then each
-/// item's distinct count, member count and attribute numbers.
-pub(crate) fn serialize_ndistinct(items: &[(Vec<i32>, f64)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + items.len() * 14);
-    out.extend_from_slice(&NDISTINCT_MAGIC.to_le_bytes());
-    out.extend_from_slice(&TYPE_BASIC.to_le_bytes());
-    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-    for (attributes, ndistinct) in items {
-        out.extend_from_slice(&ndistinct.to_le_bytes());
-        out.extend_from_slice(&(attributes.len() as i32).to_le_bytes());
-        for attnum in attributes {
-            out.extend_from_slice(&(*attnum as i16).to_le_bytes());
-        }
-    }
-    out
-}
-
 /// `pg_ndistinct_out`: `{"1, 2": 70}` with the count as an integer.
 pub(crate) fn ndistinct_text(items: &[(Vec<i32>, f64)]) -> String {
     let rendered: Vec<String> = items
@@ -675,23 +644,6 @@ pub(crate) fn ndistinct_text(items: &[(Vec<i32>, f64)]) -> String {
         })
         .collect();
     format!("{{{}}}", rendered.join(", "))
-}
-
-/// `statext_dependencies_serialize`: magic, version, dependency count, then
-/// each dependency's degree, member count and attribute numbers.
-pub(crate) fn serialize_dependencies(items: &[(Vec<i32>, f64)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + items.len() * 14);
-    out.extend_from_slice(&DEPENDENCIES_MAGIC.to_le_bytes());
-    out.extend_from_slice(&TYPE_BASIC.to_le_bytes());
-    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
-    for (attributes, degree) in items {
-        out.extend_from_slice(&degree.to_le_bytes());
-        out.extend_from_slice(&(attributes.len() as i16).to_le_bytes());
-        for attnum in attributes {
-            out.extend_from_slice(&(*attnum as i16).to_le_bytes());
-        }
-    }
-    out
 }
 
 /// `pg_dependencies_out`: `{"1, 2 => 3": 0.918367}` with six decimals.
@@ -1011,11 +963,11 @@ fn build_mcv(data: &BuildData, stattarget: usize) -> Vec<McvItem> {
         }
     }
     // By frequency, descending; the sort keeps the value order for ties.
-    groups.sort_by(|a, b| b.count.cmp(&a.count));
+    groups.sort_by_key(|g| std::cmp::Reverse(g.count));
     let mut nitems = stattarget.min(groups.len());
     let mincount = mincount_for_mcv_list(data.numrows, data.totalrows);
-    for i in 0..nitems {
-        if (groups[i].count as f64) < mincount {
+    for (i, group) in groups.iter().take(nitems).enumerate() {
+        if (group.count as f64) < mincount {
             nitems = i;
             break;
         }
@@ -1202,7 +1154,7 @@ fn parse_comment_statistics(target: &str) -> Result<(String, Option<String>)> {
     let mut name = String::new();
     while let Some(token) = tokens.get(at) {
         match token {
-            Token::Word(word) if word.value.to_ascii_lowercase() != "is" => {
+            Token::Word(word) if !word.value.eq_ignore_ascii_case("is") => {
                 if !name.is_empty() {
                     name.push('.');
                 }

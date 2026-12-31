@@ -758,6 +758,10 @@ impl QNode {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     fn print_binary(
         &self,
         l: &QNode,
@@ -1765,10 +1769,7 @@ fn qtn_find_eq(node: Qtn, ex: &Qtn, subs: Option<&Qtn>, isfind: &mut bool) -> Op
                 };
                 if qtn_eq(&candidate, ex) {
                     *isfind = true;
-                    return match subs {
-                        Some(subs) => Some(mark_nochange(subs.clone())),
-                        None => None,
-                    };
+                    return subs.map(|subs| mark_nochange(subs.clone()));
                 }
                 // The candidate is consumed; rebuild it.
                 let Qtn::Op { children, .. } = candidate else {
@@ -1863,10 +1864,7 @@ fn qtn_find_eq(node: Qtn, ex: &Qtn, subs: Option<&Qtn>, isfind: &mut bool) -> Op
             };
             if qtn_eq(&candidate, ex) {
                 *isfind = true;
-                return match subs {
-                    Some(subs) => Some(mark_nochange(subs.clone())),
-                    None => None,
-                };
+                return subs.map(|subs| mark_nochange(subs.clone()));
             }
             Some(candidate)
         }
@@ -1907,9 +1905,9 @@ fn qtn_find_subquery(
     subs: Option<&Qtn>,
     isfind: &mut bool,
 ) -> Option<Qtn> {
-    let root = match root {
-        Some(root) => qtn_find_eq(root, ex, subs, isfind)?,
-        None => return None,
+    let root = {
+        let root = root?;
+        qtn_find_eq(root, ex, subs, isfind)?
     };
     let Qtn::Op {
         oper,
@@ -2156,7 +2154,7 @@ pub(crate) fn vector_setweight(vector: &TsVector, weight: u8, only: Option<&[Str
     let mut out = vector.clone();
     for entry in &mut out.entries {
         if let Some(only) = only
-            && !only.iter().any(|word| *word == entry.lexeme)
+            && !only.contains(&entry.lexeme)
         {
             continue;
         }
@@ -2201,7 +2199,7 @@ pub(crate) fn vector_delete(vector: &TsVector, words: &[String]) -> TsVector {
         entries: vector
             .entries
             .iter()
-            .filter(|entry| !words.iter().any(|word| *word == entry.lexeme))
+            .filter(|entry| !words.contains(&entry.lexeme))
             .cloned()
             .collect(),
     }
@@ -2891,7 +2889,7 @@ mod tests {
         assert!(m("fat:1 cat:2", "fat <-> cat"));
         assert!(!m("fat:1 cat:3", "fat <-> cat"));
         assert!(m("fat:1A cat:2", "fat:A <-> cat"));
-        assert!(m("fat:1A sat:2", "fat:B <-> sat") == false);
+        assert!(!m("fat:1A sat:2", "fat:B <-> sat"));
         assert!(m("fat cat", "fa:*"));
         assert!(!m("fat cat", "fa"));
         assert!(m("fat cat sat", "!dog"));

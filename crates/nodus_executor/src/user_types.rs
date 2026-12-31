@@ -1029,7 +1029,7 @@ pub(crate) fn enum_function(name: &str, args: &[Value]) -> Value {
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| *i >= from && *i < to)
-                    .map(|(_, l)| text(&l))
+                    .map(|(_, l)| text(l))
                     .collect(),
             )
         }
@@ -1077,6 +1077,10 @@ fn names_type(data_type: &str, t: &UserType) -> bool {
 /// of it, the domains over it (each followed by what depends on it), then
 /// its columns, each group latest first. Each object with the type it
 /// depends on (`posint[]`).
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing plan representation and public constructors"
+)]
 pub(crate) enum Dependent {
     Column(TableDescriptor, String),
     Type(Arc<UserType>),

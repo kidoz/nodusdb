@@ -78,7 +78,7 @@ pub(crate) fn check_unambiguous(names: &[String], col_names: &[String]) -> Resul
             Some((base, _, _)) => base,
             None => name.clone(),
         };
-        if name.contains('.') || col_names.iter().any(|c| *c == name) {
+        if name.contains('.') || col_names.contains(&name) {
             continue;
         }
         let suffix = format!(".{name}");
@@ -590,18 +590,6 @@ impl MemExecutor {
         }
         Some(out)
     }
-
-    pub(crate) fn row_matches(
-        &self,
-        ctx: &ExecutionContext,
-        row: &[Value],
-        columns: &[ColumnDescriptor],
-        filter: Option<&FilterExpr>,
-    ) -> bool {
-        let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        self.eval_filter(ctx, row, &col_names, columns, filter)
-            .unwrap_or(false)
-    }
 }
 
 /// Flips a comparison operator so `a <op> b` becomes `b <flip(op)> a` — used
@@ -612,7 +600,7 @@ fn flip_op(op: &CompareOp) -> CompareOp {
         CompareOp::Le => CompareOp::Ge,
         CompareOp::Gt => CompareOp::Lt,
         CompareOp::Ge => CompareOp::Le,
-        other => other.clone(),
+        other => *other,
     }
 }
 
@@ -896,7 +884,7 @@ fn correlate_filter(
                     if let Some(v) = outer_lookup(rn, outer_cols, outer_row) {
                         return FilterExpr::Predicate(Predicate {
                             left: p.left.clone(),
-                            op: p.op.clone(),
+                            op: p.op,
                             right: Operand::Literal(v),
                         });
                     }
@@ -919,7 +907,7 @@ fn correlate_filter(
                     Operand::Literal(right) => {
                         return FilterExpr::ExprCmp {
                             left: crate::ScalarExpr::Literal(v),
-                            op: p.op.clone(),
+                            op: p.op,
                             right: crate::ScalarExpr::Literal(right.clone()),
                         };
                     }
@@ -963,7 +951,7 @@ fn correlate_filter(
         },
         FilterExpr::CompareSubquery { left, op, subquery } => FilterExpr::CompareSubquery {
             left: left.clone(),
-            op: op.clone(),
+            op: *op,
             subquery: Box::new(correlate_plan(subquery, outer_row, outer_cols, inner_quals)),
         },
         FilterExpr::InList {
@@ -990,7 +978,7 @@ fn correlate_filter(
         }
         FilterExpr::ExprCmp { left, op, right } => FilterExpr::ExprCmp {
             left: correlate_scalar(left, outer_row, outer_cols, inner_quals),
-            op: op.clone(),
+            op: *op,
             right: correlate_scalar(right, outer_row, outer_cols, inner_quals),
         },
         FilterExpr::Scalar(e) => {

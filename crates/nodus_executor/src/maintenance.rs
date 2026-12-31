@@ -27,7 +27,7 @@ impl MemExecutor {
     ) -> Result<QueryOutput> {
         for tbl in self.maintained_tables(ctx, "vacuum", tables)? {
             self.authorize(ctx, Action::Delete, ResourceRef::Table(tbl.id))?;
-            let before = self.stats.table(tbl.id);
+            let _before = self.stats.table(tbl.id);
             let now = Utc::now();
             self.stats.update_table(tbl.id, |stats| {
                 stats.last_vacuum = Some(now);
@@ -43,10 +43,10 @@ impl MemExecutor {
                 let (bytes, _) = self.stored_pages(ctx, &tbl).unwrap_or((0, 0));
                 let pages = bytes / 8192;
                 let name = self.qualified_name(&tbl);
-                self.notice(ctx, info(&format!("vacuuming \"{name}\"")));
+                self.notice(ctx, info(format!("vacuuming \"{name}\"")));
                 self.notice(
                     ctx,
-                    info(&format!(
+                    info(format!(
                         "finished vacuuming \"{name}\": index scans: 0\n\
                          pages: 0 removed, {pages} remain, {pages} scanned (100.00% of total), 0 eagerly scanned\n\
                          tuples: 0 removed, {live} remain, 0 are dead but not yet removable",
@@ -98,7 +98,7 @@ impl MemExecutor {
             let sample = self.sample_rows(tbl, reltuples);
             self.notice(
                 ctx,
-                info(&format!(
+                info(format!(
                     "analyzing \"{}.{}\"",
                     self.schema_name(tbl),
                     tbl.name
@@ -106,7 +106,7 @@ impl MemExecutor {
             );
             self.notice(
                 ctx,
-                info(&format!(
+                info(format!(
                     "\"{}\": scanned {pages} of {pages} pages, containing {} live rows and {} dead rows; {sample} rows in sample, {} estimated total rows",
                     tbl.name, reltuples as i64, stats.n_dead_tup, reltuples as i64,
                 )),
@@ -116,7 +116,7 @@ impl MemExecutor {
         if verbose {
             self.notice(
                 ctx,
-                info(&format!(
+                info(format!(
                     "finished analyzing table \"{}\"",
                     self.qualified_name(tbl)
                 )),

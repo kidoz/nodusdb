@@ -84,7 +84,7 @@ impl Provider {
         mut consume: impl FnMut(Response) -> Result<Option<T>>,
     ) -> Result<T> {
         self.active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < self.settings.max_concurrent_scans).then_some(count + 1)
             })
             .map_err(|_| resource("Iceberg concurrent scan limit reached"))?;

@@ -2,7 +2,6 @@
 use super::*;
 use crate::*;
 use anyhow::Result;
-use nodus_catalog::TableConstraint;
 
 pub fn expr_to_value(expr: &sqlparser::ast::Expr, params: &[crate::Value]) -> Option<crate::Value> {
     use sqlparser::ast::{Expr, Value as SqlValue};
@@ -66,10 +65,9 @@ pub fn expr_to_value(expr: &sqlparser::ast::Expr, params: &[crate::Value]) -> Op
         Expr::Array(sqlparser::ast::Array { elem, .. }) => {
             let mut arr = Vec::new();
             for e in elem {
-                if let Some(v) = expr_to_value(e, params) {
+                {
+                    let v = expr_to_value(e, params)?;
                     arr.push(v);
-                } else {
-                    return None;
                 }
             }
             Some(crate::Value::Array(arr))
@@ -156,48 +154,6 @@ pub(crate) fn extract_col_name(expr: &sqlparser::ast::Expr) -> Option<String> {
     }
 }
 
-pub(crate) fn parse_simple_case_when_eq(
-    expr: &sqlparser::ast::Expr,
-    alias: Option<String>,
-    params: &[Value],
-) -> Option<ProjectionItem> {
-    use sqlparser::ast::{BinaryOperator, Expr};
-    let Expr::Case {
-        operand: None,
-        conditions,
-        else_result: Some(else_result),
-        ..
-    } = expr
-    else {
-        return None;
-    };
-    let when = conditions.first()?;
-    let condition = &when.condition;
-    let then_expr = &when.result;
-    let Expr::BinaryOp { left, op, right } = condition else {
-        return None;
-    };
-    if *op != BinaryOperator::Eq {
-        return None;
-    }
-    let left = extract_col_name(left)?;
-    let equals = expr_to_value(right, params)?;
-    let (then_value, then_column) = if let Some(value) = expr_to_value(then_expr, params) {
-        (value, None)
-    } else {
-        (Value::Null, Some(extract_col_name(then_expr)?))
-    };
-    let else_column = extract_col_name(else_result)?;
-    Some(ProjectionItem::CaseWhenEq {
-        left,
-        equals,
-        then_value,
-        then_column,
-        else_column,
-        alias,
-    })
-}
-
 pub(crate) fn extract_operand(expr: &sqlparser::ast::Expr, params: &[Value]) -> Option<Operand> {
     use sqlparser::ast::Expr;
     match expr {
@@ -208,13 +164,7 @@ pub(crate) fn extract_operand(expr: &sqlparser::ast::Expr, params: &[Value]) -> 
                 .collect::<Vec<_>>()
                 .join("."),
         )),
-        _ => {
-            if let Some(val) = expr_to_value(expr, params) {
-                Some(Operand::Literal(val))
-            } else {
-                None
-            }
-        }
+        _ => expr_to_value(expr, params).map(Operand::Literal),
     }
 }
 
@@ -786,7 +736,7 @@ fn lower_pattern(
 /// per-row evaluation in a table projection. Returns `None` for forms not yet
 /// supported, so the planner can fall back to its existing handling.
 pub(crate) fn lower_scalar(expr: &sqlparser::ast::Expr, params: &[Value]) -> Option<ScalarExpr> {
-    use sqlparser::ast::{BinaryOperator as B, Expr, UnaryOperator as U};
+    use sqlparser::ast::{Expr, UnaryOperator as U};
     // The SQL-to-XML mapping functions gather their rows through a plan of
     // their own: the call becomes the value of a one-row subquery.
     if let Some(spec) = super::query::xml_mapping_spec(expr, params) {

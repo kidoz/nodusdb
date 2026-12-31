@@ -1,13 +1,18 @@
 //! Data-definition and RBAC statements: schema/table/view/index creation and
 //! drops, ALTER TABLE, CREATE ROLE, and GRANT/REVOKE.
 
-use crate::aggregates::*;
+type UniqueKeys = (
+    Vec<Vec<String>>,
+    Vec<(Vec<String>, String)>,
+    Vec<(Vec<String>, bool, bool, bool)>,
+    Vec<(Vec<String>, Vec<String>)>,
+    Vec<(Vec<String>, String)>,
+);
+
 use crate::error_fields::DbError;
 use crate::*;
 use anyhow::Result;
-use bytes::Bytes;
-use nodus_audit::{AuditEvent, AuditSink};
-use nodus_authz::{Action, AuthzContext, AuthzEngine, AuthzRequest};
+use nodus_authz::Action;
 use nodus_catalog::{ColumnDescriptor, CreateTableRequest, DescriptorState};
 use nodus_temporal::UtcTimestamp;
 
@@ -38,13 +43,7 @@ impl MemExecutor {
         mut columns: Vec<ColumnDef>,
         constraints: Vec<nodus_catalog::TableConstraint>,
         if_not_exists: bool,
-        (unique_constraints, key_names, key_flags, key_includes, key_temporal): (
-            Vec<Vec<String>>,
-            Vec<(Vec<String>, String)>,
-            Vec<(Vec<String>, bool, bool, bool)>,
-            Vec<(Vec<String>, Vec<String>)>,
-            Vec<(Vec<String>, String)>,
-        ),
+        (unique_constraints, key_names, key_flags, key_includes, key_temporal): UniqueKeys,
         materialized_query: Option<String>,
         inherits: Vec<String>,
         partition: (Option<String>, Option<String>, Option<String>),
@@ -1947,6 +1946,10 @@ impl MemExecutor {
     }
 
     /// `CREATE [UNIQUE] INDEX [name] ON table (columns) [WHERE predicate]`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_create_index(
         &self,
         ctx: &ExecutionContext,

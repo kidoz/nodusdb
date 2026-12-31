@@ -626,7 +626,7 @@ pub(crate) fn semi_join(
             op,
             subquery,
             all: false,
-        } => (&**subquery, false, Some((left.clone(), op.clone()))),
+        } => (&**subquery, false, Some((left.clone(), *op))),
         // `not (exists (...))` is the same predicate as `not exists (...)`.
         FilterExpr::Not(inner) => match &**inner {
             FilterExpr::Exists {
@@ -645,7 +645,7 @@ pub(crate) fn semi_join(
         having,
         limit,
         offset,
-        sort,
+        sort: _,
         group_exprs,
         grouping_sets,
         ..
@@ -732,7 +732,7 @@ pub(crate) fn semi_join(
                 right: Operand::Ident(key),
             }),
             other => FilterExpr::Scalar(crate::plan_types::ScalarExpr::Binary {
-                op: any_op.clone(),
+                op: *any_op,
                 left: Box::new(other),
                 right: Box::new(crate::plan_types::ScalarExpr::Column(key)),
             }),

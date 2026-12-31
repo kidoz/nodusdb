@@ -64,33 +64,6 @@ impl MemExecutor {
         Ok(out)
     }
 
-    /// Whether `column` is inherited by `table` from any ancestor.
-    pub(crate) fn inherited_column(
-        &self,
-        db_name: &str,
-        table: &TableDescriptor,
-        column: &str,
-    ) -> Result<bool> {
-        Ok(self
-            .ancestors(db_name, table.id)?
-            .iter()
-            .any(|a| a.columns.iter().any(|c| c.name == column)))
-    }
-
-    /// Whether `constraint` (a CHECK by name) is inherited by `table`.
-    pub(crate) fn inherited_constraint(
-        &self,
-        db_name: &str,
-        table: &TableDescriptor,
-        name: &str,
-    ) -> Result<bool> {
-        Ok(self.ancestors(db_name, table.id)?.iter().any(|a| {
-            a.constraints
-                .iter()
-                .any(|c| c.effective_name(&a.name) == name)
-        }))
-    }
-
     /// The parents `inherits` names, resolved like any relation reference and
     /// checked as PostgreSQL checks them: each must be a table (not a view)
     /// and none may be temporary.

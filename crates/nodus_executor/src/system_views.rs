@@ -1,7 +1,6 @@
 //! Virtual-table dispatch: routes a (db, schema, table) to the matching synthesized view.
-use crate::{MemExecutor, Value, parse_object_name};
+use crate::{MemExecutor, Value};
 use anyhow::Result;
-use chrono::Utc;
 use nodus_catalog::ColumnDescriptor;
 
 impl MemExecutor {

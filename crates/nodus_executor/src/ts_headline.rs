@@ -671,7 +671,7 @@ fn mark_hl_fragments(
 
     // Show the first min_words words if nothing was marked.
     if num_f <= 0 {
-        let mut startpos = 0;
+        let startpos = 0;
         let mut curlen = 0;
         let mut endpos = -1;
         let mut i = 0;
@@ -683,7 +683,6 @@ fn mark_hl_fragments(
             i += 1;
         }
         mark_fragment(parsed, highlightall, startpos, endpos);
-        startpos = 0;
     }
 }
 
@@ -789,7 +788,7 @@ fn mark_hl_words(
 
             // Adopt this headline if it is better than the last one.
             let poscover = posb <= p && pose >= q;
-            if poscover > bestcover
+            if poscover & !bestcover
                 || (poscover == bestcover && poslen > bestlen)
                 || (poscover == bestcover
                     && poslen == bestlen

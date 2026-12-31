@@ -255,6 +255,10 @@ pub struct XmlTableColumn {
 
 /// How an `XMLTABLE` column produces its value.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing plan representation and public constructors"
+)]
 pub enum XmlTableColumnKind {
     /// `name FOR ORDINALITY`: the 1-based number of the row.
     Ordinality,
@@ -302,6 +306,10 @@ pub struct JsonTableColumn {
 
 /// How a `JSON_TABLE` column produces its value.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing plan representation and public constructors"
+)]
 pub enum JsonTableColumnKind {
     /// `name FOR ORDINALITY`: the 1-based number of the row.
     Ordinality,

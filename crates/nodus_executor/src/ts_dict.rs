@@ -42,14 +42,6 @@ impl Config {
         None
     }
 
-    /// The name PostgreSQL prints for it.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Config::Simple => "simple",
-            Config::English => "english",
-        }
-    }
-
     /// The configuration's OID.
     pub(crate) fn oid(self) -> i64 {
         match self {
@@ -190,8 +182,7 @@ pub(crate) fn split_identifier_string(raw: &str) -> Option<Vec<String>> {
         return None; // the empty string is no name
     }
     loop {
-        let part: String;
-        if bytes[i] == b'"' {
+        let part: String = if bytes[i] == b'"' {
             let mut text = Vec::new();
             i += 1;
             loop {
@@ -211,7 +202,7 @@ pub(crate) fn split_identifier_string(raw: &str) -> Option<Vec<String>> {
                     i += 1;
                 }
             }
-            part = String::from_utf8_lossy(&text).into_owned();
+            String::from_utf8_lossy(&text).into_owned()
         } else {
             let start = i;
             while i < bytes.len() && bytes[i] != b'.' && !space(bytes[i]) {
@@ -220,8 +211,8 @@ pub(crate) fn split_identifier_string(raw: &str) -> Option<Vec<String>> {
             if i == start {
                 return None; // an empty unquoted name
             }
-            part = ascii_lower(&raw[start..i]);
-        }
+            ascii_lower(&raw[start..i])
+        };
         parts.push(part);
         while i < bytes.len() && space(bytes[i]) {
             i += 1;
@@ -410,6 +401,169 @@ pub(crate) fn build_vector(mut words: Vec<(String, usize)>) -> String {
         }
     }
     crate::textsearch::print_tsvector(&crate::textsearch::TsVector { entries })
+}
+
+// ------------------------------------------------------------- json values
+
+/// The `json(b)_to_tsvector` flags, as PostgreSQL's `jti*` bits.
+#[cfg(test)]
+const JTI_ALL: u32 = JTI_KEY | JTI_STRING | JTI_NUMERIC | JTI_BOOL;
+pub(crate) const JTI_KEY: u32 = 1 << 0;
+pub(crate) const JTI_STRING: u32 = 1 << 1;
+pub(crate) const JTI_NUMERIC: u32 = 1 << 2;
+pub(crate) const JTI_BOOL: u32 = 1 << 3;
+
+/// `parse_jsonb_index_flags`: the flags a `jsonb` value names. A scalar
+/// stands for a one-element array, as jsonb represents scalars.
+pub(crate) fn parse_index_flags(value: &serde_json::Value) -> Result<u32, String> {
+    use serde_json::Value as J;
+    let mut flags = 0;
+    let elements: Vec<&J> = match value {
+        J::Array(items) => items.iter().collect(),
+        // A scalar reads as a one-element array.
+        other => vec![other],
+    };
+    for element in elements {
+        let J::String(name) = element else {
+            return Err(db_error(
+                "flag array element is not a string",
+                "Possible values are: \"string\", \"numeric\", \"boolean\", \"key\", and \"all\".",
+            ));
+        };
+        if name.eq_ignore_ascii_case("all") {
+            flags |= JTI_KEY | JTI_STRING | JTI_NUMERIC | JTI_BOOL;
+        } else if name.eq_ignore_ascii_case("key") {
+            flags |= JTI_KEY;
+        } else if name.eq_ignore_ascii_case("string") {
+            flags |= JTI_STRING;
+        } else if name.eq_ignore_ascii_case("numeric") {
+            flags |= JTI_NUMERIC;
+        } else if name.eq_ignore_ascii_case("boolean") {
+            flags |= JTI_BOOL;
+        } else {
+            return Err(db_error(
+                &format!("wrong flag in flag array: \"{name}\""),
+                "Possible values are: \"string\", \"numeric\", \"boolean\", \"key\", and \"all\".",
+            ));
+        }
+    }
+    Ok(flags)
+}
+
+/// The error of a bad flags value (an object or a non-string element).
+fn db_error(message: &str, hint: &str) -> String {
+    crate::error_fields::DbError::new(message)
+        .code("22023")
+        .hint(hint)
+        .into_text()
+}
+
+/// The errors a badly shaped flags value raises, as PostgreSQL's iterator
+/// does: an object (or any non-array, non-scalar root) is refused.
+pub(crate) fn check_flags_shape(value: &serde_json::Value) -> Result<(), String> {
+    if matches!(value, serde_json::Value::Object(_)) {
+        return Err(crate::error_fields::DbError::new(
+            "wrong flag type, only arrays and scalars are allowed",
+        )
+        .code("22023")
+        .into_text());
+    }
+    Ok(())
+}
+
+/// `jsonb_to_tsvector_worker` / `json_to_tsvector_worker`: the JSON values
+/// the flags name, each through the dictionary with the artificial break
+/// between elements.
+fn json_words(
+    config: Config,
+    value: &serde_json::Value,
+    flags: u32,
+    jsonb: bool,
+    words: &mut Vec<(String, usize)>,
+    pos: &mut usize,
+) {
+    use serde_json::Value as J;
+    fn add(config: Config, text: &str, pos: &mut usize, words: &mut Vec<(String, usize)>) {
+        let before = words.len();
+        *pos = lexize_into(config, text, *pos, words);
+        if words.len() > before {
+            // An artificial break: the next element is not adjacent.
+            *pos += 1;
+        }
+    }
+    match value {
+        J::Object(map) => {
+            // A jsonb object visits its keys in jsonb's order (shortest
+            // first, then bytewise); a `json` document keeps its own.
+            let entries: Vec<(&String, &J)> = if jsonb {
+                let mut sorted: Vec<(&String, &J)> = map.iter().collect();
+                sorted.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
+                sorted
+            } else {
+                map.iter().collect()
+            };
+            for (key, item) in entries {
+                if flags & JTI_KEY != 0 {
+                    add(config, key, pos, words);
+                }
+                json_words(config, item, flags, jsonb, words, pos);
+            }
+        }
+        J::Array(items) => {
+            for item in items {
+                json_words(config, item, flags, jsonb, words, pos);
+            }
+        }
+        J::String(text) => {
+            if flags & JTI_STRING != 0 {
+                add(config, text, pos, words);
+            }
+        }
+        J::Number(number) => {
+            if flags & JTI_NUMERIC != 0 {
+                add(config, &number.to_string(), pos, words);
+            }
+        }
+        J::Bool(b) => {
+            if flags & JTI_BOOL != 0 {
+                add(config, if *b { "true" } else { "false" }, pos, words);
+            }
+        }
+        J::Null => {}
+    }
+}
+
+/// `jsonb_to_tsvector_worker`: a jsonb value's vector under the flags.
+pub(crate) fn jsonb_to_tsvector(config: Config, value: &serde_json::Value, flags: u32) -> String {
+    let mut words = Vec::new();
+    let mut pos = 0usize;
+    json_words(config, value, flags, true, &mut words, &mut pos);
+    build_vector(words)
+}
+
+/// `json_to_tsvector_worker`: a `json` document's vector under the flags.
+/// Its numbers keep the literal spelling the document wrote.
+pub(crate) fn json_to_tsvector(config: Config, text: &str, flags: u32) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| json_error(text, Some(&e)))?;
+    let mut words = Vec::new();
+    let mut pos = 0usize;
+    json_words(config, &value, flags, false, &mut words, &mut pos);
+    Ok(build_vector(words))
+}
+
+/// PostgreSQL's error for a malformed `json` document.
+fn json_error(text: &str, error: Option<&serde_json::Error>) -> String {
+    let mut message = String::from("invalid input syntax for type json");
+    if let Some(error) = error {
+        // The lexer's position becomes PostgreSQL's line/context fields for
+        // the common cases; the message itself is what callers match.
+        let _ = text;
+        message.push_str(&format!(" (byte {})", error.column()));
+    }
+    crate::error_fields::DbError::new(message)
+        .code("22P02")
+        .into_text()
 }
 
 #[cfg(test)]
@@ -609,167 +763,4 @@ mod tests {
             "'a':1,3,5 'b':2,4"
         );
     }
-}
-
-// ------------------------------------------------------------- json values
-
-/// The `json(b)_to_tsvector` flags, as PostgreSQL's `jti*` bits.
-pub(crate) const JTI_KEY: u32 = 1 << 0;
-pub(crate) const JTI_STRING: u32 = 1 << 1;
-pub(crate) const JTI_NUMERIC: u32 = 1 << 2;
-pub(crate) const JTI_BOOL: u32 = 1 << 3;
-/// Every flag (`"all"`).
-pub(crate) const JTI_ALL: u32 = JTI_KEY | JTI_STRING | JTI_NUMERIC | JTI_BOOL;
-
-/// `parse_jsonb_index_flags`: the flags a `jsonb` value names. A scalar
-/// stands for a one-element array, as jsonb represents scalars.
-pub(crate) fn parse_index_flags(value: &serde_json::Value) -> Result<u32, String> {
-    use serde_json::Value as J;
-    let mut flags = 0;
-    let elements: Vec<&J> = match value {
-        J::Array(items) => items.iter().collect(),
-        // A scalar reads as a one-element array.
-        other => vec![other],
-    };
-    for element in elements {
-        let J::String(name) = element else {
-            return Err(db_error(
-                "flag array element is not a string",
-                "Possible values are: \"string\", \"numeric\", \"boolean\", \"key\", and \"all\".",
-            ));
-        };
-        if name.eq_ignore_ascii_case("all") {
-            flags |= JTI_KEY | JTI_STRING | JTI_NUMERIC | JTI_BOOL;
-        } else if name.eq_ignore_ascii_case("key") {
-            flags |= JTI_KEY;
-        } else if name.eq_ignore_ascii_case("string") {
-            flags |= JTI_STRING;
-        } else if name.eq_ignore_ascii_case("numeric") {
-            flags |= JTI_NUMERIC;
-        } else if name.eq_ignore_ascii_case("boolean") {
-            flags |= JTI_BOOL;
-        } else {
-            return Err(db_error(
-                &format!("wrong flag in flag array: \"{name}\""),
-                "Possible values are: \"string\", \"numeric\", \"boolean\", \"key\", and \"all\".",
-            ));
-        }
-    }
-    Ok(flags)
-}
-
-/// The error of a bad flags value (an object or a non-string element).
-fn db_error(message: &str, hint: &str) -> String {
-    crate::error_fields::DbError::new(message)
-        .code("22023")
-        .hint(hint)
-        .into_text()
-}
-
-/// The errors a badly shaped flags value raises, as PostgreSQL's iterator
-/// does: an object (or any non-array, non-scalar root) is refused.
-pub(crate) fn check_flags_shape(value: &serde_json::Value) -> Result<(), String> {
-    if matches!(value, serde_json::Value::Object(_)) {
-        return Err(crate::error_fields::DbError::new(
-            "wrong flag type, only arrays and scalars are allowed",
-        )
-        .code("22023")
-        .into_text());
-    }
-    Ok(())
-}
-
-/// `jsonb_to_tsvector_worker` / `json_to_tsvector_worker`: the JSON values
-/// the flags name, each through the dictionary with the artificial break
-/// between elements.
-fn json_words(
-    config: Config,
-    value: &serde_json::Value,
-    flags: u32,
-    jsonb: bool,
-    words: &mut Vec<(String, usize)>,
-    pos: &mut usize,
-) {
-    use serde_json::Value as J;
-    fn add(config: Config, text: &str, pos: &mut usize, words: &mut Vec<(String, usize)>) {
-        let before = words.len();
-        *pos = lexize_into(config, text, *pos, words);
-        if words.len() > before {
-            // An artificial break: the next element is not adjacent.
-            *pos += 1;
-        }
-    }
-    match value {
-        J::Object(map) => {
-            // A jsonb object visits its keys in jsonb's order (shortest
-            // first, then bytewise); a `json` document keeps its own.
-            let entries: Vec<(&String, &J)> = if jsonb {
-                let mut sorted: Vec<(&String, &J)> = map.iter().collect();
-                sorted.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(b.0)));
-                sorted
-            } else {
-                map.iter().collect()
-            };
-            for (key, item) in entries {
-                if flags & JTI_KEY != 0 {
-                    add(config, key, pos, words);
-                }
-                json_words(config, item, flags, jsonb, words, pos);
-            }
-        }
-        J::Array(items) => {
-            for item in items {
-                json_words(config, item, flags, jsonb, words, pos);
-            }
-        }
-        J::String(text) => {
-            if flags & JTI_STRING != 0 {
-                add(config, text, pos, words);
-            }
-        }
-        J::Number(number) => {
-            if flags & JTI_NUMERIC != 0 {
-                add(config, &number.to_string(), pos, words);
-            }
-        }
-        J::Bool(b) => {
-            if flags & JTI_BOOL != 0 {
-                add(config, if *b { "true" } else { "false" }, pos, words);
-            }
-        }
-        J::Null => {}
-    }
-}
-
-/// `jsonb_to_tsvector_worker`: a jsonb value's vector under the flags.
-pub(crate) fn jsonb_to_tsvector(config: Config, value: &serde_json::Value, flags: u32) -> String {
-    let mut words = Vec::new();
-    let mut pos = 0usize;
-    json_words(config, value, flags, true, &mut words, &mut pos);
-    build_vector(words)
-}
-
-/// `json_to_tsvector_worker`: a `json` document's vector under the flags.
-/// Its numbers keep the literal spelling the document wrote.
-pub(crate) fn json_to_tsvector(config: Config, text: &str, flags: u32) -> Result<String, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| json_error(text, Some(&e)))?;
-    let mut words = Vec::new();
-    let mut pos = 0usize;
-    json_words(config, &value, flags, false, &mut words, &mut pos);
-    Ok(build_vector(words))
-}
-
-/// PostgreSQL's error for a malformed `json` document.
-fn json_error(text: &str, error: Option<&serde_json::Error>) -> String {
-    let mut message = String::from("invalid input syntax for type json");
-    if let Some(error) = error {
-        // The lexer's position becomes PostgreSQL's line/context fields for
-        // the common cases; the message itself is what callers match.
-        let _ = text;
-        message.push_str(&format!(" (byte {})", error.column()));
-    }
-    crate::error_fields::DbError::new(message)
-        .code("22P02")
-        .into_text()
 }

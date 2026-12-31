@@ -86,10 +86,13 @@ impl Inference {
 /// Adds `more` to `columns`; a name both have becomes untyped.
 fn add_columns(columns: &mut Columns, more: Columns) {
     for (name, ty) in more {
-        if columns.contains_key(&name) {
-            columns.insert(name, None);
-        } else {
-            columns.insert(name, ty);
+        match columns.entry(name) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.insert(None);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(ty);
+            }
         }
     }
 }
@@ -183,7 +186,7 @@ impl MemExecutor {
     /// The columns of the relations in a FROM list; a name more than one
     /// relation has is untyped. Parameters inside its subqueries are
     /// inferred too.
-    fn from_parameters(
+    fn infer_from_parameters(
         &self,
         ctx: &ExecutionContext,
         from: &[TableWithJoins],
@@ -221,7 +224,7 @@ impl MemExecutor {
             return Ok(());
         }
         if let SetExpr::Select(select) = query.body.as_ref() {
-            let columns = self.from_parameters(ctx, &select.from, inference)?;
+            let columns = self.infer_from_parameters(ctx, &select.from, inference)?;
             if let Some(expr) = &select.selection {
                 inference.expression(expr, Some("BOOLEAN".into()), &columns)?;
             }
@@ -294,7 +297,7 @@ impl MemExecutor {
                 {
                     add_columns(
                         &mut columns,
-                        self.from_parameters(ctx, from, &mut inference)?,
+                        self.infer_from_parameters(ctx, from, &mut inference)?,
                     );
                 }
                 for assignment in &update.assignments {
@@ -317,7 +320,7 @@ impl MemExecutor {
                     if let Some(using) = &delete.using {
                         add_columns(
                             &mut columns,
-                            self.from_parameters(ctx, using, &mut inference)?,
+                            self.infer_from_parameters(ctx, using, &mut inference)?,
                         );
                     }
                     if let Some(expr) = &delete.selection {
@@ -342,7 +345,7 @@ impl MemExecutor {
                 };
                 add_columns(
                     &mut columns,
-                    self.from_parameters(ctx, &[source], &mut inference)?,
+                    self.infer_from_parameters(ctx, &[source], &mut inference)?,
                 );
                 inference.expression(&merge.on, Some("BOOLEAN".into()), &columns)?;
                 for clause in &merge.clauses {

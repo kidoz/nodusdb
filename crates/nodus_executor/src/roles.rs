@@ -29,16 +29,6 @@ enum GrantKind {
 }
 
 impl GrantKind {
-    /// How PostgreSQL words the kind in errors and dependency lists.
-    fn noun(self) -> &'static str {
-        match self {
-            GrantKind::Relation => "table",
-            GrantKind::Sequence => "sequence",
-            GrantKind::Schema => "schema",
-            GrantKind::Database => "database",
-        }
-    }
-
     /// How it words the kind in `invalid privilege type X for ...`.
     fn error_noun(self) -> &'static str {
         match self {
@@ -72,8 +62,6 @@ impl GrantKind {
 struct GrantTarget {
     resource: ResourceRef,
     kind: GrantKind,
-    /// As a dependency list names it: `table rt`.
-    description: String,
 }
 
 impl MemExecutor {
@@ -857,9 +845,9 @@ impl MemExecutor {
             name.to_ascii_lowercase().as_str(),
             "current_user" | "current_role" | "session_user" | "user"
         ) {
-            return Ok(self
+            return self
                 .catalog_reader
-                .get_principal_by_id(self.effective_principal(ctx))?);
+                .get_principal_by_id(self.effective_principal(ctx));
         }
         self.role_named(name)
     }
@@ -936,7 +924,6 @@ impl MemExecutor {
                             targets.push(GrantTarget {
                                 resource: ResourceRef::Table(table.id),
                                 kind,
-                                description: format!("{} {}", kind.noun(), table.name),
                             });
                         }
                     }
@@ -961,7 +948,6 @@ impl MemExecutor {
                 Ok(GrantTarget {
                     resource: ResourceRef::Table(table.id),
                     kind,
-                    description: format!("{} {}", kind.noun(), table.name),
                 })
             }
             GrantKind::Schema => {
@@ -974,7 +960,6 @@ impl MemExecutor {
                 Ok(GrantTarget {
                     resource: ResourceRef::Schema(schema.id),
                     kind,
-                    description: format!("schema {}", schema.name),
                 })
             }
             GrantKind::Database => {
@@ -985,7 +970,6 @@ impl MemExecutor {
                 Ok(GrantTarget {
                     resource: ResourceRef::Database(database.id),
                     kind,
-                    description: format!("database {}", database.name),
                 })
             }
         }

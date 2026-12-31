@@ -271,7 +271,7 @@ impl F {
 enum SP {
     None,
     Tags,
-    FURL,
+    FullUrl,
     Hyphen,
     VerVersion,
 }
@@ -426,7 +426,7 @@ impl<'a> Parser<'a> {
             match item.sp {
                 SP::None => {}
                 SP::Tags => self.special_tags(),
-                SP::FURL => {
+                SP::FullUrl => {
                     self.wanthost = true;
                     let (b, c) = {
                         let frame = self.frame();
@@ -3133,7 +3133,7 @@ fn actions(state: S) -> &'static [A] {
                 f: F::BINGO | F::CLRALL,
                 s: S::Base,
                 t: URL_T,
-                sp: SP::FURL,
+                sp: SP::FullUrl,
             },
             A {
                 p: P::Any,

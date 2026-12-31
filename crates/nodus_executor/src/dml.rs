@@ -1,12 +1,11 @@
 //! Data manipulation statements: INSERT / UPDATE / DELETE — row encoding,
 //! unique/table constraint checks, index maintenance, and RETURNING output.
 
-use crate::aggregates::*;
+type ChangedRows = std::collections::HashMap<nodus_catalog::TableId, Vec<(Vec<Value>, Vec<Value>)>>;
+
 use crate::*;
 use anyhow::Result;
-use bytes::Bytes;
 use nodus_catalog::{ColumnDescriptor, DescriptorState};
-use nodus_storage_api::{KeyRange, KvEngine};
 use nodus_temporal::UtcTimestamp;
 
 /// A synthetic rowid for index-less tables: a nanosecond timestamp plus a
@@ -459,6 +458,10 @@ impl MemExecutor {
             .join("\u{1}")
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_insert(
         &self,
         ctx: &ExecutionContext,
@@ -848,6 +851,10 @@ impl MemExecutor {
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_update(
         &self,
         ctx: &ExecutionContext,
@@ -921,10 +928,7 @@ impl MemExecutor {
                 referenced.push(table);
             }
         }
-        let mut changed: std::collections::HashMap<
-            nodus_catalog::TableId,
-            Vec<(Vec<Value>, Vec<Value>)>,
-        > = std::collections::HashMap::new();
+        let mut changed: ChangedRows = std::collections::HashMap::new();
         // The rows each table had rewritten, for its statistics.
         let mut rewritten: std::collections::HashMap<nodus_catalog::TableId, i64> =
             std::collections::HashMap::new();
@@ -984,6 +988,10 @@ impl MemExecutor {
         ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_delete(
         &self,
         ctx: &ExecutionContext,
@@ -1233,7 +1241,7 @@ impl MemExecutor {
                 names.push(name.clone());
                 columns.push(Self::virtual_column("tableoid", "OID"));
             }
-            let semi_joins = self.semi_join_sides(ctx, &joins, &names, &columns)?;
+            let semi_joins = self.semi_join_sides(ctx, joins, &names, &columns)?;
             return Ok(TargetScope {
                 names,
                 columns,
@@ -1282,7 +1290,7 @@ impl MemExecutor {
             names.push(name.clone());
             columns.push(Self::virtual_column("tableoid", "OID"));
         }
-        let semi_joins = self.semi_join_sides(ctx, &joins, &names, &columns)?;
+        let semi_joins = self.semi_join_sides(ctx, joins, &names, &columns)?;
         Ok(TargetScope {
             names,
             columns,
@@ -1302,7 +1310,7 @@ impl MemExecutor {
         ctx: &ExecutionContext,
         joins: &[crate::Join],
         names: &[String],
-        columns: &[ColumnDescriptor],
+        _columns: &[ColumnDescriptor],
     ) -> Result<Vec<SemiJoinSide>> {
         let mut sides = Vec::new();
         for join in joins {
@@ -1311,9 +1319,7 @@ impl MemExecutor {
             };
             // Uncorrelated by construction: one execution, cached per
             // statement.
-            let out = self
-                .run_subplan(ctx, plan, &[], names)
-                .unwrap_or_else(|| QueryOutput::default());
+            let out = self.run_subplan(ctx, plan, &[], names).unwrap_or_default();
             let inner_names: Vec<String> = out.columns.clone();
             let now = UtcTimestamp::now();
             let inner_columns: Vec<ColumnDescriptor> = inner_names

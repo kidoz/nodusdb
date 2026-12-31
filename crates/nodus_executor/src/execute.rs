@@ -2,22 +2,9 @@
 //! DML, SELECT with joins/aggregates/set-ops, transactions, RBAC, and virtual
 //! catalog reads) and the physical row pipeline (`execute_physical_inner`).
 
-use crate::aggregates::*;
 use crate::ddl::RelationKind;
 use crate::*;
 use anyhow::Result;
-use bytes::Bytes;
-use chrono::Utc;
-use nodus_audit::{AuditEvent, AuditSink};
-use nodus_authz::{Action, AuthzContext, AuthzEngine, AuthzRequest};
-use nodus_catalog::{
-    AuditEventId, CatalogReader, CatalogWriter, ColumnDescriptor, CreateTableRequest,
-    DescriptorState, IndexId, MemoryCatalog, PrincipalId, ResourceRef, RoleId, TableId,
-};
-use nodus_storage_api::{IntentReplacement, KeyRange, KvEngine, Timestamp, TxnId};
-use nodus_txn::TxnManager;
-use std::collections::HashMap;
-use std::sync::Arc;
 
 impl MemExecutor {
     pub(crate) fn execute_logical_inner(

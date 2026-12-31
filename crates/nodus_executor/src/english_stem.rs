@@ -1,3 +1,4 @@
+#![allow(non_snake_case, reason = "Keep the Snowball reference procedure names")]
 //! PostgreSQL's English Snowball stemmer: the generated `english_stem.c`
 //! (Snowball 2.2.0's UTF-8 stemmer) transcribed with the subset of the
 //! Snowball runtime it uses. The runtime mirrors `libstemmer/utilities.c`,
@@ -34,12 +35,12 @@ fn get_utf8(p: &[u8], c: usize, l: usize) -> Option<(u32, usize)> {
     if b0 < 0xC0 || c == l {
         return Some((b0, 1));
     }
-    let b1 = (p[c] as u32 & 0x3F) as u32;
+    let b1 = p[c] as u32 & 0x3F;
     c += 1;
     if b0 < 0xE0 || c == l {
         return Some(((b0 & 0x1F) << 6 | b1, 2));
     }
-    let b2 = (p[c] as u32 & 0x3F) as u32;
+    let b2 = p[c] as u32 & 0x3F;
     c += 1;
     if b0 < 0xF0 || c == l {
         return Some(((b0 & 0xF) << 12 | b1 << 6 | b2, 3));
@@ -88,7 +89,7 @@ fn skip_utf8(p: &[u8], c: usize, limit: usize, n: usize) -> Option<usize> {
         if b >= 0xC0 {
             while c < limit {
                 let b = p[c];
-                if b >= 0xC0 || b < 0x80 {
+                if !(0x80..0xC0).contains(&b) {
                     break;
                 }
                 c += 1;
@@ -188,24 +189,6 @@ fn out_grouping_b_u(z: &mut Sn, g: &[u8], min: i64, max: i64, repeat: bool) -> i
             return 0;
         }
     }
-}
-
-/// `eq_s`: the literal string at the cursor.
-fn eq_s(z: &mut Sn, s: &[u8]) -> bool {
-    if z.l - z.c < s.len() || z.p[z.c..z.c + s.len()] != *s {
-        return false;
-    }
-    z.c += s.len();
-    true
-}
-
-/// `eq_s_b`: the literal string ending at the cursor.
-fn eq_s_b(z: &mut Sn, s: &[u8]) -> bool {
-    if z.c - z.lb < s.len() || z.p[z.c - s.len()..z.c] != *s {
-        return false;
-    }
-    z.c -= s.len();
-    true
 }
 
 /// `find_among`.
@@ -467,11 +450,10 @@ fn r_mark_regions(z: &mut Sn) {
 fn r_shortv(z: &mut Sn) -> bool {
     let m1 = z.l - z.c;
     {
-        if out_grouping_b_u(z, G_V_WXY, 89, 121, false) != 0 {
-            z.c = z.l - m1;
-        } else if in_grouping_b_u(z, G_V, 97, 121, false) != 0 {
-            z.c = z.l - m1;
-        } else if out_grouping_b_u(z, G_V, 97, 121, false) != 0 {
+        if out_grouping_b_u(z, G_V_WXY, 89, 121, false) != 0
+            || in_grouping_b_u(z, G_V, 97, 121, false) != 0
+            || out_grouping_b_u(z, G_V, 97, 121, false) != 0
+        {
             z.c = z.l - m1;
         } else {
             return true;
@@ -825,10 +807,7 @@ fn r_exception2(z: &mut Sn) -> bool {
         return false;
     }
     z.bra = z.c;
-    if z.c > z.lb {
-        return false;
-    }
-    true
+    z.c <= z.lb
 }
 
 /// `r_exception1`: the words that are left alone.

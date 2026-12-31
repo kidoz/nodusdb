@@ -39,9 +39,7 @@ pub(crate) const JSON_SERIALIZE: &str = "__JSON_SERIALIZE__";
 /// `__JSON_ARRAYAGG__(element, absent, returning)`, and
 /// `__JSON_OBJECTAGG__(key, value, absent, unique, returning)`.
 pub(crate) const JSON_ARRAY: &str = "__JSON_ARRAY__";
-pub(crate) const JSON_ARRAYAGG: &str = "__JSON_ARRAYAGG__";
 pub(crate) const JSON_OBJECT: &str = "__JSON_OBJECT__";
-pub(crate) const JSON_OBJECTAGG: &str = "__JSON_OBJECTAGG__";
 
 /// The `FORMAT JSON [ENCODING name]` clause on an element of a constructor,
 /// as the parser rewrites it: `__JSON_FORMAT__(value, encoding)`.
@@ -110,7 +108,7 @@ pub(crate) fn object_text(
         if matches!(value, crate::Value::Null) && absent {
             continue;
         }
-        if unique && keys.iter().any(|seen| *seen == key) {
+        if unique && keys.contains(&key) {
             return Err(error(
                 format!("duplicate JSON object key value: {key}"),
                 "22030",
@@ -162,7 +160,7 @@ pub(crate) fn json_object(
             if matches!(value, crate::Value::Null) && absent {
                 continue;
             }
-            if unique && keys.iter().any(|seen| *seen == name) {
+            if unique && keys.contains(&name) {
                 return Err(error(
                     format!("duplicate JSON object key value: {}", key_text(key)?),
                     "22030",
@@ -376,11 +374,6 @@ fn scalar_text(item: &J) -> String {
     }
 }
 
-/// A behavior clause as the parser encoded it.
-fn raises(behavior: &str) -> bool {
-    behavior == "error"
-}
-
 /// `JSON_EXISTS`: whether the path produces an item. An error the path raises
 /// is the ON ERROR clause's to handle (its default is FALSE).
 pub(crate) fn json_exists(
@@ -412,6 +405,10 @@ pub(crate) fn json_exists(
 
 /// `JSON_VALUE`: the single scalar item the path produces, as the RETURNING
 /// type.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the existing SQL execution interface"
+)]
 pub(crate) fn json_value(
     value: &crate::Value,
     path: &str,
@@ -650,7 +647,7 @@ impl KeyScan {
                         return Some(false);
                     }
                     let key = self.string()?;
-                    if keys.iter().any(|k| *k == key) {
+                    if keys.contains(&key) {
                         return Some(true);
                     }
                     keys.push(key);
@@ -782,6 +779,10 @@ pub(crate) struct JsonTablePlan {
 }
 
 /// One `JSON_TABLE` column, with its path and defaults evaluated.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing plan representation and public constructors"
+)]
 pub(crate) enum JsonTablePlanColumn {
     /// `name FOR ORDINALITY`.
     Ordinality { name: String },
@@ -1110,7 +1111,7 @@ fn column_value(
                     // An array-typed column takes a JSON array, its elements
                     // converted to the element type.
                     if let Some(element_type) = crate::value::array_element_type(column_type) {
-                        return match array_item_value(&value, &element_type) {
+                        return match array_item_value(&value, element_type) {
                             Ok(value) => Ok(value),
                             Err(error) => failed(error),
                         };

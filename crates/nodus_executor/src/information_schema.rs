@@ -1,7 +1,8 @@
 //! Synthesized `information_schema` virtual tables (tables, columns, constraints, ...).
+type PrivilegeEntries = Vec<(String, String, Vec<(String, bool)>)>;
+
 use crate::{MemExecutor, Value, parse_object_name};
 use anyhow::Result;
-use chrono::Utc;
 use nodus_catalog::ColumnDescriptor;
 
 impl MemExecutor {
@@ -9,7 +10,7 @@ impl MemExecutor {
         &self,
         db_name: &str,
         table_only: &str,
-    ) -> Result<Option<(Vec<ColumnDescriptor>, Vec<Vec<Value>>)>> {
+    ) -> Result<Option<crate::VirtualTable>> {
         let schemas = self
             .catalog_reader
             .list_schemas(db_name)
@@ -773,7 +774,7 @@ impl MemExecutor {
             };
             // Each grantee's privileges (and grant options), in the order
             // the grantees first appear: the output reverses that.
-            let mut entries: Vec<(String, String, Vec<(String, bool)>)> = Vec::new();
+            let mut entries: PrivilegeEntries = Vec::new();
             for grant in grants
                 .iter()
                 .filter(|grant| grant.resource == nodus_catalog::ResourceRef::Table(table.id))
@@ -783,9 +784,7 @@ impl MemExecutor {
                     // The owner's implicit privileges stand in for it.
                     continue;
                 }
-                let grantor = grant
-                    .grantor
-                    .map_or_else(|| owner.clone(), |id| name_of(id));
+                let grantor = grant.grantor.map_or_else(|| owner.clone(), name_of);
                 let declared = grant.privilege.to_ascii_uppercase();
                 let held: Vec<String> = if declared == "ALL" {
                     PRIVILEGES.iter().map(|p| (*p).to_string()).collect()

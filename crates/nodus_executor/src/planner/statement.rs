@@ -2,7 +2,6 @@
 use super::*;
 use crate::*;
 use anyhow::Result;
-use nodus_catalog::TableConstraint;
 
 /// Resolves the bare column names referenced by an index-style constraint
 /// (`UNIQUE`/`PRIMARY KEY`), whose columns are now `IndexColumn` entries
@@ -1955,7 +1954,7 @@ fn plan_domain_statement(text: &str) -> Result<LogicalPlan> {
         let names = p.parse_comma_separated(|p| p.parse_object_name(false))?;
         let cascade = p.parse_keyword(K::CASCADE);
         if !cascade {
-            p.parse_keyword(K::RESTRICT);
+            let _ = p.parse_keyword(K::RESTRICT);
         }
         expect_end(&mut p)?;
         return Ok(LogicalPlan::DropType {
@@ -2224,8 +2223,8 @@ fn sequence_change(options: &str, params: &[Value]) -> Result<crate::sequences::
                 // NodusDB tracks no owners, as for `OWNED BY` on CREATE.
                 O::OwnedBy(_) => {}
                 O::IncrementBy(e, _) => change.increment = Some(integer(e)?),
-                O::MinValue(e) => change.min_value = Some(e.as_ref().map(&integer).transpose()?),
-                O::MaxValue(e) => change.max_value = Some(e.as_ref().map(&integer).transpose()?),
+                O::MinValue(e) => change.min_value = Some(e.as_ref().map(integer).transpose()?),
+                O::MaxValue(e) => change.max_value = Some(e.as_ref().map(integer).transpose()?),
                 O::StartWith(e, _) => change.start = Some(integer(e)?),
                 O::Cache(e) => change.cache = Some(integer(e)?),
                 // sqlparser's flag is set for `NO CYCLE`.
@@ -3045,14 +3044,16 @@ fn role_attributes(
     password: &Option<sqlparser::ast::Password>,
     params: &[Value],
 ) -> Result<nodus_catalog::RoleAttributes> {
-    let mut attributes = nodus_catalog::RoleAttributes::default();
-    attributes.can_login = login.unwrap_or(false);
-    attributes.inherit = inherit.unwrap_or(true);
-    attributes.bypass_rls = bypassrls.unwrap_or(false);
-    attributes.superuser = superuser.unwrap_or(false);
-    attributes.create_db = create_db.unwrap_or(false);
-    attributes.create_role = create_role.unwrap_or(false);
-    attributes.replication = replication.unwrap_or(false);
+    let mut attributes = nodus_catalog::RoleAttributes {
+        can_login: login.unwrap_or(false),
+        inherit: inherit.unwrap_or(true),
+        bypass_rls: bypassrls.unwrap_or(false),
+        superuser: superuser.unwrap_or(false),
+        create_db: create_db.unwrap_or(false),
+        create_role: create_role.unwrap_or(false),
+        replication: replication.unwrap_or(false),
+        ..Default::default()
+    };
     if let Some(limit) = connection_limit {
         attributes.connection_limit = role_integer(limit, params, "CONNECTION LIMIT")?;
     }
@@ -3093,7 +3094,7 @@ fn role_attrs_patch(
                 _ => anyhow::bail!("VALID UNTIL must be a string literal"),
             },
             O::Password(password) => match password {
-                sqlparser::ast::Password::Password(expr) => {
+                sqlparser::ast::Password::Password(_expr) => {
                     patch.clear_password = false;
                     patch.password = Some(password_verifier(password, params)?)
                 }
@@ -3525,8 +3526,8 @@ fn sequence_spec(
             // NodusDB tracks no owners, as for `OWNED BY` on ALTER.
             O::OwnedBy(_) => {}
             O::IncrementBy(e, _) => spec.increment = Some(integer(e)?),
-            O::MinValue(e) => spec.min_value = e.as_ref().map(&integer).transpose()?,
-            O::MaxValue(e) => spec.max_value = e.as_ref().map(&integer).transpose()?,
+            O::MinValue(e) => spec.min_value = e.as_ref().map(integer).transpose()?,
+            O::MaxValue(e) => spec.max_value = e.as_ref().map(integer).transpose()?,
             O::StartWith(e, _) => spec.start = Some(integer(e)?),
             O::Cache(e) => spec.cache = Some(integer(e)?),
             // sqlparser's flag is set for `NO CYCLE`.

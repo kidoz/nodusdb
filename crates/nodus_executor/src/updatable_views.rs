@@ -7,6 +7,8 @@
 //! condition. Conditions and `RETURNING` read the rows as the view shows
 //! them.
 
+type ViewTarget = (String, Vec<Value>, Vec<Value>);
+
 use anyhow::Result;
 use nodus_authz::Action;
 use nodus_catalog::{ResourceRef, TableDescriptor};
@@ -277,7 +279,7 @@ impl MemExecutor {
 
     /// The columns of the relation a level reads: the next level's view's,
     /// or the table's.
-    fn level_input<'a>(wv: &'a WritableView, at: usize) -> &'a [nodus_catalog::ColumnDescriptor] {
+    fn level_input(wv: &WritableView, at: usize) -> &[nodus_catalog::ColumnDescriptor] {
         wv.levels
             .get(at + 1)
             .map_or(&wv.base.columns, |next| &next.view.columns)
@@ -387,11 +389,7 @@ impl MemExecutor {
     /// The table's rows the view shows (each view's condition holds for
     /// them): each row's stored key, its values, and its values as the view
     /// shows them.
-    fn view_targets(
-        &self,
-        ctx: &ExecutionContext,
-        wv: &WritableView,
-    ) -> Result<Vec<(String, Vec<Value>, Vec<Value>)>> {
+    fn view_targets(&self, ctx: &ExecutionContext, wv: &WritableView) -> Result<Vec<ViewTarget>> {
         let stored = self.scan_rows_keyed(wv.base.id, &ctx.session_id)?;
         // Which stored rows are still shown, and how the last level shows them.
         let mut kept: Vec<usize> = (0..stored.len()).collect();
@@ -609,6 +607,10 @@ impl MemExecutor {
 
     /// `UPDATE` of a view: of the rows of its table it shows, through its
     /// columns.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_view_update(
         &self,
         ctx: &ExecutionContext,
@@ -711,6 +713,10 @@ impl MemExecutor {
     }
 
     /// `DELETE` from a view: of the rows of its table it shows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     pub(crate) fn exec_view_delete(
         &self,
         ctx: &ExecutionContext,

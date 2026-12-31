@@ -51,7 +51,7 @@ fn empty_scan() -> Node {
 /// the parent.
 fn single_scan(
     mut children: Vec<Node>,
-    table: &nodus_catalog::TableDescriptor,
+    _table: &nodus_catalog::TableDescriptor,
     parent_alias: &str,
 ) -> Node {
     let mut only = children.remove(0);
@@ -1043,7 +1043,7 @@ impl MemExecutor {
                     && sample.is_none()
                     && crate::session_env::setting("enable_seqscan").as_deref() == Some("off")
                 {
-                    ordering_index_column(&sort, projection, group_by, group_exprs).or_else(|| {
+                    ordering_index_column(sort, projection, group_by, group_exprs).or_else(|| {
                         // A pulled-up body that adds no ordering of its own
                         // takes the outer query's, as PostgreSQL's plans show.
                         let mut calls: Vec<&WindowCall> = Vec::new();
@@ -1153,10 +1153,10 @@ impl MemExecutor {
                         parse_object_name(&join.table_name)
                             .ok()
                             .and_then(|(j_db, j_sch, j_tbl_name)| {
-                                (!Self::is_virtual_schema(&j_sch)).then_some(())?;
+                                (!Self::is_virtual_schema(j_sch)).then_some(())?;
                                 let tbl = self
                                     .catalog_reader
-                                    .get_table(j_db.clone(), j_sch.clone(), j_tbl_name)
+                                    .get_table(j_db, j_sch, j_tbl_name)
                                     .ok()?;
                                 // The executor reads a plain base table this
                                 // way: not a view, and no descendants to
@@ -1353,7 +1353,7 @@ impl MemExecutor {
                     // A right join prints as the swapped left join: its
                     // condition names the probe side first, as scanned.
                     let swapped_join = matches!(join.join_type, JoinType::RightOuter);
-                    let (hashed_condition, condition) =
+                    let (_hashed_condition, condition) =
                         match (hash.as_ref().or(merge.as_ref()), &join.condition) {
                             (Some(plan), _) => {
                                 let mut text = plan
@@ -1460,7 +1460,7 @@ impl MemExecutor {
                         });
                     // The method's own name for the join kind: PostgreSQL's
                     // `Merge Left Join` beside its `Hash Left Join`.
-                    let method = if hash.is_some() {
+                    let _method = if hash.is_some() {
                         "Hash"
                     } else if merge.is_some() {
                         "Merge"
@@ -2139,7 +2139,7 @@ impl MemExecutor {
                 // The merged parts leave the rows in the ordering they
                 // merged by.
                 let merged_order: Option<Vec<String>> = (node.kind == "Merge Append")
-                    .then(|| ordering.as_ref())
+                    .then_some(ordering.as_ref())
                     .flatten()
                     .map(|(ordering_column, backwards)| {
                         let name = column(ordering_column, qualified);
@@ -2159,7 +2159,7 @@ impl MemExecutor {
                         };
                         vec![parent_key(text, &SortTarget::Name(name))]
                     })
-                    .or_else(|| merged_order)
+                    .or(merged_order)
                     .or_else(|| streamed_order.clone())
                     .or_else(|| window_keys.clone());
                 let covered = presorted
@@ -2172,7 +2172,7 @@ impl MemExecutor {
                     });
                 if !sort.is_empty() && !covered {
                     let n = node.rows.max(2.0);
-                    let mut sorted = if incremental {
+                    let sorted = if incremental {
                         let mut sorted =
                             Node::over("Incremental Sort", "Incremental Sort", vec![node])
                                 .keys("Sort Key", keys.clone())
@@ -2209,8 +2209,7 @@ impl MemExecutor {
                 }
                 // A materialized CTE's plan hangs off the query's top
                 // node, before its other subplans.
-                let mut cte_at = 0;
-                for (name, plan) in materialized {
+                for (cte_at, (name, plan)) in materialized.into_iter().enumerate() {
                     let _cte_body = CteBodyGuard::enter(&name);
                     let tree = self.explain_node(ctx, plan, &scope)?;
                     drop(_cte_body);
@@ -2224,7 +2223,6 @@ impl MemExecutor {
                     block.total = tree.total;
                     block.children = vec![tree];
                     node.subplans.insert(cte_at, block);
-                    cte_at += 1;
                 }
                 node
             }
@@ -2392,7 +2390,7 @@ impl MemExecutor {
             }
             LogicalPlan::With {
                 ctes: own,
-                cte_hints,
+                cte_hints: _,
                 body,
             } => {
                 let mut scope: Vec<(String, &LogicalPlan)> = ctes.to_vec();
@@ -2404,8 +2402,8 @@ impl MemExecutor {
                     if plan_cte_references(body, name) == 0 {
                         continue;
                     }
-                    let _cte_body = CteBodyGuard::enter(&name);
-                    let tree = self.explain_node(ctx, &**plan, &scope)?;
+                    let _cte_body = CteBodyGuard::enter(name);
+                    let tree = self.explain_node(ctx, plan, &scope)?;
                     drop(_cte_body);
                     let mut block = Node::new(
                         &format!("CTE {name}"),
@@ -2427,6 +2425,10 @@ impl MemExecutor {
 
     /// `Update on t` / `Delete on t` over the scan (joined to the relations
     /// the statement reads) that finds the rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     fn explain_modify(
         &self,
         ctx: &ExecutionContext,
@@ -2531,7 +2533,7 @@ impl MemExecutor {
                 if let Some(f) = &source_filter {
                     source_node = source_node.detail("Filter", deparse_filter(f, false));
                 }
-                let mut node = match &hash {
+                let node = match &hash {
                     Some(plan) => {
                         let text = plan
                             .hash_pairs
@@ -2780,6 +2782,10 @@ impl MemExecutor {
     /// (index-only when it covers the columns the statement reads), or
     /// sorts its own rows when it has no such index, as PostgreSQL plans
     /// them.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     fn merge_children(
         &self,
         ctx: &ExecutionContext,
@@ -2869,6 +2875,10 @@ impl MemExecutor {
     /// The scan of one relation: a table (by index when the filter is an
     /// equality on an indexed column), a CTE or derived table, a view's
     /// query, or a catalog table.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the existing SQL execution interface"
+    )]
     fn explain_relation(
         &self,
         ctx: &ExecutionContext,
@@ -3185,7 +3195,7 @@ impl MemExecutor {
                 && scan_index.is_some_and(|(column, _)| column.name.eq_ignore_ascii_case(bare))
         });
         if sample.is_none()
-            && let Some((col, idx)) = scan_index
+            && let Some((col, _idx)) = scan_index
             && let Some(idx) =
                 crate::index_keys::equality_index(&tbl, &tbl.indexes, col.id, index_only)
         {
@@ -3488,7 +3498,7 @@ impl MemExecutor {
             return None;
         }
         let (db_name, schema_name, table_only) = parse_object_name(table_name).ok()?;
-        if Self::is_virtual_schema(&schema_name) {
+        if Self::is_virtual_schema(schema_name) {
             return None;
         }
         self.catalog_reader
@@ -3589,17 +3599,8 @@ fn join_clause_selectivity(
     let Operand::Ident(right_name) = right else {
         return 1.0;
     };
-    let (outer_side, inner_side) = if semi {
-        (
-            join_side(relations, left, outer_rows),
-            join_side(relations, right_name, inner_rows),
-        )
-    } else {
-        (
-            join_side(relations, left, outer_rows),
-            join_side(relations, right_name, inner_rows),
-        )
-    };
+    let outer_side = join_side(relations, left, outer_rows);
+    let inner_side = join_side(relations, right_name, inner_rows);
     match op {
         CompareOp::Eq => {
             if semi {
@@ -3758,8 +3759,8 @@ fn projection_width(projection: &[ProjectionItem]) -> u32 {
     (projection.len().max(1) * 8) as u32
 }
 
-/// A column reference as a plan shows it: without its qualifier when the
-/// query reads one relation.
+// A column reference as a plan shows it: without its qualifier when the
+// query reads one relation.
 thread_local! {
     /// The plan of an inlined CTE's column references: a reference to the
     /// CTE's output prints the body's own name (or expression), as
@@ -3892,16 +3893,12 @@ fn rendering_body_of(name: &str) -> bool {
 }
 
 /// Marks a CTE's body as being rendered, restoring the stack after.
-struct CteBodyGuard(Option<String>);
+struct CteBodyGuard;
 
 impl CteBodyGuard {
     fn enter(name: &str) -> Self {
-        let previous = CTE_BODIES.with(|bodies| {
-            let mut bodies = bodies.borrow_mut();
-            bodies.push(name.to_string());
-            (bodies.len() > 1).then(|| bodies[bodies.len() - 2].clone())
-        });
-        CteBodyGuard(previous)
+        CTE_BODIES.with(|bodies| bodies.borrow_mut().push(name.to_string()));
+        CteBodyGuard
     }
 }
 
@@ -4795,10 +4792,6 @@ impl Subplans {
         } else {
             entry.name.clone()
         })
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 
     /// The collected subqueries in number order, with their plans.

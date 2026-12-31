@@ -180,12 +180,11 @@ fn calc_rank_and(w: &[f32; 4], vector: &TsVector, query: &QNode) -> f32 {
 
 /// `calc_rank`: the ranking with its normalizations.
 pub(crate) fn calc_rank(w: &[f32; 4], vector: &TsVector, query: &QNode, method: i32) -> f32 {
-    let mut res: f32 = 0.0;
     if vector.entries.is_empty() || query_is_empty(query) {
         return 0.0;
     }
     let top = top_operator(query);
-    res = match top {
+    let mut res = match top {
         Some(TopOp::And | TopOp::Phrase) => calc_rank_and(w, vector, query),
         _ => calc_rank_or(w, vector, query),
     };
@@ -231,67 +230,6 @@ fn top_operator(query: &QNode) -> Option<TopOp> {
 
 fn query_is_empty(query: &QNode) -> bool {
     matches!(query, QNode::Empty)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::textsearch::{parse_tsquery, parse_tsvector};
-
-    fn rank(vector: &str, query: &str) -> f32 {
-        calc_rank(
-            &DEFAULT_WEIGHTS,
-            &parse_tsvector(vector).expect("vector"),
-            &parse_tsquery(query).expect("query"),
-            RANK_NO_NORM,
-        )
-    }
-
-    #[test]
-    fn cover_density_ranks_match_postgresql() {
-        let cd = |vector: &str, query: &str, method: i32| {
-            calc_rank_cd(
-                &DEFAULT_WEIGHTS,
-                &parse_tsvector(vector).expect("vector"),
-                &parse_tsquery(query).expect("query"),
-                method,
-            )
-        };
-        // Ground truth from PostgreSQL 18.4.
-        assert_eq!(cd("a:1 b:2", "a & b", 0), 0.1);
-        assert_eq!(cd("fat:1 cat:2 sat:3", "fat <-> cat", 0), 0.1);
-        assert_eq!(cd("fat:1A cat:2", "fat & cat", 0), 0.18181819);
-        assert_eq!(cd("fat:1 cat:2", "fat", 32), 0.09090909);
-        assert_eq!(cd("fat:1 cat:2 sat:3 dog:4", "fat & dog", 0), 0.033333335);
-        assert_eq!(cd("fat:1 cat:2 sat:3 dog:4", "fat & cat", 0), 0.1);
-        assert_eq!(cd("fat:1 cat:2 sat:3 dog:4", "fat | dog", 0), 0.2);
-        assert_eq!(cd("a:1 b:2 c:3 a:4 b:5 c:6", "a & b", 0), 0.25);
-        assert_eq!(cd("a:1 b:2 c:3", "a <2> c", 0), 0.05);
-        assert_eq!(cd("fat:1 fat:2 fat:3 fat:4 fat:5", "fat", 0), 0.5);
-        assert_eq!(cd("a:1 b:2", "!z", 0), 0.0);
-        assert_eq!(cd("", "fat", 0), 0.0);
-        assert_eq!(cd("a:1 b:2", "", 0), 0.0);
-    }
-
-    #[test]
-    fn ranks_match_postgresql() {
-        // Ground truth from PostgreSQL 18.4.
-        assert_eq!(rank("a:1 b:2", "a"), 0.06079271);
-        assert_eq!(rank("a:1 b:2", "a & b"), 0.09910322);
-        assert_eq!(rank("a:1A b:2", "a"), 0.6079271);
-        assert_eq!(rank("a:1 b:2 c:3", "a & b & c"), 0.26832977);
-        assert_eq!(rank("fat:1 cat:2 sat:3", "fat <-> cat"), 0.09910322);
-        assert_eq!(rank("fat:1 cat:2 sat:3", "fat | sat"), 0.06079271);
-        assert_eq!(rank("fat:1 cat:2", "cat & !fat"), 0.09910322);
-        assert_eq!(rank("fat:1 cat:2", ""), 0.0);
-        assert_eq!(rank("", "fat"), 0.0);
-        assert_eq!(rank("fat:1 cat:2", "dog"), 0.0);
-        assert_eq!(rank("fat:1 cat:2", "fat"), 0.06079271);
-        assert_eq!(rank("ab:1 ac:2", "a:*"), 0.12158542);
-        assert_eq!(rank("ab:1 ac:2 ad:3", "a:*"), 0.18237813);
-        assert_eq!(rank("a:1,2,3 b:4", "a"), 0.082745634);
-        assert_eq!(rank("fat:1 ab:2 ac:3", "fa:*"), 0.06079271);
-    }
 }
 
 // ------------------------------------------------------- cover density
@@ -389,7 +327,7 @@ fn matching_entry_indexes<'a>(vector: &'a TsVector, node: &QNode) -> Vec<(usize,
 
 /// `get_docrep`: the documented positions of the query's operands, sorted
 /// and merged per entry and position. `None` when nothing matched.
-fn get_docrep(vector: &TsVector, query: &QNode, nodes: &[&QNode]) -> Option<Vec<DocEntry>> {
+fn get_docrep(vector: &TsVector, _query: &QNode, nodes: &[&QNode]) -> Option<Vec<DocEntry>> {
     let mut doc: Vec<DocEntry> = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
         let QNode::Val { weight, .. } = node else {
@@ -584,4 +522,65 @@ pub(crate) fn calc_rank_cd(
         wdoc /= wdoc + 1.0;
     }
     wdoc as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::textsearch::{parse_tsquery, parse_tsvector};
+
+    fn rank(vector: &str, query: &str) -> f32 {
+        calc_rank(
+            &DEFAULT_WEIGHTS,
+            &parse_tsvector(vector).expect("vector"),
+            &parse_tsquery(query).expect("query"),
+            RANK_NO_NORM,
+        )
+    }
+
+    #[test]
+    fn cover_density_ranks_match_postgresql() {
+        let cd = |vector: &str, query: &str, method: i32| {
+            calc_rank_cd(
+                &DEFAULT_WEIGHTS,
+                &parse_tsvector(vector).expect("vector"),
+                &parse_tsquery(query).expect("query"),
+                method,
+            )
+        };
+        // Ground truth from PostgreSQL 18.4.
+        assert_eq!(cd("a:1 b:2", "a & b", 0), 0.1);
+        assert_eq!(cd("fat:1 cat:2 sat:3", "fat <-> cat", 0), 0.1);
+        assert_eq!(cd("fat:1A cat:2", "fat & cat", 0), 0.18181819);
+        assert_eq!(cd("fat:1 cat:2", "fat", 32), 0.09090909);
+        assert_eq!(cd("fat:1 cat:2 sat:3 dog:4", "fat & dog", 0), 0.033333335);
+        assert_eq!(cd("fat:1 cat:2 sat:3 dog:4", "fat & cat", 0), 0.1);
+        assert_eq!(cd("fat:1 cat:2 sat:3 dog:4", "fat | dog", 0), 0.2);
+        assert_eq!(cd("a:1 b:2 c:3 a:4 b:5 c:6", "a & b", 0), 0.25);
+        assert_eq!(cd("a:1 b:2 c:3", "a <2> c", 0), 0.05);
+        assert_eq!(cd("fat:1 fat:2 fat:3 fat:4 fat:5", "fat", 0), 0.5);
+        assert_eq!(cd("a:1 b:2", "!z", 0), 0.0);
+        assert_eq!(cd("", "fat", 0), 0.0);
+        assert_eq!(cd("a:1 b:2", "", 0), 0.0);
+    }
+
+    #[test]
+    fn ranks_match_postgresql() {
+        // Ground truth from PostgreSQL 18.4.
+        assert_eq!(rank("a:1 b:2", "a"), 0.06079271);
+        assert_eq!(rank("a:1 b:2", "a & b"), 0.09910322);
+        assert_eq!(rank("a:1A b:2", "a"), 0.6079271);
+        assert_eq!(rank("a:1 b:2 c:3", "a & b & c"), 0.26832977);
+        assert_eq!(rank("fat:1 cat:2 sat:3", "fat <-> cat"), 0.09910322);
+        assert_eq!(rank("fat:1 cat:2 sat:3", "fat | sat"), 0.06079271);
+        assert_eq!(rank("fat:1 cat:2", "cat & !fat"), 0.09910322);
+        assert_eq!(rank("fat:1 cat:2", ""), 0.0);
+        assert_eq!(rank("", "fat"), 0.0);
+        assert_eq!(rank("fat:1 cat:2", "dog"), 0.0);
+        assert_eq!(rank("fat:1 cat:2", "fat"), 0.06079271);
+        assert_eq!(rank("ab:1 ac:2", "a:*"), 0.12158542);
+        assert_eq!(rank("ab:1 ac:2 ad:3", "a:*"), 0.18237813);
+        assert_eq!(rank("a:1,2,3 b:4", "a"), 0.082745634);
+        assert_eq!(rank("fat:1 ab:2 ac:3", "fa:*"), 0.06079271);
+    }
 }

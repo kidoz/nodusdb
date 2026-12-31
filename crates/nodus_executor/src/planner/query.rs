@@ -1,4 +1,13 @@
 //! Query planning: SELECT/set-op planning and object-name resolution.
+type PlannedCtes = (Vec<(String, Box<LogicalPlan>)>, Vec<(String, bool)>);
+type PlannedFrom = (
+    String,
+    Option<String>,
+    Vec<crate::Join>,
+    Option<crate::SampleSpec>,
+    bool,
+);
+
 use super::*;
 use crate::plan_types::{
     JsonTableColumn, JsonTableColumnKind, JsonTableSpec, XmlTableColumn, XmlTableColumnKind,
@@ -6,14 +15,6 @@ use crate::plan_types::{
 };
 use crate::*;
 use anyhow::Result;
-use nodus_catalog::TableConstraint;
-
-pub(crate) fn table_name_of(relation: &sqlparser::ast::TableFactor) -> Result<String> {
-    match relation {
-        sqlparser::ast::TableFactor::Table { name, .. } => Ok(factor_only(name).0),
-        other => anyhow::bail!("Unsupported table relation: {other}"),
-    }
-}
 
 /// The table a data-modifying statement writes, and the alias it goes by.
 pub(crate) fn target_table(
@@ -196,9 +197,9 @@ pub(crate) fn plan_query(query: &sqlparser::ast::Query, params: &[Value]) -> Res
             SetOperator::Except | SetOperator::Minus => SetOpKind::Except,
         };
         let all = *set_quantifier == SetQuantifier::All;
-        let wrap = |body: &Box<SetExpr>| Query {
+        let wrap = |body: &SetExpr| Query {
             with: None,
-            body: body.clone(),
+            body: Box::new(body.clone()),
             order_by: None,
             limit_clause: None,
             fetch: None,
@@ -610,10 +611,7 @@ pub(crate) fn plan_query(query: &sqlparser::ast::Query, params: &[Value]) -> Res
 
 /// Plans a `WITH` list: each CTE's query, recursive or renamed as
 /// declared, and its explicit `AS [NOT] MATERIALIZED` hint.
-pub(crate) fn plan_ctes(
-    with: &sqlparser::ast::With,
-    params: &[Value],
-) -> Result<(Vec<(String, Box<LogicalPlan>)>, Vec<(String, bool)>)> {
+pub(crate) fn plan_ctes(with: &sqlparser::ast::With, params: &[Value]) -> Result<PlannedCtes> {
     let mut ctes = Vec::new();
     let mut hints = Vec::new();
     for cte in &with.cte_tables {
@@ -774,13 +772,7 @@ fn plan_from(
     from: &[sqlparser::ast::TableWithJoins],
     ctes: &mut Vec<(String, Box<LogicalPlan>)>,
     params: &[Value],
-) -> Result<(
-    String,
-    Option<String>,
-    Vec<crate::Join>,
-    Option<crate::SampleSpec>,
-    bool,
-)> {
+) -> Result<PlannedFrom> {
     use sqlparser::ast::*;
     let sample = factor_sample(&from[0].relation, params)?;
     let mut first_only = false;
@@ -2543,14 +2535,6 @@ fn build_table_fn_spec(
     }
 }
 
-fn function_arg_to_operand(arg: &sqlparser::ast::FunctionArg, params: &[Value]) -> Option<Operand> {
-    use sqlparser::ast::{FunctionArg, FunctionArgExpr};
-    match arg {
-        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => expr_to_operand(e, params),
-        _ => None,
-    }
-}
-
 /// A `FROM`-function argument is either a column reference (lateral — resolved
 /// per driving row) or a constant/parameter value.
 fn expr_to_operand(expr: &sqlparser::ast::Expr, params: &[Value]) -> Option<Operand> {
@@ -2559,44 +2543,6 @@ fn expr_to_operand(expr: &sqlparser::ast::Expr, params: &[Value]) -> Option<Oper
     } else {
         expr_to_value(expr, params).map(Operand::Literal)
     }
-}
-
-#[cfg(test)]
-mod recursion_tests {
-    /// A pathologically nested query must be rejected with a clean error rather
-    /// than overflowing the stack (which is uncatchable and aborts the process).
-    /// The rejection may come from sqlparser's own parse-time recursion limit or
-    /// from `plan_query`'s depth guard; either is a safe, non-crashing outcome.
-    #[test]
-    fn deeply_nested_query_is_rejected_without_overflow() {
-        let mut sql = String::from("SELECT 1");
-        for _ in 0..400 {
-            sql = format!("SELECT * FROM ({sql}) t");
-        }
-        let result = (|| {
-            let mut stmts = nodus_sql::parse_sql(&sql)?;
-            super::plan_statement(&stmts.remove(0), &[])
-                .map_err(|e| sqlparser::parser::ParserError::ParserError(e.to_string()))
-        })();
-        assert!(
-            result.is_err(),
-            "deeply nested query should be rejected, not planned"
-        );
-    }
-}
-
-/// A call to a built-in non-aggregate function, lowered to a scalar
-/// expression; `None` for aggregates and functions the library lacks.
-fn known_function_call(
-    expr: &sqlparser::ast::Expr,
-    upper_name: &str,
-    params: &[Value],
-) -> Option<ScalarExpr> {
-    let name = upper_name.strip_prefix("PG_CATALOG.").unwrap_or(upper_name);
-    if aggregate_op(name).is_some() || !crate::functions::is_known(name) {
-        return None;
-    }
-    lower_scalar(expr, params)
 }
 
 /// The first column a scalar expression references, if any.
@@ -3041,4 +2987,28 @@ fn select_from_result(
         distinct_on: Vec::new(),
         sample: None,
     })
+}
+
+#[cfg(test)]
+mod recursion_tests {
+    /// A pathologically nested query must be rejected with a clean error rather
+    /// than overflowing the stack (which is uncatchable and aborts the process).
+    /// The rejection may come from sqlparser's own parse-time recursion limit or
+    /// from `plan_query`'s depth guard; either is a safe, non-crashing outcome.
+    #[test]
+    fn deeply_nested_query_is_rejected_without_overflow() {
+        let mut sql = String::from("SELECT 1");
+        for _ in 0..400 {
+            sql = format!("SELECT * FROM ({sql}) t");
+        }
+        let result = (|| {
+            let mut stmts = nodus_sql::parse_sql(&sql)?;
+            super::plan_statement(&stmts.remove(0), &[])
+                .map_err(|e| sqlparser::parser::ParserError::ParserError(e.to_string()))
+        })();
+        assert!(
+            result.is_err(),
+            "deeply nested query should be rejected, not planned"
+        );
+    }
 }

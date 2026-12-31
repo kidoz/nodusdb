@@ -579,9 +579,9 @@ pub(crate) fn jsonb_delete(value: J, key: &crate::Value) -> Result<J, String> {
             }
             Ok(J::Array(items))
         }
-        (value @ J::Object(_), crate::Value::Array(keys)) => keys
-            .iter()
-            .try_fold(value, |acc, key| jsonb_delete(acc, key)),
+        (value @ J::Object(_), crate::Value::Array(keys)) => {
+            keys.iter().try_fold(value, jsonb_delete)
+        }
         (J::Object(_), crate::Value::Int(_)) => {
             Err("cannot delete from object using integer index".to_string())
         }

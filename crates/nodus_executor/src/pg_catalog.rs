@@ -10,7 +10,7 @@ impl MemExecutor {
         db_name: &str,
         table_only: &str,
         session: &str,
-    ) -> Result<Option<(Vec<ColumnDescriptor>, Vec<Vec<Value>>)>> {
+    ) -> Result<Option<crate::VirtualTable>> {
         let schemas = self
             .catalog_reader
             .list_schemas(db_name)
@@ -1036,10 +1036,10 @@ impl MemExecutor {
             // one row per analyzed column, and the readable pg_stats view
             // over it.
             "pg_statistic" | "pg_stats" => {
-                fn catalog_slot<'a>(
-                    stats: &'a nodus_catalog::ColumnStatistics,
+                fn catalog_slot(
+                    stats: &nodus_catalog::ColumnStatistics,
                     kind: i16,
-                ) -> Option<&'a nodus_catalog::StatSlot> {
+                ) -> Option<&nodus_catalog::StatSlot> {
                     stats.slots.iter().find(|slot| slot.kind == kind)
                 }
                 let decoded = |slot: &nodus_catalog::StatSlot| -> Option<Vec<Value>> {
@@ -2241,21 +2241,6 @@ impl MemExecutor {
                     ("tgnargs", "INT2"),
                     ("tgargs", "TEXT"),
                     ("tgqual", "TEXT"),
-                ]),
-                Vec::new(),
-            )),
-            // No extended statistics, publications, or table inheritance.
-            "pg_statistic_ext" => Some((
-                Self::virtual_columns(&[
-                    ("oid", "OID"),
-                    ("stxrelid", "OID"),
-                    ("stxname", "NAME"),
-                    ("stxnamespace", "OID"),
-                    ("stxowner", "OID"),
-                    ("stxkeys", "INT2[]"),
-                    ("stxstattarget", "INT2"),
-                    ("stxkind", "TEXT[]"),
-                    ("stxexprs", "TEXT"),
                 ]),
                 Vec::new(),
             )),
@@ -3760,7 +3745,7 @@ impl MemExecutor {
                 if column.nullable || table.view_query.is_some() {
                     continue;
                 }
-                let origin = not_null_origin(&tables, table, &column.name);
+                let origin = not_null_origin(tables, table, &column.name);
                 let conname = format!("{}_{}_not_null", origin, column.name);
                 rows.push(vec![
                     Value::Int(Self::constraint_oid(
@@ -4751,24 +4736,6 @@ pub(crate) fn builtin_functions() -> Vec<BuiltinFunction> {
             })
         })
         .collect()
-}
-
-/// The OID of a text search configuration name (`english`,
-/// `pg_catalog.simple`, ...): the two configurations NodusDB ships, with
-/// PostgreSQL's OIDs for them.
-pub(crate) fn text_search_config_oid(name: &str) -> Option<i64> {
-    let bare = name.trim();
-    let bare = bare
-        .strip_prefix("pg_catalog.")
-        .or_else(|| bare.strip_prefix("public."))
-        .unwrap_or(bare);
-    if bare.eq_ignore_ascii_case("simple") {
-        return Some(3748);
-    }
-    if bare.eq_ignore_ascii_case("english") {
-        return Some(13282);
-    }
-    None
 }
 
 /// The name of a text search configuration OID.

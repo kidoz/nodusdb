@@ -247,7 +247,7 @@ fn test_ddl_and_subqueries() {
         distinct: false,
     };
 
-    let check_out = exec.execute_logical(&ctx, subquery.clone()).unwrap();
+    let _check_out = exec.execute_logical(&ctx, subquery.clone()).unwrap();
     // Debugging output removed
 
     let filter = FilterExpr::InSubquery {

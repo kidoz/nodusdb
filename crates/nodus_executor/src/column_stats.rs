@@ -11,8 +11,6 @@ use nodus_catalog::{ColumnStatistics, StatSlot};
 /// PostgreSQL's `default_statistics_target`: the MCV and histogram size.
 /// PostgreSQL's `default_statistics_target`.
 const DEFAULT_TARGET: usize = 100;
-/// PostgreSQL samples `300 * target` rows; a table up to that size is its
-/// own sample.
 
 /// `pg_statistic`'s statistic kinds.
 const KIND_MCV: i16 = 1;
@@ -68,12 +66,7 @@ fn column_statistics(
     // PostgreSQL draws a sample of 300 * statistics target rows at random;
     // taking the first rows of the scan keeps ANALYZE deterministic. The
     // sample covers the widest target among the table's columns.
-    let widest = tbl
-        .columns
-        .iter()
-        .map(|column| column_target(column))
-        .max()
-        .unwrap_or(0);
+    let widest = tbl.columns.iter().map(column_target).max().unwrap_or(0);
     let sample_rows = 300 * widest;
     // PostgreSQL's `totalrows` is the table's own row count, not the
     // sample's: the distinct estimate and the MCV list's cutoff are scaled
@@ -368,6 +361,10 @@ fn quote_element(text: &str) -> String {
 
 /// PostgreSQL's `compute_scalar_stats`: most common values, histogram,
 /// correlation, and the distinct estimate. Returns `stadistinct`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the existing SQL execution interface"
+)]
 fn scalar_stats(
     target: usize,
     base: &str,
@@ -426,7 +423,7 @@ fn scalar_stats(
     // The distinct estimate, as PostgreSQL's three cases.
     let mut n_distinct = if nmultiple == 0 {
         // No repeated value: assume a unique column, discounted for nulls.
-        -1.0 * (1.0 - null_frac)
+        -(1.0 - null_frac)
     } else if nmultiple == ndistinct {
         // Every sampled value appeared more than once: assume these are all.
         ndistinct as f64
@@ -936,7 +933,7 @@ fn timestamp_micros(text: &str) -> Option<i64> {
         .or_else(|| crate::datetime::Temporal::parse_as(text, crate::datetime::Kind::TimestampTz))
     {
         Some(crate::datetime::Temporal::Timestamp(ts)) => Some(ts.and_utc().timestamp_micros()),
-        Some(crate::datetime::Temporal::TimestampTz(ts)) => Some(ts.timestamp_micros()),
+        Some(crate::datetime::Temporal::TimestampTz(ts)) => Some(ts.and_utc().timestamp_micros()),
         _ => None,
     }
 }
@@ -1089,7 +1086,7 @@ fn value_width(
         let Value::Array(items) = value else {
             return 0.0;
         };
-        let bitmap = ((items.len() + 7) / 8) as i32;
+        let bitmap = items.len().div_ceil(8) as i32;
         let has_null = items.iter().any(|item| matches!(item, Value::Null));
         let mut size = if has_null {
             maxalign(16 + 8 + bitmap)
@@ -1124,7 +1121,7 @@ fn value_width(
         size += 1;
         return stored_size(size) as f64;
     }
-    if let Some(bits) = bit_width(&facts.name, value) {
+    if let Some(bits) = bit_width(facts.name, value) {
         return stored_size(bits) as f64;
     }
     match value {
@@ -1158,7 +1155,7 @@ fn bit_width(name: &str, value: &Value) -> Option<i32> {
     let Value::Text(bits) = value else {
         return None;
     };
-    Some(4 + 4 + ((bits.chars().count() + 7) / 8) as i32)
+    Some(4 + 4 + bits.chars().count().div_ceil(8) as i32)
 }
 
 /// A rough jsonb container size: the version header, the container's own
@@ -1254,7 +1251,7 @@ fn numeric_size(decimal: &crate::numeric::Numeric) -> i32 {
     let int_digits = digits(&int_part);
     let frac_digits = digits(&frac_part);
     let mut groups: Vec<i64> = Vec::new();
-    let int_groups = (int_digits.len() + 3) / 4;
+    let int_groups = int_digits.len().div_ceil(4);
     let mut padded = vec![0i64; int_groups * 4 - int_digits.len()];
     padded.extend(&int_digits);
     for chunk in padded.chunks(4) {

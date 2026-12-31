@@ -47,7 +47,7 @@ impl MemExecutor {
         } else {
             self.descendants(db_name, tbl.id)?
         };
-        let has_descendants = self.descendants(db_name, tbl.id)?.len() > 0;
+        let has_descendants = !self.descendants(db_name, tbl.id)?.is_empty();
         let ancestors = self.ancestors(db_name, tbl.id)?;
         for operation in operations {
             self.check_inherited_alter(
@@ -1254,9 +1254,9 @@ impl MemExecutor {
                 {
                     let renamed = TableConstraint::ForeignKey {
                         // An unnamed key keeps the name it went by.
-                        name: Some(constraint.effective_name(&child.name))
-                            .filter(|_| name.is_none())
-                            .or_else(|| name.clone()),
+                        name: name
+                            .clone()
+                            .or_else(|| Some(constraint.effective_name(&child.name))),
                         columns: columns.clone(),
                         foreign_table: match foreign_table.rsplit_once('.') {
                             Some((schema, _)) => format!("{schema}.{new_only}"),
@@ -1845,6 +1845,10 @@ impl MemExecutor {
 }
 
 /// An object depending on a column, constraint, or index being dropped.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the existing plan representation and public constructors"
+)]
 enum Dependent {
     /// A foreign key: its table and name.
     Constraint(nodus_catalog::TableId, String),

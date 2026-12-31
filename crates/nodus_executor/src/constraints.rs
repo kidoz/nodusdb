@@ -2,6 +2,9 @@
 //! table-level CHECK and foreign-key validation, evaluated against the table's
 //! current rows.
 
+type TemporalKey<'a> = (&'a str, Vec<usize>, bool, usize, Option<crate::FilterExpr>);
+type KeyedRows = Vec<(String, Vec<Value>)>;
+
 use crate::error_fields::DbError;
 use crate::{ExecutionContext, MemExecutor, Value, parse_filter_expr, render, values_equal};
 use anyhow::Result;
@@ -26,8 +29,7 @@ impl MemExecutor {
         let mut unique_keys = Vec::new();
         // A `WITHOUT OVERLAPS` key: positions, nulls equality, the period's
         // position, and a partial index's predicate.
-        let mut temporal_keys: Vec<(&str, Vec<usize>, bool, usize, Option<crate::FilterExpr>)> =
-            Vec::new();
+        let mut temporal_keys: Vec<TemporalKey<'_>> = Vec::new();
         self.check_expression_keys(ctx, tbl, new_row, skip_pk)?;
         for idx in tbl.indexes.iter().filter(|idx| {
             idx.unique
@@ -251,7 +253,7 @@ impl MemExecutor {
         positions: &[usize],
         index: Option<&nodus_catalog::IndexDescriptor>,
         row: &[Value],
-    ) -> Result<Option<Vec<(String, Vec<Value>)>>> {
+    ) -> Result<Option<KeyedRows>> {
         if positions
             .iter()
             .any(|&p| matches!(row.get(p), None | Some(Value::Null)))

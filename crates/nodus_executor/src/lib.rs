@@ -1,5 +1,7 @@
-#![allow(warnings)]
 #![allow(clippy::collapsible_if, clippy::collapsible_match)]
+
+pub(crate) type VirtualTable = (Vec<ColumnDescriptor>, Vec<Vec<Value>>);
+type Notifications = HashMap<String, Vec<(i32, String, String)>>;
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -9,7 +11,7 @@ use nodus_catalog::{
     AuditEventId, CatalogReader, CatalogWriter, ColumnDescriptor, CreateTableRequest,
     DescriptorState, IndexId, MemoryCatalog, PrincipalId, ResourceRef, RoleId, TableId,
 };
-use nodus_storage_api::{IntentOperation, IntentReplacement, KeyRange, KvEngine, Timestamp, TxnId};
+use nodus_storage_api::{IntentOperation, KeyRange, KvEngine, Timestamp, TxnId};
 use nodus_temporal::UtcTimestamp;
 use nodus_txn::TxnManager;
 use serde::{Deserialize, Serialize};
@@ -521,7 +523,7 @@ pub struct MemExecutor {
     pub(crate) listeners: parking_lot::RwLock<HashMap<String, std::collections::BTreeSet<String>>>,
     /// Per session, notifications for it not yet taken by the wire layer:
     /// the sender's process id, the channel, and the payload.
-    pub(crate) notifications: parking_lot::Mutex<HashMap<String, Vec<(i32, String, String)>>>,
+    pub(crate) notifications: parking_lot::Mutex<Notifications>,
     /// Per session, what it is doing, for `pg_stat_activity`.
     pub(crate) activity: parking_lot::RwLock<HashMap<String, SessionActivity>>,
     /// Per session, the results of uncorrelated subqueries, by the
@@ -1425,14 +1427,13 @@ impl MemExecutor {
                 }
                 Ok(out)
             })
-            .map(|out| {
+            .inspect(|_| {
                 // Settings `set_config` changed take effect with the statement,
                 // and notifications `pg_notify` sent are sent.
                 for (name, value, local) in session_env::take_staged_settings() {
                     self.change_setting(ctx, &name, value, local);
                 }
                 self.queue_notifications(ctx, session_env::take_staged_notifications());
-                out
             })
             .map(|out| self.name_object_identifiers(out))
             .map(|mut out| {

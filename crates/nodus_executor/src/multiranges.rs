@@ -104,7 +104,6 @@ fn split_elements(multirange: &str, inner: &str) -> Result<Vec<String>, String> 
             }
             return Ok(elements);
         }
-        after_comma = false;
         // The word `empty` is an element too (it merges away).
         let rest: String = chars[i..].iter().take(5).collect();
         if rest.eq_ignore_ascii_case("empty") {

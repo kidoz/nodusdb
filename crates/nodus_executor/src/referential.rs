@@ -363,7 +363,7 @@ impl MemExecutor {
                     );
                 }
             }
-            if deferrable_keys.iter().any(|key| *key == referred) {
+            if deferrable_keys.contains(&referred) {
                 anyhow::bail!(
                     "cannot use a deferrable unique constraint for referenced table \"{table}\""
                 );

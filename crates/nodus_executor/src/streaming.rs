@@ -11,7 +11,7 @@
 use crate::*;
 use anyhow::Result;
 use bytes::Bytes;
-use nodus_storage_api::{KeyRange, KvEngine, TxnId};
+use nodus_storage_api::{KeyRange, TxnId};
 use nodus_txn::TxnManager;
 
 /// Aborts an implicit read transaction when the streaming scan ends (including on
@@ -264,36 +264,37 @@ impl MemExecutor {
         // Resolve output columns, types, and source indices up front. Types come
         // straight from the catalog descriptors, so the schema is known before any
         // row is read. An unresolvable column triggers the fallback.
-        let (out_cols, out_types, indices): (Vec<String>, Vec<String>, Vec<usize>) = if projection
-            .is_empty()
-        {
-            (
-                tbl.columns.iter().map(|c| c.name.clone()).collect(),
-                tbl.columns.iter().map(|c| c.data_type.clone()).collect(),
-                (0..tbl.columns.len()).collect(),
-            )
-        } else {
-            let mut cols = Vec::with_capacity(projection.len());
-            let mut types = Vec::with_capacity(projection.len());
-            let mut idx = Vec::with_capacity(projection.len());
-            for item in projection {
-                let (source, out_name) = match item {
-                    ProjectionItem::Column(c) => (c, c.split('.').last().unwrap_or(c).to_string()),
-                    ProjectionItem::AliasedColumn(c, a) => (c, a.clone()),
-                    _ => return Ok(None),
-                };
-                let Some(i) = col_names
-                    .iter()
-                    .position(|tc| tc == source || tc.ends_with(&format!(".{}", source)))
-                else {
-                    return Ok(None);
-                };
-                cols.push(out_name);
-                types.push(tbl.columns[i].data_type.clone());
-                idx.push(i);
-            }
-            (cols, types, idx)
-        };
+        let (out_cols, out_types, indices): (Vec<String>, Vec<String>, Vec<usize>) =
+            if projection.is_empty() {
+                (
+                    tbl.columns.iter().map(|c| c.name.clone()).collect(),
+                    tbl.columns.iter().map(|c| c.data_type.clone()).collect(),
+                    (0..tbl.columns.len()).collect(),
+                )
+            } else {
+                let mut cols = Vec::with_capacity(projection.len());
+                let mut types = Vec::with_capacity(projection.len());
+                let mut idx = Vec::with_capacity(projection.len());
+                for item in projection {
+                    let (source, out_name) = match item {
+                        ProjectionItem::Column(c) => {
+                            (c, c.split('.').next_back().unwrap_or(c).to_string())
+                        }
+                        ProjectionItem::AliasedColumn(c, a) => (c, a.clone()),
+                        _ => return Ok(None),
+                    };
+                    let Some(i) = col_names
+                        .iter()
+                        .position(|tc| tc == source || tc.ends_with(&format!(".{}", source)))
+                    else {
+                        return Ok(None);
+                    };
+                    cols.push(out_name);
+                    types.push(tbl.columns[i].data_type.clone());
+                    idx.push(i);
+                }
+                (cols, types, idx)
+            };
 
         // Barrier before committing to the stream, so a failed linearizable read
         // surfaces as an error rather than a half-emitted result set.

@@ -563,7 +563,7 @@ enum Axis {
     Child,
     Descendant,
     DescendantOrSelf,
-    SelfAxis,
+    ContextNode,
     Parent,
     Ancestor,
     AncestorOrSelf,
@@ -886,13 +886,13 @@ impl Parser<'_> {
         let mut all = Vec::new();
         if predicates.is_empty() {
             all.push(Step {
-                axis: Axis::SelfAxis,
+                axis: Axis::ContextNode,
                 test: NodeTest::Node,
                 predicates: Vec::new(),
             });
         } else {
             all.push(Step {
-                axis: Axis::SelfAxis,
+                axis: Axis::ContextNode,
                 test: NodeTest::Node,
                 predicates,
             });
@@ -939,7 +939,7 @@ impl Parser<'_> {
         if self.peek() == Some('.') && !self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
             self.pos += 1;
             steps.push(Step {
-                axis: Axis::SelfAxis,
+                axis: Axis::ContextNode,
                 test: NodeTest::Node,
                 predicates: Vec::new(),
             });
@@ -1158,7 +1158,7 @@ fn axis_named(name: &str) -> Result<Axis, XpError> {
         "child" => Axis::Child,
         "descendant" => Axis::Descendant,
         "descendant-or-self" => Axis::DescendantOrSelf,
-        "self" => Axis::SelfAxis,
+        "self" => Axis::ContextNode,
         "parent" => Axis::Parent,
         "ancestor" => Axis::Ancestor,
         "ancestor-or-self" => Axis::AncestorOrSelf,
@@ -1537,7 +1537,7 @@ impl<'a> Context<'a> {
                 out.extend(below);
                 out
             }
-            Axis::SelfAxis => vec![node],
+            Axis::ContextNode => vec![node],
             Axis::Parent => tree.parent(node).into_iter().collect(),
             Axis::Ancestor => tree.ancestors(node),
             Axis::AncestorOrSelf => {
@@ -1628,7 +1628,7 @@ impl<'a> Context<'a> {
         // libxml2 checks a function's argument count as it evaluates the
         // call: too few or too many fails to build the XPath object.
         let arity = match name {
-            "last" | "position" | "true" | "false" => args.len() == 0,
+            "last" | "position" | "true" | "false" => args.is_empty(),
             "count" | "id" | "sum" | "floor" | "ceiling" | "round" | "boolean" | "not" | "lang" => {
                 args.len() == 1
             }
@@ -1845,10 +1845,7 @@ impl<'a> Context<'a> {
                         .iter()
                         .zip(&lang)
                         .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                    && match lang.get(wanted.len()) {
-                        None | Some('-') => true,
-                        _ => false,
-                    };
+                    && matches!(lang.get(wanted.len()), None | Some('-'));
                 XpValue::Bool(matches)
             }
             "floor" => XpValue::Num(arg(0)?.number_value(self.tree).floor()),

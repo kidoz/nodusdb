@@ -427,9 +427,9 @@ pub(crate) fn parse_by_template(
                 for c in literal.chars() {
                     if c.is_whitespace() {
                         skip_spaces(&mut at);
-                    } else if at < chars.len() && !chars[at].is_ascii_alphanumeric() {
-                        at += 1;
-                    } else if at < chars.len() && chars[at] == c {
+                    } else if at < chars.len()
+                        && (!chars[at].is_ascii_alphanumeric() || chars[at] == c)
+                    {
                         at += 1;
                     }
                 }
@@ -579,7 +579,7 @@ pub(crate) fn parse_by_template(
         }
     }
     if hour12 {
-        if hour > 12 || hour < 1 {
+        if !(1..=12).contains(&hour) {
             return Err(format!("hour \"{hour}\" is invalid for the 12-hour clock"));
         }
         hour %= 12;

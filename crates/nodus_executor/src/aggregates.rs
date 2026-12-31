@@ -1,6 +1,8 @@
 //! Aggregate computation (COUNT/SUM/MIN/MAX) and HAVING predicate evaluation,
 //! shared by the SELECT executor and the GROUP BY path.
 
+type AggregateInput = (Vec<Value>, (Value, Vec<Value>));
+
 use crate::*;
 
 // Aggregates return Value and surface SQL errors through eval_error.
@@ -654,7 +656,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
             let values: Vec<Value> = values().cloned().collect();
             match crate::sqljson::json_array(absent, &returning, &values) {
                 Ok(value) => value,
-                Err(error) => return crate::eval_error::raise(error),
+                Err(error) => crate::eval_error::raise(error),
             }
         }
         // `json_objectagg(k, v ...)`: the pairs as a JSON object.
@@ -672,7 +674,7 @@ pub(crate) fn aggregate_inputs(op: &AggregateOp, inputs: &[(Value, Vec<Value>)])
                 .collect();
             match crate::sqljson::json_object(absent, unique, true, &returning, &pairs) {
                 Ok(value) => value,
-                Err(error) => return crate::eval_error::raise(error),
+                Err(error) => crate::eval_error::raise(error),
             }
         }
         AggregateOp::BitAnd | AggregateOp::BitOr | AggregateOp::BitXor => {
@@ -902,7 +904,7 @@ impl crate::planner::ScalarScope for GroupScope<'_> {
             return Value::Int(rows.len() as i64);
         }
         let column = crate::filter_eval::col_pos(col_names, arg);
-        let mut inputs: Vec<(Vec<Value>, (Value, Vec<Value>))> = rows
+        let mut inputs: Vec<AggregateInput> = rows
             .iter()
             .map(|r| {
                 let value = match arg_expr {

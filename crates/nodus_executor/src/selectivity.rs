@@ -500,7 +500,7 @@ impl<'a> Estimates<'a> {
                 _ => None,
             })
             .collect();
-        let constrained: Vec<&str> = columns.iter().flatten().map(String::as_str).collect();
+        let _constrained: Vec<&str> = columns.iter().flatten().map(String::as_str).collect();
         // The object covering the most of them, at least two.
         let object = self
             .objects
@@ -777,7 +777,7 @@ fn numeric(value: Value, data_type: &str) -> Option<f64> {
                     Some(ts.and_utc().timestamp_micros() as f64)
                 }
                 Some(crate::datetime::Temporal::TimestampTz(ts)) => {
-                    Some(ts.timestamp_micros() as f64)
+                    Some(ts.and_utc().timestamp_micros() as f64)
                 }
                 _ => None,
             },
@@ -829,7 +829,7 @@ impl JoinSide<'_> {
             None => 0.0,
         };
         if self.unique {
-            distinct = -1.0 * (1.0 - null_frac);
+            distinct = -(1.0 - null_frac);
         }
         if distinct > 0.0 {
             return (clamp_rows(distinct), false);
@@ -1018,7 +1018,6 @@ pub(crate) fn neq_semi_join_selectivity(outer: &JoinSide) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     /// A join's rows come from both sides' statistics — PostgreSQL's
     /// `eqjoinsel` over their most common values and distinct counts, its
