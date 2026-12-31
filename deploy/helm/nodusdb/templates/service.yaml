@@ -16,3 +16,8 @@ spec:
     - name: http
       port: {{ .Values.service.httpPort }}
       targetPort: http
+    {{- if .Values.cluster.tls.enabled }}
+    - name: raft
+      port: {{ .Values.cluster.tls.port }}
+      targetPort: raft
+    {{- end }}

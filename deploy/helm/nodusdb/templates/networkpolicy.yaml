@@ -1,0 +1,28 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nodusdb.fullname" . }}
+  labels:
+    {{- include "nodusdb.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "nodusdb.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "nodusdb.selectorLabels" . | nindent 14 }}
+      ports:
+        - port: http
+          protocol: TCP
+        {{- if .Values.cluster.tls.enabled }}
+        - port: raft
+          protocol: TCP
+        {{- end }}
+    {{- with .Values.networkPolicy.ingress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

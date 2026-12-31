@@ -15,6 +15,7 @@ spec:
       labels:
         {{- include "nodusdb.selectorLabels" . | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -27,7 +28,7 @@ spec:
             - |
               ordinal="${POD_NAME##*-}"
               export NODUS_CLUSTER__NODE_ID="$((ordinal + 1))"
-              export NODUS_CLUSTER__RAFT_ADVERTISE_ADDR="${POD_NAME}.{{ include "nodusdb.fullname" . }}:{{ .Values.service.httpPort }}"
+              export NODUS_CLUSTER__RAFT_ADVERTISE_ADDR="${POD_NAME}.{{ include "nodusdb.fullname" . }}:{{ ternary .Values.cluster.tls.port .Values.service.httpPort .Values.cluster.tls.enabled }}"
               if [ "$ordinal" != "0" ]; then
                 export NODUS_CLUSTER__JOIN_PEERS="[\"{{ include "nodusdb.fullname" . }}-0.{{ include "nodusdb.fullname" . }}:{{ .Values.service.httpPort }}\"]"
               fi
@@ -44,12 +45,12 @@ spec:
             - name: NODUS_ADMIN__TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "nodusdb.fullname" . }}-admin
+                  name: {{ default (printf "%s-admin" (include "nodusdb.fullname" .)) .Values.existingSecret | quote }}
                   key: admin-token
             - name: NODUS_ADMIN__PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "nodusdb.fullname" . }}-admin
+                  name: {{ default (printf "%s-admin" (include "nodusdb.fullname" .)) .Values.existingSecret | quote }}
                   key: admin-password
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -59,6 +60,10 @@ spec:
               containerPort: {{ .Values.service.pgwirePort }}
             - name: http
               containerPort: {{ .Values.service.httpPort }}
+            {{- if .Values.cluster.tls.enabled }}
+            - name: raft
+              containerPort: {{ .Values.cluster.tls.port }}
+            {{- end }}
           livenessProbe:
             {{- include "nodusdb.probe" (dict "root" . "path" "healthz") | nindent 12 }}
             initialDelaySeconds: 5
@@ -68,6 +73,11 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
+            {{- if .Values.cluster.tls.enabled }}
+            - name: peer
+              mountPath: /etc/nodus/peer
+              readOnly: true
+            {{- end }}
             - name: config
               mountPath: /etc/nodus
             {{- if .Values.tls.enabled }}
@@ -87,6 +97,15 @@ spec:
               mountPath: /var/lib/nodus/backups
             {{- end }}
       volumes:
+        {{- if .Values.cluster.tls.enabled }}
+        {{- if or (eq (int .Values.cluster.tls.port) (int .Values.service.httpPort)) (eq (int .Values.cluster.tls.port) (int .Values.service.pgwirePort)) }}
+        {{- fail "cluster.tls.port must be distinct from httpPort and pgwirePort" }}
+        {{- end }}
+        - name: peer
+          secret:
+            secretName: {{ required "cluster.tls.existingSecret is required for peer mTLS" .Values.cluster.tls.existingSecret | quote }}
+            defaultMode: 0440
+        {{- end }}
         - name: config
           configMap:
             name: {{ include "nodusdb.fullname" . }}-config

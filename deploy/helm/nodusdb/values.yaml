@@ -2,6 +2,22 @@
 # partial. Increasing this starts additional nodes that join the seed node's
 # control plane, but it should not be treated as production HA yet.
 replicaCount: 1
+terminationGracePeriodSeconds: 60
+
+# Supply an existing Secret with admin-token and admin-password.
+existingSecret: ""
+
+cluster:
+  tls:
+    enabled: false
+    port: 8090
+    # Peer Secret must contain tls.crt, tls.key and ca.crt.
+    existingSecret: ""
+
+networkPolicy:
+  enabled: false
+  # Additional Kubernetes ingress rules for SQL clients, operators and metrics.
+  ingress: []
 
 image:
   repository: ghcr.io/kidoz/nodusdb
@@ -84,6 +100,8 @@ restoreDrillAlerts:
   missingFor: 1h
 
 podSecurityContext:
+  seccompProfile:
+    type: RuntimeDefault
   runAsNonRoot: true
   runAsUser: 10001
   runAsGroup: 10001
@@ -100,7 +118,10 @@ securityContext:
 # for s3:// backup repositories. Do not put credentials in nodus.toml.
 extraEnv: []
 
-resources: {}
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
 nodeSelector: {}
 tolerations: []
 affinity: {}

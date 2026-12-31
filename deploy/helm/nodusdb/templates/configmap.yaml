@@ -13,8 +13,17 @@ data:
 
     [cluster]
     node_id = 1
-    raft_advertise_addr = "127.0.0.1:{{ .Values.service.httpPort }}"
+    raft_advertise_addr = "127.0.0.1:{{ ternary .Values.cluster.tls.port .Values.service.httpPort .Values.cluster.tls.enabled }}"
     join_peers = []
+    {{- if .Values.cluster.tls.enabled }}
+    raft_listen_addr = "0.0.0.0:{{ .Values.cluster.tls.port }}"
+
+    [cluster.tls]
+    enabled = true
+    cert_path = "/etc/nodus/peer/tls.crt"
+    key_path = "/etc/nodus/peer/tls.key"
+    ca_path = "/etc/nodus/peer/ca.crt"
+    {{- end }}
 
     [storage]
     data_dir = "{{ .Values.config.dataDir }}"

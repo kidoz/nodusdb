@@ -81,6 +81,24 @@ kubectl get secret nodus-nodusdb-admin \
   -o jsonpath='{.data.admin-token}' | base64 -d
 ```
 
+### Peer connections and restricted ingress
+
+Set `existingSecret` to use an existing Secret with `admin-password` and
+`admin-token`. Omit inline admin credentials in that case.
+
+Set `cluster.tls.enabled=true` and `cluster.tls.existingSecret` to use a
+dedicated mutual TLS Raft listener on `cluster.tls.port` (default 8090).
+Supply `tls.crt`, `tls.key` and `ca.crt` in the peer Secret. Include each
+advertised `<pod>.<headless-service>` DNS name in the certificate. Seed joins
+still use the admin port. Configure public listener TLS separately.
+
+With `networkPolicy.enabled=true`, the chart allows ingress from sibling pods
+to the admin and peer ports. Add Kubernetes ingress rules for SQL clients,
+operators and monitoring under `networkPolicy.ingress`. The cluster network
+plugin must enforce NetworkPolicy. The pod defaults to the RuntimeDefault
+seccomp profile, requests 250m CPU and 512 MiB of memory, and has 60 seconds
+to terminate. Tune these values for the workload.
+
 ### TLS probes and metrics
 
 With `tls.enabled=true`, kubelet probes use HTTPS and the ServiceMonitor
