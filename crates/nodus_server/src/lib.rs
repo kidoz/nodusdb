@@ -592,6 +592,8 @@ fn build_raft_transport(
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .identity(identity)
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(5))
         .build()?;
     Ok(nodus_raftstore::network::RaftTransport::new(
         client, "https",
@@ -875,6 +877,7 @@ pub async fn run_server_full(
     let node_id = config.cluster.node_id;
     let advertise_addr = config.cluster.raft_advertise_addr.clone();
     let admin_token = config.admin.token.clone();
+    let public_tls_enabled = config.tls.enabled;
     let bootstrap_catalog = catalog.clone();
     let bootstrap_kv = local_kv.clone();
 
@@ -1105,7 +1108,20 @@ pub async fn run_server_full(
                 .store(true, std::sync::atomic::Ordering::Release);
         } else {
             tracing::debug!("Attempting to join existing cluster via {:?}", join_peers);
-            let client = reqwest::Client::new();
+            let scheme = if public_tls_enabled { "https" } else { "http" };
+            let client = match reqwest::Client::builder()
+                .use_rustls_tls()
+                .timeout(std::time::Duration::from_secs(30))
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+            {
+                Ok(client) => client,
+                Err(e) => {
+                    tracing::warn!("Failed to build auto-join HTTP client: {e}");
+                    return;
+                }
+            };
             let mut joined = false;
             // A seed peer may still be bootstrapping (no meta group yet) or
             // mid-election (no leader yet) when we first try, and both answer
@@ -1115,7 +1131,7 @@ pub async fn run_server_full(
             let mut attempt = 0u32;
             while !joined && attempt < MAX_JOIN_ATTEMPTS {
                 for peer in &join_peers {
-                    let url = format!("http://{}/api/v1/cluster/join", peer);
+                    let url = format!("{}://{}/api/v1/cluster/join", scheme, peer);
                     let payload = serde_json::json!({
                         "node_id": node_id,
                         "raft_advertise_addr": advertise_addr

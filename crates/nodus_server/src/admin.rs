@@ -654,10 +654,7 @@ async fn slow_queries(State(state): State<AdminState>) -> Json<Vec<SlowQuery>> {
 
 /// Marks the node as draining: `/readyz` starts failing (so load balancers stop
 /// new traffic) and all active sessions are cancelled.
-async fn node_drain(
-    headers: axum::http::HeaderMap,
-    State(state): State<AdminState>,
-) -> Json<Value> {
+async fn node_drain(State(state): State<AdminState>) -> Json<Value> {
     state.draining.store(true, Ordering::Release);
     let sessions = state.registry.list();
     for s in &sessions {
@@ -665,15 +662,16 @@ async fn node_drain(
     }
 
     let mut transfers = 0;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .build();
     let rafts = state.raft_state.rafts.read().await;
-
-    // Grab the auth header to forward it to the peer
-    let auth_header = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok());
+    let scheme = state.upgrade.transport.scheme();
 
     for (shard_id, raft) in rafts.iter() {
+        let Ok(client) = &client else { break };
         let metrics = raft.metrics().borrow().clone();
         if metrics.state == openraft::ServerState::Leader {
             let voters: Vec<u64> = metrics.membership_config.membership().voter_ids().collect();
@@ -685,14 +683,17 @@ async fn node_drain(
                         .nodes()
                         .find(|(k, _)| k == &&node)
                     {
+                        if scheme != "https" && state.admin_token.is_none() {
+                            continue;
+                        }
                         let url = format!(
-                            "http://{}/api/v1/node/take-leadership/{}",
-                            n.1.addr, shard_id
+                            "{}://{}/api/v1/node/take-leadership/{}",
+                            scheme, n.1.addr, shard_id
                         );
 
                         let mut req = client.post(&url);
-                        if let Some(auth) = auth_header {
-                            req = req.header(axum::http::header::AUTHORIZATION, auth);
+                        if let Some(token) = &state.admin_token {
+                            req = req.bearer_auth(token);
                         }
 
                         if let Ok(resp) = req.send().await {
