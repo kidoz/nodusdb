@@ -45,6 +45,22 @@ fn record_key(txn_id: &str) -> Vec<u8> {
     k
 }
 
+/// Context marker on a `meta_put_committed` error proving the decision record's
+/// `Commit` command was never submitted to meta Raft (epoch read or `Put` intent
+/// submit failed on a fresh, never-reused synthetic txn). A failure of the
+/// decision `Commit` submit itself carries no such marker: its outcome is
+/// uncertain and a durable commit decision may still land.
+#[derive(Debug)]
+struct MetaDecisionUnpublishedError;
+
+impl std::fmt::Display for MetaDecisionUnpublishedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("2PC commit decision was not published")
+    }
+}
+
+impl std::error::Error for MetaDecisionUnpublishedError {}
+
 /// Test-only pause gate for 2PC recovery passes; mirrors the router's
 /// `AuthorityHook` pattern.
 #[cfg(test)]
@@ -276,8 +292,37 @@ impl RaftKvEngine {
                 BTreeMap::new()
             },
         }
-        .encode()?;
-        self.meta_put_committed(&record_key(&txn), &record, commit_ts)?;
+        .encode();
+        let record = match record {
+            Ok(record) => record,
+            Err(error) => {
+                self.abort_participants(&txn, &participants);
+                self.metrics.cross_shard_aborts_total.inc();
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.meta_put_committed(&record_key(&txn), &record, commit_ts) {
+            if error
+                .downcast_ref::<MetaDecisionUnpublishedError>()
+                .is_some()
+            {
+                // The decision `Commit` command was never sent to meta Raft, so
+                // no durable commit decision exists and none can appear later.
+                // Safe to abort every participant, mirroring prepare-NO.
+                self.abort_participants(&txn, &participants);
+                self.metrics.cross_shard_aborts_total.inc();
+            } else {
+                // The decision `Commit` submit failed with an uncertain outcome:
+                // a replica may have appended it and recovery could drive the
+                // commit. Never abort participants here; leave their intents
+                // for authoritative recovery/resolution.
+                tracing::warn!(
+                    %error,
+                    "2PC decision write outcome uncertain for txn {txn}; retaining participant intents"
+                );
+            }
+            return Err(error);
+        }
 
         // Phase 2 — commit every participant, then clear the record. If the
         // clear is lost to a crash, recovery re-commits idempotently and clears.
@@ -326,22 +371,28 @@ impl RaftKvEngine {
     }
 
     /// Writes a committed key/value into the meta group via a synthetic
-    /// transaction (used for coordinator records).
+    /// transaction (used for coordinator records). Pre-publish failures (epoch
+    /// read or `Put` intent) carry `MetaDecisionUnpublishedError`; a `Commit`
+    /// submit failure is returned unmarked because publication is uncertain.
     fn meta_put_committed(&self, key: &[u8], value: &[u8], version: Timestamp) -> Result<()> {
         let coord = TxnId::new().0;
-        let epoch = self.current_epoch(META_SHARD)?;
-        self.router.submit(
-            META_SHARD,
-            self.epoch_command(
+        let epoch = self
+            .current_epoch(META_SHARD)
+            .map_err(|e| e.context(MetaDecisionUnpublishedError))?;
+        self.router
+            .submit(
                 META_SHARD,
-                epoch,
-                nodus_raftstore::migration::EpochMutationV1::Put {
-                    txn_id: coord,
-                    key: key.to_vec(),
-                    value: value.to_vec(),
-                },
-            ),
-        )?;
+                self.epoch_command(
+                    META_SHARD,
+                    epoch,
+                    nodus_raftstore::migration::EpochMutationV1::Put {
+                        txn_id: coord,
+                        key: key.to_vec(),
+                        value: value.to_vec(),
+                    },
+                ),
+            )
+            .map_err(|e| e.context(MetaDecisionUnpublishedError))?;
         self.router.submit(
             META_SHARD,
             self.epoch_command(
@@ -943,7 +994,21 @@ impl KvEngine for RaftKvEngine {
         }) {
             mode = "single";
         }
-        self.finalize_targets(txn_id);
+        // Retain known participant groups on pre-decision failure so `abort`
+        // (e.g. `commit_released_txn`'s failure cleanup) can still reach them.
+        // A single-group legacy commit has no meta 2PC decision record and no
+        // recovery re-drive, and per-group Raft FIFO orders a later `AbortTxn`
+        // after any landed `Commit` (where applying abort is an idempotent
+        // no-op). Tracked failures defer to authority-gated `tracked_abort`,
+        // which refuses once the authority decision is Committed.
+        // Cross-shard 2PC failures finalize here: `commit_cross_shard` aborts
+        // pre-decision failures itself, and post-decision or uncertain-decision
+        // participant intents belong to recovery, never `abort`.
+        let retain_for_abort =
+            result.is_err() && (targets.len() <= 1 || self.tracks_authority(txn_id));
+        if !retain_for_abort {
+            self.finalize_targets(txn_id);
+        }
         self.metrics.observe_commit(
             mode,
             if result.is_ok() { "success" } else { "error" },
@@ -972,7 +1037,9 @@ impl KvEngine for RaftKvEngine {
             }
             Ok(())
         })();
-        self.finalize_targets(txn_id);
+        if result.is_ok() {
+            self.finalize_targets(txn_id);
+        }
         result
     }
 
@@ -1297,6 +1364,121 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending, 0, "no commit decision should have been recorded");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_single_participant_commit_then_abort_releases_intents() {
+        let mut fx = setup_two_shards().await;
+        Arc::get_mut(&mut fx.engine)
+            .unwrap()
+            .router
+            .enable_migration_for_test();
+        let engine = fx.engine.clone();
+        let group_t = fx.group_t.clone();
+        let row_t = Bytes::from(format!("{}:pk", fx.table_t));
+
+        let (e, gt, rt) = (engine.clone(), group_t.clone(), row_t.clone());
+        tokio::task::spawn_blocking(move || {
+            let txn = TxnId::new();
+            e.write_intent(txn, rt.clone(), Bytes::from_static(b"v1"))
+                .unwrap();
+            assert_eq!(e.engine_for(&gt).pending_intent_keys(txn).len(), 1);
+
+            // Model a pinned target epoch left behind the participant's current
+            // epoch: `commit` submits an epoch-1 commit that Raft rejects
+            // pre-decision while the group leader stays up to apply aborts.
+            e.txn_groups
+                .lock()
+                .unwrap()
+                .get_mut(&txn)
+                .and_then(|map| map.get_mut(&gt))
+                .expect("recorded single group")
+                .epoch = 1;
+
+            assert!(e.commit(txn, 10).is_err());
+            assert!(
+                e.txn_groups.lock().unwrap().contains_key(&txn),
+                "failed pre-decision commit must retain participant targets for abort"
+            );
+            assert_eq!(e.engine_for(&gt).pending_intent_keys(txn).len(), 1);
+            assert_eq!(e.get(&rt, 100).unwrap(), None);
+
+            e.abort(txn).unwrap();
+            assert!(e.engine_for(&gt).pending_intent_keys(txn).is_empty());
+            assert!(!e.txn_groups.lock().unwrap().contains_key(&txn));
+
+            let fresh = TxnId::new();
+            e.write_intent(fresh, rt, Bytes::from_static(b"v2"))
+                .unwrap();
+            e.commit(fresh, 20).unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            engine.get(&row_t, 100).unwrap(),
+            Some(Bytes::from_static(b"v2"))
+        );
+        fx.engine.manager.shutdown_all().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_shard_unpublished_decision_failure_aborts_participants() {
+        let fx = setup_two_shards().await;
+        // Fence the meta group closed before writing data intents. Data groups
+        // stay unfenced and reach prepare, while `meta_put_committed` fails at
+        // `current_epoch` before ever submitting the decision `Commit`.
+        let meta_raft = fx.engine.manager.get(META_SHARD).await.unwrap();
+        let acquired = meta_raft
+            .client_write(ShardCommand::MigrationV1(
+                nodus_raftstore::migration::MigrationCommandV1::Acquire {
+                    operation_id: Uuid::new_v4(),
+                    expected_epoch: 0,
+                },
+            ))
+            .await
+            .unwrap()
+            .data;
+        assert!(acquired.success, "meta acquire failed: {acquired:?}");
+
+        let engine = fx.engine.clone();
+        let row_t = format!("{}:pk", fx.table_t);
+        let row_u = format!("{}:pk", fx.table_u);
+        let (gt, gu) = (fx.group_t.clone(), fx.group_u.clone());
+        let (e, rt, ru) = (engine.clone(), row_t.clone(), row_u.clone());
+        tokio::task::spawn_blocking(move || {
+            let txn = TxnId::new();
+            e.write_intent(txn, Bytes::from(rt.clone()), Bytes::from_static(b"vt"))
+                .unwrap();
+            e.write_intent(txn, Bytes::from(ru.clone()), Bytes::from_static(b"vu"))
+                .unwrap();
+            let key = record_key(&txn.0.to_string());
+            let direct = e.meta_put_committed(&key, b"value", 10).unwrap_err();
+            assert!(
+                direct
+                    .downcast_ref::<MetaDecisionUnpublishedError>()
+                    .is_some()
+            );
+
+            assert!(e.commit(txn, 10).is_err());
+            assert!(e.txn_groups.lock().unwrap().get(&txn).is_none());
+            assert!(e.engine_for(&gt).pending_intent_keys(txn).is_empty());
+            assert!(e.engine_for(&gu).pending_intent_keys(txn).is_empty());
+            assert_eq!(e.get(rt.as_bytes(), 100).unwrap(), None);
+            assert_eq!(e.get(ru.as_bytes(), 100).unwrap(), None);
+            assert_eq!(e.recover_pending_txns().unwrap(), 0);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            engine.metrics.cross_shard_aborts_total.get(),
+            1,
+            "pre-decision decision failure must count as an abort"
+        );
+        assert_eq!(engine.metrics.cross_shard_commits_total.get(), 0);
+        assert_eq!(engine.get(row_t.as_bytes(), 100).unwrap(), None);
+        assert_eq!(engine.get(row_u.as_bytes(), 100).unwrap(), None);
+        fx.engine.manager.shutdown_all().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
