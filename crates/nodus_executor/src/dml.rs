@@ -1881,6 +1881,7 @@ impl MemExecutor {
                 Self::index_leading_value(tbl, idx, row),
             ) && (old_val != new_val
                 || old_pk != pk
+                || Self::row_key_values(tbl, idx, old_row) != Self::row_key_values(tbl, idx, row)
                 // An entry carries the `INCLUDE` columns' values.
                 || Self::index_entry_payload(tbl, idx, old_row)
                     != Self::index_entry_payload(tbl, idx, row))
