@@ -304,3 +304,74 @@ async fn concurrent_deferred_constraint_checks_do_not_deadlock() {
         .unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn constraint_claims_cover_unique_and_foreign_key_races() {
+    for v6 in [false, true] {
+        let server = if v6 {
+            TestServer::start_with_transactional_ddl().await.unwrap()
+        } else {
+            TestServer::start().await.unwrap()
+        };
+        let a = connect(&server.pgwire_addr).await;
+        let b = connect(&server.pgwire_addr).await;
+        for sql in [
+            "CREATE TABLE uq (id INT PRIMARY KEY, code INT UNIQUE)",
+            "CREATE TABLE parent (id INT PRIMARY KEY)",
+            "CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES parent(id))",
+            "INSERT INTO parent VALUES (9),(10)",
+            "BEGIN; INSERT INTO uq VALUES (1,23)",
+        ] {
+            a.batch_execute(sql).await.unwrap();
+        }
+        assert_serialization_failure(&b, "INSERT INTO uq VALUES (2,23)").await;
+        a.batch_execute("COMMIT").await.unwrap();
+        b.batch_execute("INSERT INTO uq VALUES (3,NULL),(4,NULL)")
+            .await
+            .unwrap();
+        a.batch_execute("BEGIN; INSERT INTO child VALUES (1,9)")
+            .await
+            .unwrap();
+        assert_serialization_failure(&b, "DELETE FROM parent WHERE id=9").await;
+        assert_serialization_failure(&b, "TRUNCATE parent CASCADE").await;
+        a.batch_execute("COMMIT").await.unwrap();
+        b.batch_execute("BEGIN; DELETE FROM parent WHERE id=10")
+            .await
+            .unwrap();
+        assert_serialization_failure(&a, "INSERT INTO child VALUES (2,10)").await;
+        b.batch_execute("ROLLBACK").await.unwrap();
+        a.batch_execute("INSERT INTO child VALUES (2,10)")
+            .await
+            .unwrap();
+        // An older snapshot sees no row but the newer committed claim must
+        // still reject it after the first transaction has released its intent.
+        a.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT * FROM uq")
+            .await
+            .unwrap();
+        b.batch_execute("INSERT INTO uq VALUES(5,42)")
+            .await
+            .unwrap();
+        a.batch_execute("INSERT INTO uq VALUES(6,42)")
+            .await
+            .unwrap();
+        assert_serialization_failure(&a, "COMMIT").await;
+        for sql in [
+            "SELECT count(*) FROM uq WHERE code=23",
+            "SELECT count(*) FROM uq WHERE code=42",
+        ] {
+            assert_eq!(b.query_one(sql, &[]).await.unwrap().get::<_, i64>(0), 1);
+        }
+        assert_eq!(
+            b.query_one(
+                "SELECT count(*) FROM child JOIN parent ON pid=parent.id",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+            2
+        );
+        drop((a, b));
+        server.shutdown().await;
+    }
+}

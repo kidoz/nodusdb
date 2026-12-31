@@ -931,3 +931,51 @@ async fn stale_writer_on_another_coordinator_loses_after_remote_commit() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(cluster)]
+async fn remote_constraint_claims_block_conflicting_unique_and_fk_writes() {
+    let cluster = ClusterFixture::start(3).await.unwrap();
+    let writer = cluster.pg_client(0).await.unwrap();
+    let other = cluster.pg_client(1).await.unwrap();
+    for client in [&writer, &other] {
+        client
+            .batch_execute("SET nodus.linearizable_reads = on")
+            .await
+            .unwrap();
+    }
+    for sql in [
+        "CREATE TABLE remote_parent (id INT PRIMARY KEY, code INT UNIQUE)",
+        "CREATE TABLE remote_child (id INT PRIMARY KEY, pid INT REFERENCES remote_parent(id))",
+        "INSERT INTO remote_parent VALUES (1, 23)",
+        "BEGIN",
+        "INSERT INTO remote_parent VALUES (2, 45)",
+        "INSERT INTO remote_child VALUES (1, 1)",
+    ] {
+        writer.batch_execute(sql).await.unwrap();
+    }
+    for sql in [
+        "INSERT INTO remote_parent VALUES (3, 45)",
+        "DELETE FROM remote_parent WHERE id = 1",
+    ] {
+        let err = other.batch_execute(sql).await.unwrap_err();
+        assert_eq!(err.code().map(|s| s.code()), Some("40001"), "{sql} {err:?}");
+    }
+    writer.batch_execute("ROLLBACK").await.unwrap();
+    other
+        .batch_execute("INSERT INTO remote_parent VALUES (3, 45)")
+        .await
+        .unwrap();
+    other
+        .batch_execute("DELETE FROM remote_parent WHERE id = 1")
+        .await
+        .unwrap();
+    assert_eq!(
+        writer
+            .query_one("SELECT id FROM remote_parent", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        3
+    );
+}

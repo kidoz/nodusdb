@@ -17,6 +17,16 @@ SQL transactions default to `READ COMMITTED`. Each statement reads one MVCC snap
 
 Before a SQL write commits, the coordinator checks the latest committed version of each tracked key against its earliest write snapshot. A newer put or delete causes a serialization failure. The writer holds its intents during this check. On Raft, a quorum read barrier brings the participant view up to date for each affected group. This adds a round trip per participant group and depends on comparable transaction timestamps. It does not provide serializable predicate reads.
 
+SQL writers record conflicting UNIQUE and foreign key checks as deletes of
+reserved `constraint:v1:` keys in the same transaction. Each key identifies the
+constraint and a digest of its equality values. A child insert and the removal
+of its parent contend on the same key. Two child inserts referencing the same
+parent can also conflict. Retry the whole transaction on `40001`. Ordinary
+unique indexes still permit distinct NULLs. Existing rows need no backfill
+and the index layout stays unchanged. All coordinators must run the new code
+for this protection to apply. The timestamp and retention requirements above
+also apply to these records.
+
 Point reads and scans choose the greatest visible committed timestamp across the memtable and SSTables. A visible deletion at that timestamp hides older values even when those values reached a newer layer.
 
 Requesting `SERIALIZABLE` isolation or issuing `LOCK TABLE` inside a transaction returns SQLSTATE `0A000`. Applications can use that code to detect these unsupported operations.

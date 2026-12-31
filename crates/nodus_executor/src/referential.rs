@@ -576,6 +576,17 @@ impl MemExecutor {
             let Some(reference) = self.resolve_reference(tbl, constraint)? else {
                 continue;
             };
+            let Some(key) = key_tuple(row, &reference.child_positions) else {
+                continue;
+            };
+            let unchanged = old_row
+                .and_then(|old| key_tuple(old, &reference.child_positions))
+                .is_some_and(|old| same_key(&old, &key));
+            if unchanged {
+                continue;
+            }
+            // Reserve the dependency even if validation waits for COMMIT.
+            self.claim_reference(&ctx.session_id, &reference, &key)?;
             // A deferred key is checked when the transaction commits.
             if self.constraint_deferred(
                 &ctx.session_id,
@@ -584,15 +595,6 @@ impl MemExecutor {
                 reference.initially_deferred,
             ) {
                 self.note_deferred_write(&ctx.session_id, tbl.id);
-                continue;
-            }
-            let Some(key) = key_tuple(row, &reference.child_positions) else {
-                continue;
-            };
-            let unchanged = old_row
-                .and_then(|old| key_tuple(old, &reference.child_positions))
-                .is_some_and(|old| same_key(&old, &key));
-            if unchanged {
                 continue;
             }
             // A row may reference itself.
@@ -694,6 +696,9 @@ impl MemExecutor {
                 .collect();
             if gone.is_empty() {
                 continue;
+            }
+            for (key, _) in &gone {
+                self.claim_reference(&ctx.session_id, reference, key)?;
             }
             let mut child_removed = Vec::new();
             let mut child_changed = Vec::new();

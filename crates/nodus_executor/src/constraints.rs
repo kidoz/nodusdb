@@ -22,6 +22,7 @@ impl MemExecutor {
         // covered by the composite primary-key comparison below (a composite
         // PRIMARY KEY is stored as one primary index per column).
         let col_names: Vec<String> = tbl.columns.iter().map(|c| c.name.clone()).collect();
+        self.claim_unique_keys(ctx, tbl, new_row, &col_names)?;
         let mut unique_keys = Vec::new();
         // A `WITHOUT OVERLAPS` key: positions, nulls equality, the period's
         // position, and a partial index's predicate.

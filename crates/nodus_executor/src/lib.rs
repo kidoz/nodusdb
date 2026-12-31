@@ -22,6 +22,7 @@ mod alter_table;
 mod bits;
 pub mod bytea;
 mod column_stats;
+mod constraint_claims;
 mod constraints;
 mod cte_scope;
 mod cursors;

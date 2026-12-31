@@ -1172,7 +1172,16 @@ impl MemExecutor {
             );
         }
         for tbl in &targets {
+            let references = self.references_to(tbl)?;
             for (key, row) in self.scan_rows_keyed(tbl.id, &ctx.session_id)? {
+                crate::runtime_limits::step()?;
+                for reference in &references {
+                    if let Some(tuple) =
+                        crate::constraints::key_tuple(&row, &reference.parent_positions)
+                    {
+                        self.claim_reference(&ctx.session_id, reference, &tuple)?;
+                    }
+                }
                 self.remove_row(ctx, tbl, &key, &row)?;
             }
         }
