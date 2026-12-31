@@ -20,7 +20,7 @@ the answer is usually an existing crate.
 | `nodus_catalog` | Database, schema, table, index, and role descriptors; catalog reader/writer/store. |
 | `nodus_meta` | Durable cluster metadata: shard maps, placements, and the records the migration protocol writes. |
 | `nodus_temporal` | UTC metadata timestamps, compatibility with existing JSON records and PostgreSQL `TIME` formatting. Transaction clocks remain integers. |
-| `nodus_index` | Secondary index maintenance and backfill. |
+| `nodus_index` | Legacy standalone index codec/backfill crate — currently unused by the SQL executor. The executor maintains `i:` secondary-index keys itself, and those keys route to the `shard-meta` Raft group rather than per-table data groups. |
 
 ## Storage
 
@@ -39,7 +39,7 @@ the answer is usually an existing crate.
 | --- | --- |
 | `nodus_raftstore` | The `openraft` storage and network adapter, Raft snapshots, and the migration protocol's participant commands. |
 | `nodus_sharding` | Shard routing: routing snapshots, key and range location, split/merge/rebalance planning. |
-| `nodus_upgrade` | Rolling-upgrade state, feature gates, and cluster finalization. |
+| `nodus_upgrade` | Legacy in-memory upgrade model — unused by production crates. Durable upgrade state, feature gates, and cluster finalization live in `nodus_raftstore::upgrade` and `nodus_server::raft_upgrade`. |
 
 ## Security
 
@@ -62,7 +62,7 @@ the answer is usually an existing crate.
 
 | Crate | Owns |
 | --- | --- |
-| `nodus_server` | The server binary: admin HTTP API, multi-Raft wiring, session handling. Orchestration only — not a home for core database logic. |
+| `nodus_server` | Server library and binary: admin HTTP API, multi-Raft wiring, session handling. Currently also hosts cross-shard 2PC and tracked-transaction coordination (`raft_kv*`), `MultiRaftManager` group supervision, and V3 migration plan construction in admin handlers; new core protocol logic should be placed below `nodus_server` and called from thin handlers here. |
 | `nodus_cli` | Operator commands. Orchestration only, same rule. |
 | `nodus_config` | Node configuration loading and `NODUS_`-prefixed environment overrides. |
 | `nodus_common` | Primitives shared across crates, including versioned-record helpers. |

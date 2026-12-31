@@ -515,15 +515,17 @@ streaming range-compaction claim.
 | Abrupt exit before/after manifest publication recovers old or complete reclaimed state | `nodus_storage_lsm`: `abrupt_exit_during_reclamation_recovers_old_or_complete_state` |
 | Destination values survive and repeated source teardown leaves no source rows | `nodus_server`: `split_relocates_data_into_children_and_decommissions_the_source` |
 
-## Dormant migration recovery
+## Migration recovery
 
-The disabled migration protocol has separate Raft/LSM evidence:
+The journaled level-3 migration protocol (enabled after `migration-v3`
+finalization; public shard endpoints return `501` before then) has separate
+Raft/LSM evidence:
 `coordinator_resumes_after_abrupt_process_exit_before_ack` exits a subprocess
 without shutdown after acquire acknowledgement, then reopens the same LSM
 storage and resumes the coordinator from its journal. The real-TCP test
 `coordinator_journal_resumes_on_new_tcp_leader_without_acquire_ack` exercises
-leader loss at that boundary. These tests do not enable online migration or
-prove power-loss durability. See the [protocol and compatibility limits](../explanation/shard-migration-protocol.md).
+leader loss at that boundary. These tests do not prove power-loss durability
+for online migration. See the [protocol and compatibility limits](../explanation/shard-migration-protocol.md).
 
 ## Limitations
 

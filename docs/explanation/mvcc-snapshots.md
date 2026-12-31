@@ -3,8 +3,9 @@
 NSNP v2 can transfer complete retained user MVCC chains, including tombstones,
 pending puts/deletes and their physical transaction IDs. Readers accept v1 and
 v2. Production writers use v1 by default and can enable v2 through the
-[durable snapshot upgrade authority](upgrade-authority.md). Public shard migration
-remains disabled.
+[durable snapshot upgrade authority](upgrade-authority.md). Public shard
+initialization, split, merge, and rebalance return `501` before `migration-v3`
+finalization and run the journaled level-3 protocol once that level is finalized.
 
 ## Writer eligibility and compatibility
 
