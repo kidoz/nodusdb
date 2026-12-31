@@ -32,7 +32,7 @@ impl LsmKvEngine {
                     .ok_or_else(|| anyhow::anyhow!("snapshot size overflow"))?;
                 anyhow::ensure!(
                     size <= SNAPSHOT_MEMORY_LIMIT,
-                    "snapshot exceeds 128 MiB checkpoint memory limit"
+                    nodus_storage_api::snapshot::SnapshotTooLarge
                 );
                 merged
                     .entry(key)
@@ -58,17 +58,63 @@ impl LsmKvEngine {
         Ok(merged)
     }
 
+    // Called under the snapshot gate. Pin immutable file descriptors and
+    // copy only this scope's mutable rows before letting writers resume.
+    fn snapshot_sources(&self, scope: &SnapshotScope) -> Result<ChainMerge> {
+        let mut sources = Vec::new();
+        for table in self.sstables.read().unwrap().iter() {
+            sources.push(ScanSource::new(Box::new(table.iter()?)));
+        }
+        let mut memory = Vec::new();
+        let mut size = 0usize;
+        for (key, chain) in self
+            .memtable
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| scope.owns(k))
+        {
+            size = size
+                .saturating_add(chain_bytes(key, chain))
+                .saturating_add(64usize.saturating_mul(chain.versions.len()));
+            anyhow::ensure!(
+                size <= SNAPSHOT_MEMORY_LIMIT,
+                nodus_storage_api::snapshot::SnapshotTooLarge
+            );
+            memory.push((key.clone(), chain.clone()));
+        }
+        sources.push(ScanSource::new(Box::new(memory.into_iter().map(Ok))));
+        Ok(ChainMerge { sources })
+    }
+
     pub(super) fn export_snapshot_rows(&self, scope: &SnapshotScope) -> Result<Vec<SnapshotRow>> {
-        let _gate = self.snapshot_gate.write().unwrap();
-        self.snapshot_available()?;
-        Ok(self
-            .collect_snapshot(scope)?
-            .into_iter()
-            .map(|(key, chain)| SnapshotRow {
+        let sources = {
+            let _gate = self.snapshot_gate.write().unwrap();
+            self.snapshot_available()?;
+            self.snapshot_sources(scope)?
+        };
+        let mut rows = Vec::new();
+        let mut size = 0usize;
+        for item in sources {
+            let (key, mut chain) = item?;
+            if !scope.owns(&key) {
+                continue;
+            }
+            size = size
+                .saturating_add(chain_bytes(&key, &chain))
+                .saturating_add(64usize.saturating_mul(chain.versions.len()));
+            anyhow::ensure!(
+                size <= SNAPSHOT_MEMORY_LIMIT,
+                nodus_storage_api::snapshot::SnapshotTooLarge
+            );
+            chain.versions.sort_by_key(|v| (v.version, v.is_intent));
+            chain.versions.dedup();
+            rows.push(SnapshotRow {
                 key,
                 versions: chain.versions.into_iter().map(Into::into).collect(),
-            })
-            .collect())
+            });
+        }
+        Ok(rows)
     }
 
     fn delete_non_live_sstables(&self, dir: &Path) -> Result<()> {

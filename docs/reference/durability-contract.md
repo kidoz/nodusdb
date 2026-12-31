@@ -487,6 +487,14 @@ until reopen. These guarantees assume the authoritative manifest remains readabl
 | Restart enforces backup boundary; fresh full restores rows/indexes and excludes older WAL | `nodus_server`: `durable_checkpoint_backup_boundary_survives_restart_and_new_full_restores_rows` |
 | Local clock remains above installed timestamps after restart | `nodus_server`: `snapshot_reserves_clock_above_incoming_versions_across_restart` |
 
+A local build that exceeds the 128 MiB source or wire budget defers and
+retains the log. Watch free disk space and snapshot deferrals. The group may
+need to retain increasing amounts of log data until a snapshot fits. LSM
+export captures the in-memory rows and immutable file readers under the gate,
+then merges the readers outside the gate. The v2 encoder writes directly to a
+staging file while computing the digest. The scoped row set still occupies
+memory during encoding. Incoming snapshots retain their existing size checks.
+
 NSNP v2 preserves retained user history, tombstones and pending intent identities.
 The production writer enables v2 only after [verified durable finalization](../explanation/upgrade-authority.md).
 Before finalization it uses v1, which cannot represent those states; such builds

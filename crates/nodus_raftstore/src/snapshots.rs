@@ -346,8 +346,14 @@ impl NodusRaftStore {
         }
         if use_v2 {
             v2::canonicalize(&mut rows)?;
-            let encoded = v2::encode(&self.snapshot_group, &meta, catalog.is_some(), &rows)?;
-            artifact(writer.write_all(&encoded).await, "write snapshot")?;
+            v2::encode(
+                &mut writer,
+                &self.snapshot_group,
+                &meta,
+                catalog.is_some(),
+                &rows,
+            )
+            .await?;
         } else {
             let catalog_bytes = catalog.map(|c| serde_json::to_vec(&c)).transpose()?;
             artifact(

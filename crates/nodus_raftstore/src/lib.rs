@@ -1788,6 +1788,9 @@ impl RaftSnapshotBuilder<NodusTypeConfig> for NodusRaftStore {
                 if let Some(deferred) = e.downcast_ref::<snapshots::SnapshotDeferred>() {
                     tracing::debug!(reason = %deferred, "snapshot deferred");
                     self.deferral.record(deferred.0);
+                } else if e.is::<nodus_storage_api::snapshot::SnapshotTooLarge>() {
+                    tracing::warn!(group = %self.snapshot_group, "snapshot capacity exceeded; retaining Raft log");
+                    self.deferral.record("snapshot exceeds 128 MiB capacity");
                 } else if e
                     .downcast_ref::<snapshots::SnapshotArtifactError>()
                     .is_some()

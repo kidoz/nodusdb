@@ -5,6 +5,12 @@ use super::*;
 /// before publication instead of allowing unbounded memory growth.
 pub const SNAPSHOT_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 
+/// Build capacity is recoverable. Never use this for malformed input or
+/// a failed read, which must still stop publication and fail closed.
+#[derive(Debug, thiserror::Error)]
+#[error("snapshot exceeds 128 MiB checkpoint memory limit")]
+pub struct SnapshotTooLarge;
+
 #[derive(Clone, Default)]
 pub struct SnapshotScope {
     pub prefix: Vec<u8>,
@@ -76,10 +82,7 @@ pub fn check_snapshot_size(rows: &[SnapshotRow]) -> Result<()> {
         size = size
             .checked_add(row.memory_size())
             .ok_or_else(|| anyhow::anyhow!("snapshot size overflow"))?;
-        anyhow::ensure!(
-            size <= SNAPSHOT_MEMORY_LIMIT,
-            "snapshot exceeds 128 MiB checkpoint memory limit"
-        );
+        anyhow::ensure!(size <= SNAPSHOT_MEMORY_LIMIT, SnapshotTooLarge);
     }
     Ok(())
 }

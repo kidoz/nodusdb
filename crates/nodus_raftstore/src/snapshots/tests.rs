@@ -526,3 +526,42 @@ async fn catalog_snapshot_keeps_sql_history_and_legacy_clock_domains_separate() 
             .unwrap();
     assert!(legacy.get_database("first_sql").is_err());
 }
+
+#[tokio::test]
+async fn oversized_checkpoint_defers_without_advancing_or_stopping_apply() {
+    let kv = Arc::new(nodus_storage_lsm::LsmKvEngine::new());
+    let mut store = NodusRaftStore::with_kv(kv.clone()).unwrap();
+    // Bytes clones share their backing allocation.
+    let value = Bytes::from(vec![1; 1024 * 1024]);
+    for i in 1..=128u64 {
+        let txn = TxnId::new();
+        kv.write_intent(txn, Bytes::from(format!("row-{i}")), value.clone())
+            .unwrap();
+        kv.commit(txn, i).unwrap();
+    }
+    let snapshot = store.build_snapshot().await.unwrap();
+    assert!(snapshot.meta.last_log_id.is_none());
+    assert!(
+        store
+            .deferral()
+            .current()
+            .unwrap()
+            .reason
+            .contains("capacity")
+    );
+    let txn = TxnId::new();
+    let entry = Entry {
+        log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), 1),
+        payload: EntryPayload::Normal(ShardCommand::PutIntent {
+            txn_id: txn.0.to_string(),
+            key: b"later".to_vec(),
+            value: b"value".to_vec(),
+            shard_id: None,
+        }),
+    };
+    assert!(store.apply_to_state_machine(&[entry]).await.unwrap()[0].success);
+    assert_eq!(
+        kv.pending_intent_keys(txn),
+        vec![Bytes::from_static(b"later")]
+    );
+}

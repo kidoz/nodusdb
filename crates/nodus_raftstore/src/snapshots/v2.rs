@@ -87,58 +87,78 @@ fn validate_chain(row: &SnapshotRow) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn bytes(out: &mut Vec<u8>, bytes: &[u8]) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        out.len().saturating_add(bytes.len()).saturating_add(8 + 32) <= SNAPSHOT_MEMORY_LIMIT,
-        "snapshot exceeds 128 MiB wire limit"
-    );
-    out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-    out.extend_from_slice(bytes);
-    Ok(())
+/// Stream the frozen NSNP v2 framing into the staged artifact. The
+/// checksum covers every byte except its own trailer, exactly as on read.
+struct Encoder<'a> {
+    writer: &'a mut BufWriter<tokio::fs::File>,
+    digest: Sha256,
+    remaining: usize,
 }
 
-pub(super) fn encode(
+impl Encoder<'_> {
+    async fn raw(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or(nodus_storage_api::snapshot::SnapshotTooLarge)?;
+        self.digest.update(bytes);
+        artifact(self.writer.write_all(bytes).await, "write snapshot")?;
+        Ok(())
+    }
+
+    async fn integer(&mut self, n: u64) -> anyhow::Result<()> {
+        self.raw(&n.to_be_bytes()).await
+    }
+
+    async fn blob(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.integer(bytes.len() as u64).await?;
+        self.raw(bytes).await
+    }
+}
+
+pub(super) async fn encode(
+    writer: &mut BufWriter<tokio::fs::File>,
     group: &str,
     meta: &NodusSnapshotMeta,
     catalog: bool,
     rows: &[SnapshotRow],
-) -> anyhow::Result<Vec<u8>> {
-    let mut out = b"NSNP\0\x02".to_vec();
-    bytes(
-        &mut out,
-        &serde_json::to_vec(&Header {
-            group: group.into(),
-            meta: meta.clone(),
-            catalog,
-        })?,
-    )?;
-    out.extend_from_slice(&(rows.len() as u64).to_be_bytes());
+) -> anyhow::Result<()> {
+    let mut out = Encoder {
+        writer,
+        digest: Sha256::new(),
+        remaining: SNAPSHOT_MEMORY_LIMIT - 32,
+    };
+    out.raw(b"NSNP\0\x02").await?;
+    out.blob(&serde_json::to_vec(&Header {
+        group: group.into(),
+        meta: meta.clone(),
+        catalog,
+    })?)
+    .await?;
+    out.integer(rows.len() as u64).await?;
     for row in rows {
         validate_chain(row)?;
-        bytes(&mut out, &row.key)?;
-        out.extend_from_slice(&(row.versions.len() as u64).to_be_bytes());
+        out.blob(&row.key).await?;
+        out.integer(row.versions.len() as u64).await?;
         for v in &row.versions {
-            out.extend_from_slice(&v.version.to_be_bytes());
-            out.push(
-                u8::from(v.value.is_some())
-                    | (u8::from(v.txn_id.is_some()) << 1)
-                    | (u8::from(v.is_intent) << 2),
-            );
+            out.integer(v.version).await?;
+            let flags = u8::from(v.value.is_some())
+                | (u8::from(v.txn_id.is_some()) << 1)
+                | (u8::from(v.is_intent) << 2);
+            out.raw(&[flags]).await?;
             if let Some(txn) = v.txn_id {
-                out.extend_from_slice(txn.0.as_bytes());
+                out.raw(txn.0.as_bytes()).await?;
             }
             if let Some(value) = &v.value {
-                bytes(&mut out, value)?;
+                out.blob(value).await?;
             }
         }
     }
-    anyhow::ensure!(
-        out.len().saturating_add(32) <= SNAPSHOT_MEMORY_LIMIT,
-        "snapshot exceeds 128 MiB wire limit"
-    );
-    let digest = Sha256::digest(&out);
-    out.extend_from_slice(&digest);
-    Ok(out)
+    artifact(
+        out.writer.write_all(&out.digest.finalize()).await,
+        "write snapshot checksum",
+    )?;
+    Ok(())
 }
 
 fn integer(input: &mut Cursor<&[u8]>) -> anyhow::Result<u64> {
