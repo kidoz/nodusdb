@@ -1,7 +1,6 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::Context;
-use byteorder::{LittleEndian, ReadBytesExt};
 use crc32fast::hash as crc32;
 use nodus_storage_api::{Timestamp, TxnId};
 use rand::Rng;
@@ -328,6 +327,12 @@ fn read_records(path: &Path, cipher: Option<&Aes256Gcm>) -> anyhow::Result<WalRe
     scan_reader(path, BufReader::new(file), file_len, cipher)
 }
 
+fn read_u32_le(reader: &mut impl Read) -> std::io::Result<u32> {
+    let mut bytes = [0; 4];
+    reader.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
 fn scan_reader(
     path: &Path,
     mut reader: impl Read,
@@ -352,11 +357,9 @@ fn scan_reader(
         if file_len - valid_end < 8 {
             break;
         }
-        let len = reader
-            .read_u32::<LittleEndian>()
+        let len = read_u32_le(&mut reader)
             .map_err(|e| frame_error(format!("failed to read frame length: {e}")))?;
-        let crc = reader
-            .read_u32::<LittleEndian>()
+        let crc = read_u32_le(&mut reader)
             .map_err(|e| frame_error(format!("failed to read frame checksum: {e}")))?;
         if u64::from(len) > file_len - valid_end - 8 {
             break;
@@ -370,7 +373,7 @@ fn scan_reader(
             // successor frame, however, makes discarding this suffix unsafe.
             let remaining = file_len - valid_end - 8 - u64::from(len);
             if remaining >= 8 {
-                let next = reader.read_u32::<LittleEndian>()?;
+                let next = read_u32_le(&mut reader)?;
                 if u64::from(next) <= remaining - 8 {
                     return Err(frame_error("checksum mismatch before end of WAL".into()));
                 }
@@ -436,7 +439,6 @@ fn scan_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use byteorder::WriteBytesExt;
     use tempfile::NamedTempFile;
 
     #[test]
@@ -601,9 +603,9 @@ mod tests {
             .append(true)
             .open(path)
             .unwrap();
-        file.write_u32::<LittleEndian>(payload.len() as u32)
+        file.write_all(&(payload.len() as u32).to_le_bytes())
             .unwrap();
-        file.write_u32::<LittleEndian>(crc32(payload)).unwrap();
+        file.write_all(&crc32(payload).to_le_bytes()).unwrap();
         file.write_all(payload).unwrap();
         file.sync_data().unwrap();
     }
@@ -846,7 +848,7 @@ mod tests {
         // Crash mid-append: a torn frame claims 1000 payload bytes and stops.
         {
             let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-            f.write_u32::<LittleEndian>(1000).unwrap();
+            f.write_all(&1000u32.to_le_bytes()).unwrap();
             f.write_all(&[1, 2, 3, 4]).unwrap();
             f.sync_all().unwrap();
         }
