@@ -317,6 +317,7 @@ async fn sequential_upgrade_lifecycle_and_feature_gates() {
             "migration_v3": false,
             "write_batching": false,
             "transaction_authority": false,
+            "placement_cas": false,
             "transactional_ddl": false
         })
     );

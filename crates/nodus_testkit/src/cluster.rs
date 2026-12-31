@@ -429,7 +429,7 @@ impl ClusterFixture {
             .map(|node| node.node_id)
             .collect::<Vec<_>>();
         let seed = self.nodes[0].http_addr().parse()?;
-        if target == "transactional-ddl-v6" {
+        if matches!(target, "transactional-ddl-v6" | "placement-cas-v7") {
             crate::upgrade::finalize_through(
                 seed,
                 Some(ADMIN_TOKEN),
@@ -439,9 +439,21 @@ impl ClusterFixture {
             .await?;
             self.wait_for_local_cluster_version(5).await?;
         }
+        if target == "placement-cas-v7" {
+            crate::upgrade::finalize_through(
+                seed,
+                Some(ADMIN_TOKEN),
+                &members,
+                "transactional-ddl-v6",
+            )
+            .await?;
+            self.wait_for_local_cluster_version(6).await?;
+        }
         crate::upgrade::finalize_through(seed, Some(ADMIN_TOKEN), &members, target).await?;
         if target == "transactional-ddl-v6" {
             self.wait_for_local_cluster_version(6).await?;
+        } else if target == "placement-cas-v7" {
+            self.wait_for_local_cluster_version(7).await?;
         }
         Ok(())
     }

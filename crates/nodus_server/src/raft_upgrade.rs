@@ -41,6 +41,8 @@ impl RaftUpgradeCoordinator {
             || record.cluster_version >= upgrade::MAX_CLUSTER_VERSION
         {
             serde_json::Value::Null
+        } else if record.cluster_version >= upgrade::TRANSACTIONAL_DDL_LEVEL {
+            upgrade::PLACEMENT_TARGET.into()
         } else if record.cluster_version >= upgrade::TXN_AUTHORITY_LEVEL {
             upgrade::TRANSACTIONAL_DDL_TARGET.into()
         } else if record.cluster_version >= 4 {
@@ -53,6 +55,7 @@ impl RaftUpgradeCoordinator {
             upgrade::TARGET.into()
         };
         value["feature_gates"] = serde_json::json!({
+            "placement_cas": record.cluster_version >= upgrade::PLACEMENT_LEVEL,
             "mvcc_snapshots": record.cluster_version >= 2,
             "migration_v3": record.cluster_version >= 3,
             "write_batching": record.cluster_version >= 4,
@@ -78,6 +81,7 @@ impl RaftUpgradeCoordinator {
             3 => upgrade::WRITE_BATCH_TARGET,
             4 => upgrade::TXN_AUTHORITY_TARGET,
             5 => upgrade::TRANSACTIONAL_DDL_TARGET,
+            6 => upgrade::PLACEMENT_TARGET,
             _ => "",
         };
         ensure!(
@@ -152,6 +156,11 @@ impl RaftUpgradeCoordinator {
                         )
                         .await?
                 };
+                // Fail before proposing. A target-level log entry cannot be
+                // replicated to an older reader, even if apply would reject it.
+                if old.cluster_version >= upgrade::TRANSACTIONAL_DDL_LEVEL {
+                    upgrade::require_reader_for_level(&report, old.cluster_version + 1)?;
+                }
                 // Preserve the established authority command representation.
                 let mut report = report;
                 report.admission_version = 0;

@@ -1,9 +1,11 @@
 # Cluster upgrade authority
 
 The production server starts at compatibility level 1 and enables NSNP v2,
-shard migration, write batching, tracked transactions, and transactional DDL only after their explicit, verified
+shard migration, write batching, tracked transactions, transactional DDL and
+conditional rebalance only after their explicit, verified
 finalizations. The sequential targets are **`snapshot-v2`**, **`migration-v3`**,
-**`write-batching-v4`**, **`transaction-authority-v5`**, and **`transactional-ddl-v6`**. Meta membership is frozen while an upgrade is in
+**`write-batching-v4`**, **`transaction-authority-v5`**, **`transactional-ddl-v6`**
+and **`placement-cas-v7`**. Meta membership is frozen while an upgrade is in
 flight; after finalization, verified additive admission can introduce new
 voters. Feature finalization does not establish general rolling-binary or
 executable-downgrade compatibility.
@@ -37,7 +39,9 @@ and HTTP downgrade is prohibited. Reports must echo the fresh challenge and
 match the requested numeric node ID, supported authority version and snapshot
 version. Activation also requires `migration_version >= 4` for level 3 and
 `write_batch_version >= 4` for level 4, and authenticated
-`txn_authority_version >= 1` for level 5 and version 2 for level 6. Missing, duplicate, unknown, stale or
+`txn_authority_version >= 1` for level 5 and version 2 for level 6.
+Level 7 additionally requires `migration_version >= 5`.
+Missing, duplicate, unknown, stale or
 incompatible reports cannot enable the requested target. Start also probes every
 member, because every recipient must already read the new authority command
 before it enters the Raft log.
@@ -63,11 +67,12 @@ Use the existing authenticated `/api/v1/upgrade` API on the meta leader:
 
 1. `GET /api/v1/upgrade` to inspect phase, revision, cluster level, membership,
    reports, the next target, and the `mvcc_snapshots`, `migration_v3`,
-   `write_batching`, `transaction_authority`, and `transactional_ddl` feature gates.
+   `write_batching`, `transaction_authority`, `transactional_ddl` and `placement_cas` feature gates.
 2. `POST /api/v1/upgrade/start?target=snapshot-v2` to verify readers and persist
    `RollingNodes`. After level 2 is finalized, use `target=migration-v3`; after
    level 3 is finalized, use `target=write-batching-v4`; after level 4, use
-   `target=transaction-authority-v5`, then `target=transactional-ddl-v6`. Skipping a target or
+   `target=transaction-authority-v5`, then `target=transactional-ddl-v6`,
+   then `target=placement-cas-v7`. Skipping a target or
    supplying any other target string is rejected.
 3. `POST /api/v1/upgrade/node-upgraded?node=<numeric-member-id>` to refresh reports
    from **all** members and persist `ReadyToFinalize`. The name supplied by the
@@ -195,6 +200,19 @@ rollback work at every level.
 
 Level 6 freezes the legacy image at `\x00catalog\x00state`. Each new SQL or admin catalog commit writes a version at `\x00catalog\x00sql_state`. A reader uses the SQL version visible at its snapshot timestamp, or the last legacy image if its snapshot predates the first SQL version. This keeps replica-local timestamps assigned during replay of older Raft entries from obscuring later SQL commits. A v2 Raft snapshot carries both histories. Point-in-time restore first filters WAL commits at the requested target, then selects the catalog from the resulting state. See [backup contracts](../reference/backup-contracts.md).
 
+## Conditional rebalance (`placement-cas-v7`)
+
+After level 6, upgrade every voter and learner to a binary reporting migration
+reader 5 or later. Use the same authenticated upgrade flow to finalize level 7.
+Until finalization the rebalance API still uses the earlier placement command.
+After finalization the meta leader proposes the observed shard map, expected
+placements and requested nodes. Apply checks the current membership and
+migration state before comparing and publishing placements. A stale plan fails
+without overwriting another operator's changes. Retry the request on the meta
+leader to obtain a fresh plan. An already applied plan with the same map and
+desired placements succeeds on retry. Unconditional placement writes are
+disabled at this level.
+
 ## Adding members after finalization
 
 Deploy the admission-v1 reader to **every existing voter and learner** before
@@ -213,6 +231,7 @@ The finalized base authority stays immutable. A separate version 1 ledger at
    required by the finalized cluster level. At level 4 this includes
    `write_batch_version >= 4` on every existing member and the candidate.
    Level 5 additionally requires authenticated `txn_authority_version >= 1`. Level 6 requires version 2.
+   Level 7 also requires `migration_version >= 5`.
    Replicate the reserved ID/address, candidate report, operation UUID and
    original membership.
 2. Add the candidate as a learner and wait for catch-up. Re-probe all members with

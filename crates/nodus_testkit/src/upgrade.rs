@@ -34,6 +34,7 @@ pub(crate) async fn finalize_through(
         "write-batching-v4",
         "transaction-authority-v5",
         "transactional-ddl-v6",
+        "placement-cas-v7",
     ];
     let last = targets
         .iter()

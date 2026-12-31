@@ -313,7 +313,11 @@ matrix (below) passes on a finalized level-3 fixture:
    `POST /api/v1/shards/{table}/rebalance?nodes=1,2` is a guarded, atomic
    placements write through the meta group (round-robin by start key over the
    given live roster members), refused while any migration journal could still
-   drive routing changes. If placements later stop implying universal
+   drive routing changes. Starting at finalized [level 7](upgrade-authority.md#conditional-rebalance-placement-cas-v7),
+   the meta group rechecks the map, roster, migration state and expected
+   placements at apply time. A stale request must be retried with a fresh plan.
+   Earlier levels can still overwrite a concurrent placement change.
+   If placements later stop implying universal
    replication, this rung must be revisited as a real data-movement operation
    through the V3 journal.
 

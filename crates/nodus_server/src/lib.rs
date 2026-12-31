@@ -2154,7 +2154,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             report.migration_version,
-            Some(nodus_raftstore::upgrade::MIGRATION_VERSION)
+            Some(nodus_raftstore::upgrade::PLACEMENT_READER)
         );
         let error = transport
             .forward_write(&addr.to_string(), "shard-x", &migration_cmd, "r2")

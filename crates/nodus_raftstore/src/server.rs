@@ -413,6 +413,15 @@ async fn write(
     headers: HeaderMap,
     Json(cmd): Json<ShardCommand>,
 ) -> impl axum::response::IntoResponse {
+    // Rebalance is an authenticated admin operation on the meta leader.
+    // Never admit the new log variant through the generic write forwarder.
+    if matches!(cmd, ShardCommand::RebalanceV7(_)) {
+        return (
+            StatusCode::FORBIDDEN,
+            "rebalance requires the meta leader admin endpoint",
+        )
+            .into_response();
+    }
     let participant_clear = matches!(
         cmd,
         ShardCommand::TxnParticipantV1(crate::txn_participant::CommandV1 {

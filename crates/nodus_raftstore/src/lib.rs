@@ -42,6 +42,7 @@ pub mod network;
 pub mod proposal;
 mod purge;
 pub mod read_barrier;
+pub mod rebalance;
 pub mod server;
 mod snapshots;
 pub use snapshots::v2::SnapshotCompatibility;
@@ -350,6 +351,8 @@ pub enum ShardCommand {
         timestamp: u64,
         mutation: Box<ShardCommand>,
     },
+    /// Compare and publish the placement projection after level 7.
+    RebalanceV7(rebalance::PlanV7),
 }
 
 impl ShardCommand {
@@ -393,6 +396,7 @@ impl ShardCommand {
             },
             Self::PutIntent { .. } | Self::IndexPutIntent { .. } => "put_intent",
             Self::DeleteIntent { .. } | Self::IndexDeleteIntent { .. } => "delete_intent",
+            Self::RebalanceV7(_) => "rebalance",
             Self::CommitTxn { .. } => "commit",
             Self::AbortTxn { .. } => "abort",
             Self::PrepareTxn { .. } | Self::EpochPrepareV2 { .. } => "prepare",
@@ -1257,6 +1261,14 @@ impl NodusRaftStore {
                 success: false,
                 error: Some("catalog intents require a tracked transaction".into()),
             });
+        }
+        if matches!(
+            cmd,
+            ShardCommand::RebalanceV7(_) | ShardCommand::UpdateShardPlacements(_)
+        ) && let Some(result) = rebalance::apply(sm, cmd).map_err(|e| {
+            StorageIOError::write_state_machine(AnyError::error(format!("rebalance: {e:#}")))
+        })? {
+            return Ok(result);
         }
         if let ShardCommand::TxnResolutionV1(command) = cmd {
             let response = if self.snapshot_group != "shard-meta" {

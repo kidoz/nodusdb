@@ -290,7 +290,24 @@ fn sequential_lifecycle_restarts_after_finalized_and_reaches_level_four() {
         assert_eq!(consensus_level(&ddl), TRANSACTIONAL_DDL_LEVEL);
     }
     assert_eq!(ddl.cluster_version, TRANSACTIONAL_DDL_LEVEL);
-    assert!(transition(&ddl, &command(&ddl, OperationV1::Start), &roster(), 17).is_err());
+    let mut placement = ddl;
+    for (index, action) in [
+        (17, OperationV1::Start),
+        (18, OperationV1::Refresh),
+        (19, OperationV1::Finalize),
+    ] {
+        placement = transition(&placement, &command(&placement, action), &roster(), index).unwrap();
+    }
+    assert_eq!(placement.cluster_version, PLACEMENT_LEVEL);
+    assert!(
+        transition(
+            &placement,
+            &command(&placement, OperationV1::Start),
+            &roster(),
+            20
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -486,7 +503,7 @@ fn base_authority_bytes_match_reader_that_discards_admission_capability() {
                 .iter()
                 .map(|r| r.migration_version)
                 .collect::<Vec<_>>(),
-            vec![Some(MIGRATION_VERSION); 3]
+            vec![Some(PLACEMENT_READER); 3]
         );
         assert_eq!(
             cmd.reports
@@ -609,4 +626,43 @@ fn earlier_rollback_apply_keeps_the_historical_reader_result() {
             }
         );
     }
+}
+
+#[test]
+fn placement_upgrade_requires_new_migration_reader_on_every_member() {
+    let mut old = finalized_two();
+    old.cluster_version = TRANSACTIONAL_DDL_LEVEL;
+    let cmd = command(&old, OperationV1::Start);
+    let next = old.revision + 1;
+    for member in 0..cmd.reports.len() {
+        let mut stale = cmd.clone();
+        stale.reports[member].migration_version = Some(MIGRATION_VERSION);
+        assert!(
+            transition(&old, &stale, &roster(), next)
+                .unwrap_err()
+                .to_string()
+                .contains("placement-cas-v7")
+        );
+    }
+    let started = transition(&old, &cmd, &roster(), next).unwrap();
+    assert_eq!(started.cluster_version, TRANSACTIONAL_DDL_LEVEL);
+    assert_eq!(consensus_level(&started), PLACEMENT_LEVEL);
+    let ready = transition(
+        &started,
+        &command(&started, OperationV1::Refresh),
+        &roster(),
+        next + 1,
+    )
+    .unwrap();
+    let mut stale = command(&ready, OperationV1::Finalize);
+    stale.reports[2].migration_version = Some(MIGRATION_VERSION);
+    assert!(transition(&ready, &stale, &roster(), next + 2).is_err());
+    let finalized = transition(
+        &ready,
+        &command(&ready, OperationV1::Finalize),
+        &roster(),
+        next + 2,
+    )
+    .unwrap();
+    assert_eq!(finalized.cluster_version, PLACEMENT_LEVEL);
 }

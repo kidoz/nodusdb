@@ -343,3 +343,36 @@ async fn journaled_snapshot_restores_one_side_of_a_distributed_ddl_commit() -> R
     }
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[serial_test::serial]
+async fn placement_upgrade_rebalances_a_live_cluster_and_preserves_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let certs = nodus_testkit::write_test_certs(dir.path());
+    let cluster = ClusterFixture::start_cluster_mtls(3, &certs, |_| {}).await?;
+    cluster.upgrade_to("placement-cas-v7").await?;
+    let writer = cluster.pg_client(0).await?;
+    writer
+        .batch_execute("CREATE TABLE placed (id INT PRIMARY KEY)")
+        .await?;
+    init_first_shard(&cluster, "placed").await?;
+    insert_after_routing(&writer, "INSERT INTO placed VALUES (1), (2)").await?;
+    let info = cluster
+        .admin_get(0, "/api/v1/catalog/table?name=placed")
+        .await?;
+    let id = info["id"].as_str().context("missing table")?;
+    let response = post_to_meta_leader(
+        &cluster,
+        &format!("/api/v1/shards/{id}/rebalance?nodes=2,1"),
+    )
+    .await?;
+    ensure!(
+        response["assignments"][0]["node"] == "2",
+        "unexpected rebalance {response}"
+    );
+    assert_eq!(
+        ids(&writer, "SELECT id FROM placed ORDER BY id").await?,
+        [1, 2]
+    );
+    Ok(())
+}

@@ -2682,8 +2682,48 @@ async fn shards_rebalance(
     // off-reactor.
     let shards = state.shards.clone();
     let nodes_for_task = nodes.clone();
-    let result =
-        tokio::task::spawn_blocking(move || shards.rebalance(table_id, &nodes_for_task)).await;
+    let level = match nodus_raftstore::upgrade::read(state.manager.base_kv().as_ref()) {
+        Ok(authority) => authority.cluster_version,
+        Err(e) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let manager = state.manager.clone();
+    let result = tokio::spawn(async move {
+        if level < nodus_raftstore::upgrade::PLACEMENT_LEVEL {
+            return tokio::task::spawn_blocking(move || {
+                shards.rebalance(table_id, &nodes_for_task)
+            })
+            .await?;
+        }
+        let plan = tokio::task::spawn_blocking(move || {
+            anyhow::Ok(nodus_raftstore::rebalance::PlanV7 {
+                map: shards.shard_map(table_id)?,
+                expected: shards.try_placements()?,
+                nodes: nodes_for_task,
+            })
+        })
+        .await??;
+        let assigned = plan.assignments()?;
+        let command = nodus_raftstore::ShardCommand::RebalanceV7(plan);
+        command.check_proposal_size()?;
+        let raft = manager
+            .get(crate::multi_raft::META_SHARD)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("meta group unavailable"))?;
+        let reply = raft.client_write(command).await?.data;
+        anyhow::ensure!(
+            reply.success,
+            "{}",
+            reply.error.unwrap_or_else(|| "rebalance rejected".into())
+        );
+        Ok(assigned)
+    })
+    .await;
     match result {
         Ok(Ok(assigned)) => {
             reconcile_shards(&state).await;
@@ -2693,6 +2733,9 @@ async fn shards_rebalance(
                 .collect();
             Json(json!({ "rebalanced": true, "nodes": nodes, "assignments": assignments }))
                 .into_response()
+        }
+        Ok(Err(e)) if level >= nodus_raftstore::upgrade::PLACEMENT_LEVEL => {
+            (StatusCode::CONFLICT, Json(json!({"error": e.to_string()}))).into_response()
         }
         Ok(Err(e)) => Json(json!({ "error": e.to_string() })).into_response(),
         Err(e) => Json(json!({ "error": format!("task failed: {e}") })).into_response(),

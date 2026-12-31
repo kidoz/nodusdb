@@ -19,7 +19,7 @@ pub const WRITE_BATCH_TARGET: &str = "write-batching-v4";
 /// Cluster-compatibility level activated by finalizing `MIGRATION_TARGET`.
 /// Level 3 is inert scaffolding: every migration fence stays in effect.
 pub const MIGRATION_LEVEL: u64 = 3;
-/// Migration protocol capability reported by this binary.
+/// Minimum migration capability for the original V3 journal.
 pub const MIGRATION_VERSION: u64 = 4;
 pub const WRITE_BATCH_LEVEL: u64 = 4;
 pub const WRITE_BATCH_VERSION: u64 = 4;
@@ -30,7 +30,10 @@ pub const TRANSACTIONAL_DDL_TARGET: &str = "transactional-ddl-v6";
 pub const TRANSACTIONAL_DDL_LEVEL: u64 = 6;
 /// Transaction reader v2 publishes a committed SQL catalog image on apply.
 pub const CATALOG_TXN_READER: u64 = 2;
-pub const MAX_CLUSTER_VERSION: u64 = TRANSACTIONAL_DDL_LEVEL;
+pub const PLACEMENT_TARGET: &str = "placement-cas-v7";
+pub const PLACEMENT_LEVEL: u64 = 7;
+pub const PLACEMENT_READER: u64 = 5;
+pub const MAX_CLUSTER_VERSION: u64 = PLACEMENT_LEVEL;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProbeV1 {
@@ -75,6 +78,12 @@ pub fn require_txn_reader(report: &CapabilityV1) -> Result<()> {
 }
 
 pub fn require_reader_for_level(report: &CapabilityV1, level: u64) -> Result<()> {
+    if level >= PLACEMENT_LEVEL {
+        ensure!(
+            report.migration_version >= Some(PLACEMENT_READER),
+            "placement-cas-v7 requires migration reader 5 on every voter and learner"
+        );
+    }
     if level >= TRANSACTIONAL_DDL_LEVEL {
         ensure!(
             report.txn_authority_version >= Some(CATALOG_TXN_READER),
@@ -118,7 +127,7 @@ impl CapabilityV1 {
             snapshot_version: 2,
             ready_for_finalize: false,
             admission_version: 1,
-            migration_version: Some(MIGRATION_VERSION),
+            migration_version: Some(PLACEMENT_READER),
             write_batch_version: Some(WRITE_BATCH_VERSION),
             txn_authority_version: Some(CATALOG_TXN_READER),
             catalog_transition_applied: false,
