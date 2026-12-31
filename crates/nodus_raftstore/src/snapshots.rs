@@ -590,7 +590,7 @@ impl NodusRaftStore {
             last_membership: meta.last_membership.clone(),
             last_purged: sm.last_purged,
         };
-        let ts = self.meta.as_ref().map_or(0, |store| store.next_ts());
+        let ts = self.meta.as_ref().map_or(Ok(0), |store| store.next_ts())?;
         let pointers = vec![
             SnapshotRow::committed(
                 Bytes::from_static(RAFT_APPLIED_KEY),

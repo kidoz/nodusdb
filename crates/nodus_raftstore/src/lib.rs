@@ -620,27 +620,38 @@ struct RaftMetaStore {
 }
 
 impl RaftMetaStore {
-    fn new(kv: Arc<dyn KvEngine>) -> Self {
-        Self {
+    fn new(kv: Arc<dyn KvEngine>) -> anyhow::Result<Self> {
+        // This group's clock is independent of the SQL clock. Include log
+        // tombstones so replacing a truncated index after a backward clock
+        // step cannot leave the new entry hidden behind an older delete.
+        let high = kv.max_committed_version(KeyRange {
+            start: Bytes::from_static(b"\x00raft\x00"),
+            end: Bytes::from_static(b"\x00raft\x01"),
+        })?;
+        anyhow::ensure!(high < u64::MAX, "Raft metadata timestamp exhausted");
+        Ok(Self {
             kv,
-            last_ts: AtomicU64::new(0),
-        }
+            last_ts: AtomicU64::new(high),
+        })
     }
 
-    fn next_ts(&self) -> u64 {
+    fn next_ts(&self) -> anyhow::Result<u64> {
         let wall = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0);
         loop {
             let last = self.last_ts.load(Ordering::SeqCst);
-            let next = wall.max(last + 1);
+            let next = wall.max(
+                last.checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("Raft metadata timestamp exhausted"))?,
+            );
             if self
                 .last_ts
                 .compare_exchange(last, next, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                return next;
+                return Ok(next);
             }
         }
     }
@@ -650,7 +661,7 @@ impl RaftMetaStore {
         let result = (|| {
             self.kv
                 .write_intent(txn, Bytes::copy_from_slice(key), Bytes::from(value))?;
-            self.kv.commit(txn, self.next_ts())?;
+            self.kv.commit(txn, self.next_ts()?)?;
             Ok(())
         })();
         if result.is_err() {
@@ -663,7 +674,7 @@ impl RaftMetaStore {
         let txn = TxnId::new();
         let result = (|| {
             self.kv.delete_intent(txn, Bytes::copy_from_slice(key))?;
-            self.kv.commit(txn, self.next_ts())?;
+            self.kv.commit(txn, self.next_ts()?)?;
             Ok(())
         })();
         if result.is_err() {
@@ -688,7 +699,7 @@ impl RaftMetaStore {
                 self.kv
                     .write_intent(txn, Bytes::from(key), Bytes::from(value))?;
             }
-            self.kv.commit(txn, self.next_ts())?;
+            self.kv.commit(txn, self.next_ts()?)?;
             Ok(())
         })();
         if result.is_err() {
@@ -958,7 +969,7 @@ impl NodusRaftStore {
         snapshot_dir: PathBuf,
     ) -> anyhow::Result<Self> {
         let _ = std::fs::create_dir_all(&snapshot_dir);
-        let meta = Arc::new(RaftMetaStore::new(kv.clone()));
+        let meta = Arc::new(RaftMetaStore::new(kv.clone())?);
         let mut log = meta.load_log()?;
         let vote = meta.load_vote()?;
         let mut applied = meta.load_applied()?;
@@ -2109,6 +2120,48 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn clock_regression_cannot_undo_votes_or_replacement_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || Arc::new(nodus_storage_lsm::LsmKvEngine::with_wal(dir.path(), None).unwrap());
+        let kv = open();
+        let future = nodus_storage_api::wallclock_micros() + 60_000_000;
+        let old = RaftMetaStore::new(kv.clone()).unwrap();
+        old.last_ts.store(future, Ordering::SeqCst);
+        old.save_vote(&Vote::new(3, 1)).unwrap();
+        old.append_entries(&[blank_entry(3, 1)]).unwrap();
+        old.delete_entry(1).unwrap();
+        kv.flush().unwrap();
+        drop(old);
+        drop(kv);
+
+        let mut store = NodusRaftStore::with_kv_at(open(), dir.path().join("snap")).unwrap();
+        store.save_vote(&Vote::new(4, 2)).await.unwrap();
+        store.append_to_log(vec![blank_entry(4, 1)]).await.unwrap();
+        store
+            .apply_to_state_machine(&[blank_entry(4, 1)])
+            .await
+            .unwrap();
+        drop(store);
+        let mut store = NodusRaftStore::with_kv_at(open(), dir.path().join("snap")).unwrap();
+        assert_eq!(store.read_vote().await.unwrap(), Some(Vote::new(4, 2)));
+        let id = blank_entry(4, 1).log_id;
+        assert_eq!(
+            store.try_get_log_entries(1..=1).await.unwrap()[0].log_id,
+            id
+        );
+        assert_eq!(store.last_applied_state().await.unwrap().0, Some(id));
+        store.purge_logs_upto(id).await.unwrap();
+        drop(store);
+        let mut store = NodusRaftStore::with_kv_at(open(), dir.path().join("snap")).unwrap();
+        assert_eq!(
+            store.get_log_state().await.unwrap().last_purged_log_id,
+            Some(id)
+        );
+        assert!(store.try_get_log_entries(1..=1).await.unwrap().is_empty());
+        assert_eq!(store.last_applied_state().await.unwrap().0, Some(id));
+    }
+
     /// Vote, log, and applied-state written through one store are recovered by a
     /// fresh store over the same `KvEngine` — i.e. a node's consensus state
     /// survives a restart.
@@ -2656,7 +2709,7 @@ mod tests {
         }
         // Simulate the torn durability: the applied-state record survived, but
         // the log entries (separate KV records) did not.
-        let meta = RaftMetaStore::new(kv.clone());
+        let meta = RaftMetaStore::new(kv.clone()).unwrap();
         meta.delete_entry(1).unwrap();
         meta.delete_entry(2).unwrap();
 
@@ -2760,7 +2813,7 @@ mod tests {
             .unwrap();
         let published = store.build_snapshot().await.unwrap().meta;
         drop(store);
-        let durable = RaftMetaStore::new(kv.clone());
+        let durable = RaftMetaStore::new(kv.clone()).unwrap();
         let mut applied = durable.load_applied().unwrap();
         applied.last_purged = Some(blank_entry(8, 15003).log_id);
         durable.save_applied(&applied).unwrap();
@@ -2805,7 +2858,7 @@ mod tests {
         }
         // Simulate the torn durability: the applied pointer (@3) and the
         // snapshot descriptor (@2) survived, but the log entries did not.
-        let meta = RaftMetaStore::new(kv.clone());
+        let meta = RaftMetaStore::new(kv.clone()).unwrap();
         for index in 1..=3 {
             meta.delete_entry(index).unwrap();
         }
@@ -2825,6 +2878,7 @@ mod tests {
         );
         assert!(
             RaftMetaStore::new(kv.clone())
+                .unwrap()
                 .load_snapshot_meta()
                 .unwrap()
                 .is_none(),
@@ -2881,7 +2935,7 @@ mod tests {
             let snapshot = store.build_snapshot().await.unwrap();
             snapshot_id = snapshot.meta.snapshot_id.clone();
         }
-        let meta = RaftMetaStore::new(kv.clone());
+        let meta = RaftMetaStore::new(kv.clone()).unwrap();
         for index in 1..=3 {
             meta.delete_entry(index).unwrap();
         }

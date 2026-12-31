@@ -1167,6 +1167,30 @@ impl KvEngine for LsmKvEngine {
         Ok(self.visible_at(key, u64::MAX)?.map(|v| v.version))
     }
 
+    fn max_committed_version(&self, range: KeyRange) -> Result<Timestamp> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        self.snapshot_available()?;
+        let mem = self.memtable.read().unwrap();
+        let mut max = 0;
+        let mut observe = |chain: &VersionChain| {
+            if let Some(v) = chain.visible_at(u64::MAX) {
+                max = max.max(v.version);
+            }
+        };
+        for (_, chain) in mem.range(range.start.clone()..range.end.clone()) {
+            observe(chain);
+        }
+        for table in self.sstables.read().unwrap().iter() {
+            for item in table.range_iter(&range.start, range.end.clone())? {
+                let (key, chain) = item?;
+                if key >= range.start {
+                    observe(&chain);
+                }
+            }
+        }
+        Ok(max)
+    }
+
     fn scan(
         &self,
         range: KeyRange,

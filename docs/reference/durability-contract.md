@@ -40,6 +40,7 @@ is what the commit-acknowledgement ordering rests on.
 
 | Scenario (crash residue) | Validated by |
 | --- | --- |
+| Restart with a backward clock preserves votes, replaced log entries, applied state and purges | `nodus_raftstore` test `clock_regression_cannot_undo_votes_or_replacement_logs` |
 | Torn or partial trailing WAL record | `nodus_storage_lsm`: `torn_wal_tail_does_not_prevent_recovery` |
 | Torn WAL tail truncates at recovery, and commits acknowledged after that recovery survive the next power cut | `nodus_storage_wal`: `recover_truncates_a_torn_tail_so_later_appends_stay_replayable`; `nodus_storage_lsm`: `powercut_tests::torn_wal_tail_recovers_and_later_commits_survive_the_next_power_cut` |
 | Power cut after acknowledged commits, cut at every byte of the unsynced WAL tail (clean and torn variants) | `nodus_storage_lsm`: `powercut_tests::acknowledged_commits_survive_power_cut_at_every_byte_of_the_unsynced_tail` |
@@ -310,6 +311,12 @@ Invalid or unavailable checkpoint metadata prevents cleanup. This uses the
 existing manifest format and does not require upgrade finalization.
 
 ## Raft log purge
+
+On open, the group seeds its metadata clock from the greatest committed
+version under its Raft key prefix, including tombstones. Each subsequent
+version exceeds that value even when the wall clock moves backwards.
+Opening requires a scan of the group's metadata and fails on an unreadable
+history or an exhausted timestamp.
 
 A follower receiving a snapshot can receive its purge request before the
 state-machine worker installs the snapshot. The follower retains the old logs

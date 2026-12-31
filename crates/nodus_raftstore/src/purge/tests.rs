@@ -169,7 +169,7 @@ async fn seed(kv: Arc<dyn KvEngine>, dir: PathBuf, count: u64) -> NodusRaftStore
 // Read persisted records directly first: constructor recovery reconciliation
 // must not mask a mismatch between the tombstones and the purge watermark.
 async fn assert_prefix(kv: Arc<dyn KvEngine>, dir: PathBuf, count: u64, purged: u64) {
-    let meta = RaftMetaStore::new(kv.clone());
+    let meta = RaftMetaStore::new(kv.clone()).unwrap();
     assert_eq!(
         meta.load_applied().unwrap().last_membership.log_id(),
         &Some(entry(1).log_id)
@@ -411,7 +411,7 @@ async fn benchmark_purge_commits() {
         if batched {
             store.purge_logs_upto(entry(4000).log_id).await.unwrap();
         } else {
-            let meta = RaftMetaStore::new(kv.clone());
+            let meta = RaftMetaStore::new(kv.clone()).unwrap();
             for index in 1..=4000 {
                 meta.delete_checked(&log_key(index)).unwrap();
             }

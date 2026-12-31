@@ -217,6 +217,13 @@ pub trait KvEngine: Send + Sync {
         Ok(Box::new(self.scan(range, read_ts)?.take(limit)))
     }
 
+    /// Highest committed timestamp in a range, including tombstones. A zero
+    /// high-water mark permits a first positive timestamp in an empty range.
+    fn max_committed_version(&self, range: KeyRange) -> Result<Timestamp> {
+        self.scan_versions(range, 0, u64::MAX)?
+            .try_fold(0, |max, row| Ok(max.max(row?.version)))
+    }
+
     /// The timestamp of the most recent committed put or deletion.
     fn latest_version(&self, key: &[u8]) -> Result<Option<Timestamp>> {
         let mut end = key.to_vec();
@@ -570,6 +577,13 @@ impl KvEngine for NamespacedKvEngine {
                 }
             })
         })))
+    }
+
+    fn max_committed_version(&self, range: KeyRange) -> Result<Timestamp> {
+        self.inner.max_committed_version(KeyRange {
+            start: self.physical_key(&range.start),
+            end: self.physical_key(&range.end),
+        })
     }
 
     fn latest_version(&self, key: &[u8]) -> Result<Option<Timestamp>> {

@@ -19,7 +19,7 @@ impl RaftMetaStore {
                 Bytes::from_static(RAFT_APPLIED_KEY),
                 Bytes::from(state),
             )?;
-            self.kv.commit(txn, self.next_ts())?;
+            self.kv.commit(txn, self.next_ts()?)?;
             Ok(())
         })();
         if result.is_err() {
