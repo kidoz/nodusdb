@@ -186,17 +186,17 @@ impl Metrics {
     pub fn register(registry: &mut Registry) -> Self {
         let m = Metrics::default();
         registry.register(
-            "nodus_queries_total",
+            "nodus_queries",
             "Total SQL queries processed",
             m.queries_total.clone(),
         );
         registry.register(
-            "nodus_query_errors_total",
+            "nodus_query_errors",
             "Total SQL queries that returned an error",
             m.query_errors_total.clone(),
         );
         registry.register(
-            "nodus_pgwire_connections_total",
+            "nodus_pgwire_connections",
             "Total accepted pgwire connections",
             m.pgwire_connections_total.clone(),
         );
@@ -206,12 +206,12 @@ impl Metrics {
             m.active_sessions.clone(),
         );
         registry.register(
-            "nodus_vacuum_reclaimed_total",
+            "nodus_vacuum_reclaimed",
             "Total MVCC versions reclaimed by background GC",
             m.vacuum_reclaimed_total.clone(),
         );
         registry.register(
-            "nodus_slow_queries_total",
+            "nodus_slow_queries",
             "Total queries exceeding the slow-query threshold",
             m.slow_queries_total.clone(),
         );
@@ -221,22 +221,22 @@ impl Metrics {
             m.query_latency_seconds.clone(),
         );
         registry.register(
-            "nodus_cross_shard_commits_total",
+            "nodus_cross_shard_commits",
             "Cross-shard transactions committed via two-phase commit",
             m.cross_shard_commits_total.clone(),
         );
         registry.register(
-            "nodus_cross_shard_aborts_total",
+            "nodus_cross_shard_aborts",
             "Cross-shard transactions aborted because a participant could not prepare",
             m.cross_shard_aborts_total.clone(),
         );
         registry.register(
-            "nodus_txn_recoveries_total",
+            "nodus_txn_recoveries",
             "Cross-shard commits re-driven by startup recovery",
             m.txn_recoveries_total.clone(),
         );
         registry.register(
-            "nodus_linearizable_reads_total",
+            "nodus_linearizable_reads",
             "Reads that performed a linearizable Raft ReadIndex barrier before scanning",
             m.linearizable_reads_total.clone(),
         );
@@ -251,7 +251,7 @@ impl Metrics {
             m.shard_groups_unavailable.clone(),
         );
         registry.register(
-            "nodus_janitor_aborts_total",
+            "nodus_janitor_aborts",
             "Historical automatic intent aborts; uncertain-owner sweeps do not abort",
             m.janitor_aborts_total.clone(),
         );
@@ -266,7 +266,7 @@ impl Metrics {
             m.janitor_uncertain_transactions.clone(),
         );
         registry.register(
-            "nodus_raft_commands_total",
+            "nodus_raft_commands",
             "Routed Raft commands by command kind and result",
             m.raft_commands_total.clone(),
         );
@@ -291,7 +291,7 @@ impl Metrics {
             m.commit_batch_wait_seconds.clone(),
         );
         registry.register(
-            "nodus_commit_batch_fallbacks_total",
+            "nodus_commit_batch_fallbacks",
             "Commit batches bypassed for a fixed fallback reason",
             m.commit_batch_fallbacks_total.clone(),
         );
@@ -311,7 +311,7 @@ impl Metrics {
             m.raft_log_serialized_bytes.clone(),
         );
         registry.register(
-            "nodus_snapshot_deferrals_total",
+            "nodus_snapshot_deferrals",
             "Snapshot builds deferred per group",
             m.snapshot_deferrals_total.clone(),
         );
@@ -321,7 +321,7 @@ impl Metrics {
             m.snapshot_deferred_seconds.clone(),
         );
         registry.register(
-            "nodus_raft_snapshot_builds_total",
+            "nodus_raft_snapshot_builds",
             "Successful newly published Raft snapshot builds per group",
             m.raft_snapshot_builds_total.clone(),
         );
@@ -341,7 +341,7 @@ impl Metrics {
             m.raft_router_queue_high_water.clone(),
         );
         registry.register(
-            "nodus_raft_router_overloads_total",
+            "nodus_raft_router_overloads",
             "Raft router submissions rejected because the in-flight bound was reached",
             m.raft_router_overloads_total.clone(),
         );
@@ -371,7 +371,7 @@ impl Metrics {
             m.lsm_sstables.clone(),
         );
         registry.register(
-            "nodus_lsm_flushes_total",
+            "nodus_lsm_flushes",
             "Completed non-empty LSM flushes by result",
             m.lsm_flushes_total.clone(),
         );
@@ -381,7 +381,7 @@ impl Metrics {
             m.lsm_flush_seconds.clone(),
         );
         registry.register(
-            "nodus_lsm_compactions_total",
+            "nodus_lsm_compactions",
             "Completed real LSM compactions by result",
             m.lsm_compactions_total.clone(),
         );
@@ -758,26 +758,28 @@ mod tests {
         prometheus_client::encoding::text::encode(&mut buf, &registry).unwrap();
         // prometheus-client appends its own `_total` to counter samples.
         assert!(buf.contains("nodus_queries_total"));
-        assert!(buf.contains("nodus_janitor_aborts_total_total 2"));
+        assert!(buf.contains("nodus_janitor_aborts_total 2"));
         assert!(buf.contains("nodus_janitor_uncertain_transactions 3"));
-        assert!(buf.contains(
-            "nodus_raft_commands_total_total{command=\"commit_batch\",result=\"success\"} 1"
-        ));
+        assert!(
+            buf.contains(
+                "nodus_raft_commands_total{command=\"commit_batch\",result=\"success\"} 1"
+            )
+        );
         assert!(buf.contains(
             "nodus_raft_dispatch_seconds_count{command=\"commit_batch\",result=\"success\"} 1"
         ));
         assert!(buf.contains("nodus_intent_batch_operations_count 1"));
         assert!(buf.contains("nodus_commit_batch_size_count 1"));
         assert!(buf.contains("nodus_commit_batch_wait_seconds_count 1"));
-        assert!(buf.contains("nodus_commit_batch_fallbacks_total_total{reason=\"queue_full\"} 1"));
-        assert!(buf.contains("nodus_raft_router_overloads_total_total 1"));
+        assert!(buf.contains("nodus_commit_batch_fallbacks_total{reason=\"queue_full\"} 1"));
+        assert!(buf.contains("nodus_raft_router_overloads_total 1"));
         assert!(
             buf.contains("nodus_commit_latency_seconds_count{mode=\"batch\",result=\"success\"} 1")
         );
         assert!(buf.contains("nodus_raft_log_entries{group=\"shard-meta\"} 42"));
         assert!(buf.contains("nodus_raft_log_serialized_bytes{group=\"shard-meta\"} 4096"));
-        assert!(buf.contains("nodus_snapshot_deferrals_total_total{group=\"shard-meta\"} 1"));
-        assert!(buf.contains("nodus_raft_snapshot_builds_total_total{group=\"shard-meta\"} 1"));
+        assert!(buf.contains("nodus_snapshot_deferrals_total{group=\"shard-meta\"} 1"));
+        assert!(buf.contains("nodus_raft_snapshot_builds_total{group=\"shard-meta\"} 1"));
         assert!(buf.contains("nodus_raft_snapshot_build_seconds_count{group=\"shard-meta\"} 1"));
         assert!(buf.contains("nodus_raft_snapshot_build_seconds_sum{group=\"shard-meta\"} 0.025"));
     }
@@ -805,9 +807,9 @@ mod tests {
         assert!(buf.contains("nodus_lsm_memtable_bytes 512"));
         assert!(buf.contains("nodus_lsm_memtable_high_water_bytes 1024"));
         assert!(buf.contains("nodus_lsm_sstables 2"));
-        assert!(buf.contains("nodus_lsm_flushes_total_total{result=\"success\"} 1"));
+        assert!(buf.contains("nodus_lsm_flushes_total{result=\"success\"} 1"));
         assert!(buf.contains("nodus_lsm_flush_seconds_count{result=\"success\"} 1"));
-        assert!(buf.contains("nodus_lsm_compactions_total_total{result=\"success\"} 1"));
+        assert!(buf.contains("nodus_lsm_compactions_total{result=\"success\"} 1"));
         assert!(buf.contains("nodus_lsm_compaction_seconds_count{result=\"success\"} 1"));
     }
 }

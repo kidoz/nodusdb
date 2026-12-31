@@ -41,7 +41,7 @@ async fn applied_puts(server: &TestServer) -> u64 {
         .text()
         .await
         .unwrap();
-    let sample = r#"nodus_raft_commands_total_total{command="put_intent",result="success"} "#;
+    let sample = r#"nodus_raft_commands_total{command="put_intent",result="success"} "#;
     metrics
         .lines()
         .find_map(|line| line.strip_prefix(sample))

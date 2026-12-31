@@ -373,7 +373,7 @@ fn metric(samples: &MetricSamples, name: &str) -> Option<f64> {
 fn snapshot_builds(samples: &MetricSamples, group: &str) -> f64 {
     metric(
         samples,
-        &format!("nodus_raft_snapshot_builds_total_total{{group=\"{group}\"}}"),
+        &format!("nodus_raft_snapshot_builds_total{{group=\"{group}\"}}"),
     )
     .unwrap_or(0.0)
 }
@@ -598,7 +598,7 @@ async fn wait_for_compaction(cluster: &ClusterFixture) -> Result<Value> {
         let compactions: f64 = samples
             .iter()
             .filter(|(name, _)| {
-                name.starts_with("nodus_lsm_compactions_total_total")
+                name.starts_with("nodus_lsm_compactions_total")
                     && name.contains("result=\"success\"")
             })
             .map(|(_, value)| *value)

@@ -171,7 +171,7 @@ The latest successful sweep updates these Prometheus samples:
 | --- | --- |
 | `nodus_pending_intents` | Observed pending transaction/group sets on groups led here; this counts sets, not individual keys. |
 | `nodus_janitor_uncertain_transactions` | Old sets retained because no authoritative owner/decision resolution is available. |
-| `nodus_janitor_aborts_total_total` | Existing historical abort counter, retained under its published sample name; inspection-only sweeps do not increase it. |
+| `nodus_janitor_aborts_total` | Existing historical abort counter; inspection-only sweeps do not increase it. |
 
 Sweeps log a summary when old uncertain sets remain. Metrics are observations,
 not death proofs, and locally visible decisions can lag a remote coordinator.

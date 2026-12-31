@@ -669,7 +669,7 @@ mod tests {
         let samples = parse_prometheus_samples(
             "# HELP ignored text\n\
              nodus_raft_log_entries{group=\"shard-meta\"} 42\n\
-             nodus_queries_total_total 7.5\n\
+             nodus_queries_total 7.5\n\
              invalid_line\n\
              nodus_nan NaN\n",
         );
@@ -677,7 +677,7 @@ mod tests {
             samples["nodus_raft_log_entries{group=\"shard-meta\"}"],
             42.0
         );
-        assert_eq!(samples["nodus_queries_total_total"], 7.5);
+        assert_eq!(samples["nodus_queries_total"], 7.5);
         assert_eq!(samples.len(), 2);
     }
 
