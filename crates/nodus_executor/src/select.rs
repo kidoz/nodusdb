@@ -93,10 +93,52 @@ impl MemExecutor {
         };
         let types = seed_out.types.clone();
 
+        const MAX_RECURSIVE_ROWS: usize = 10_000_000;
+        let cancel_err = || {
+            anyhow::Error::msg(
+                crate::error_fields::DbError::new("canceling statement due to user request")
+                    .code("57014")
+                    .into_text(),
+            )
+        };
+        let timeout_limit_us = session_env::setting("statement_timeout")
+            .and_then(|t| crate::session_vars::duration_millis(&t))
+            .filter(|ms| *ms > 0)
+            .and_then(|ms| i64::try_from(ms).ok())
+            .and_then(|ms| ms.checked_mul(1_000));
+        let timeout_started = session_env::with(|e| e.map(|env| env.statement_micros))
+            .unwrap_or_else(session_env::wall_micros);
+        let check_runtime_limits = |check_timeout: bool| -> Result<()> {
+            if ctx.cancellation.as_ref().is_some_and(|f| f()) {
+                return Err(cancel_err());
+            }
+            if check_timeout
+                && let Some(limit_us) = timeout_limit_us
+                && session_env::wall_micros().saturating_sub(timeout_started) >= limit_us
+            {
+                return Err(anyhow::Error::msg(
+                    crate::error_fields::DbError::new(
+                        "canceling statement due to statement timeout",
+                    )
+                    .code("57014")
+                    .into_text(),
+                ));
+            }
+            Ok(())
+        };
+
         let mut result: Vec<Vec<Value>> = seed_out.rows.into_iter().map(|r| r.values).collect();
         let mut working = result.clone();
+        if result.len() > MAX_RECURSIVE_ROWS {
+            return Err(anyhow::Error::msg(
+                crate::error_fields::DbError::new("WITH RECURSIVE produced too many rows")
+                    .code("54000")
+                    .into_text(),
+            ));
+        }
         let mut guard = 0u32;
         while !working.is_empty() {
+            check_runtime_limits(true)?;
             guard += 1;
             if guard > 10_000 {
                 anyhow::bail!("WITH RECURSIVE did not terminate within 10000 iterations");
@@ -119,7 +161,10 @@ impl MemExecutor {
             let iter = self.execute_logical_inner(ctx, recursive_term.clone())?;
 
             let mut new_rows: Vec<Vec<Value>> = Vec::new();
-            for r in iter.rows {
+            for (idx, r) in iter.rows.into_iter().enumerate() {
+                if idx % 256 == 0 {
+                    check_runtime_limits(true)?;
+                }
                 let vals = r.values;
                 if all {
                     new_rows.push(vals);
@@ -127,6 +172,13 @@ impl MemExecutor {
                 {
                     new_rows.push(vals);
                 }
+            }
+            if result.len().saturating_add(new_rows.len()) > MAX_RECURSIVE_ROWS {
+                return Err(anyhow::Error::msg(
+                    crate::error_fields::DbError::new("WITH RECURSIVE produced too many rows")
+                        .code("54000")
+                        .into_text(),
+                ));
             }
             result.extend(new_rows.iter().cloned());
             working = new_rows;
@@ -4380,4 +4432,100 @@ fn expand_whole_rows(
             other => other,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+    use nodus_audit::MemoryAuditSink;
+    use std::sync::Arc;
+
+    #[test]
+    fn recursive_cte_honors_cancellation_flag() {
+        let (exec, cat) = MemExecutor::shared(Arc::new(MemoryAuditSink::new()));
+        let admin = cat
+            .create_role(nodus_catalog::CreateRoleRequest {
+                id: nodus_catalog::PrincipalId::new(),
+                name: "admin".into(),
+                principal_type: nodus_catalog::PrincipalType::User,
+                database_id: None,
+                attributes: Default::default(),
+            })
+            .unwrap();
+        cat.grant_privilege(nodus_catalog::GrantPrivilegeRequest {
+            id: nodus_catalog::GrantId::new(),
+            principal_id: admin.id,
+            resource: nodus_catalog::ResourceRef::System,
+            privilege: "ALL".into(),
+            grantable: false,
+            grantor: None,
+        })
+        .unwrap();
+        let base_ctx = ExecutionContext {
+            session_id: "avail_cte".into(),
+            principal_id: admin.id,
+            active_roles: vec![],
+            authz_catalog_version: 1,
+            ..Default::default()
+        };
+        let run_sql = |ctx: &ExecutionContext, sql: &str| {
+            let mut stmts = nodus_sql::parse_sql(sql).unwrap();
+            let plan = plan_statement(&stmts.remove(0), &[]).unwrap();
+            Executor::execute_logical(&*exec, ctx, plan)
+        };
+        run_sql(
+            &base_ctx,
+            "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5) SELECT * FROM r",
+        )
+        .unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let cancel_ctx = ExecutionContext {
+            cancellation: Some(Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 5
+            })),
+            ..base_ctx.clone()
+        };
+        let err = run_sql(
+            &cancel_ctx,
+            "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) SELECT * FROM r",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("canceling statement due to user request"),
+            "{err}"
+        );
+        assert!(
+            crate::error_fields(&err)
+                .iter()
+                .any(|(k, v)| *k == "code" && *v == "57014"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn recursive_cte_normal_fixpoint_still_works() {
+        let run = crate::dml_join_tests::session();
+        let out = run("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 5) SELECT sum(i) FROM r").unwrap();
+        assert_eq!(out.rows.len(), 1);
+    }
+
+    #[test]
+    fn recursive_cte_respects_statement_timeout_during_run() {
+        let run = crate::dml_join_tests::session();
+        run("SET statement_timeout = '50ms'").unwrap();
+        let start = std::time::Instant::now();
+        let err =
+            run("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) SELECT * FROM r")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("canceling statement due to statement timeout"),
+            "got error: {err} after {:?}",
+            start.elapsed()
+        );
+        assert!(start.elapsed().as_secs() < 5);
+    }
 }

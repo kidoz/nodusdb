@@ -3686,26 +3686,58 @@ fn dispatch(name: &str, args: &[Value]) -> Option<Value> {
                 None => session_unavailable(name),
             }
         }
-        // Sleeps no longer than the statement may still run.
+        // Sleeps no longer than the statement may still run, in short chunks so
+        // timeout and user cancellation are checked throughout the sleep.
         "PG_SLEEP" if arity(1) => {
-            let seconds = num(arg(0))?.min(1e9);
-            let limit = session_env::setting("statement_timeout")
-                .and_then(|t| crate::session_vars::duration_millis(&t))
-                .filter(|ms| *ms > 0);
-            let started = session_time(|e| e.statement_micros)?;
-            let remaining = limit.map(|ms| {
-                (ms as i64 * 1_000 - (session_env::wall_micros() - started)).max(0) as f64 / 1e6
-            });
-            match remaining {
-                Some(remaining) if remaining < seconds => {
-                    std::thread::sleep(std::time::Duration::from_secs_f64(remaining));
-                    raise("canceling statement due to statement timeout")
-                }
-                _ => {
-                    if seconds > 0.0 {
-                        std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+            let seconds = num(arg(0))?;
+            if !seconds.is_finite() || seconds < 0.0 {
+                raise(crate::error_fields::DbError::new(format!(
+                    "invalid value for parameter of pg_sleep: {seconds}"
+                ))
+                .code("22023")
+                .into_text())
+            } else {
+                let seconds = seconds.min(1e9);
+                let limit = session_env::setting("statement_timeout")
+                    .and_then(|t| crate::session_vars::duration_millis(&t))
+                    .filter(|ms| *ms > 0)
+                    .and_then(|ms| i64::try_from(ms).ok())
+                    .and_then(|ms| ms.checked_mul(1_000));
+                let started = session_time(|e| e.statement_micros)
+                    .unwrap_or_else(session_env::wall_micros);
+                let timer = std::time::Instant::now();
+                loop {
+                    if session_env::query_cancelled() {
+                        break raise(crate::error_fields::DbError::new(
+                            "canceling statement due to user request",
+                        )
+                        .code("57014")
+                        .into_text());
                     }
-                    crate::session_functions::void()
+                    let used_us = session_env::wall_micros().saturating_sub(started);
+                    if let Some(limit_us) = limit
+                        && used_us >= limit_us
+                    {
+                        break raise(crate::error_fields::DbError::new(
+                            "canceling statement due to statement timeout",
+                        )
+                        .code("57014")
+                        .into_text());
+                    }
+                    let remaining_sleep = seconds - timer.elapsed().as_secs_f64();
+                    if remaining_sleep <= 0.0 {
+                        break crate::session_functions::void();
+                    }
+                    let mut chunk = remaining_sleep.min(0.05);
+                    if let Some(limit_us) = limit {
+                        let remaining_timeout = (limit_us - used_us).max(0) as f64 / 1e6;
+                        chunk = chunk.min(remaining_timeout);
+                    }
+                    if chunk > 0.0 {
+                        std::thread::sleep(std::time::Duration::from_secs_f64(chunk));
+                    } else {
+                        std::thread::yield_now();
+                    }
                 }
             }
         }

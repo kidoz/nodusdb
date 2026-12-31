@@ -3432,6 +3432,17 @@ fn assignment_value(value: &sqlparser::ast::Expr, params: &[Value]) -> Result<Sc
 /// or that names a column, is an error rather than NULL.
 fn values_cell(e: &sqlparser::ast::Expr, params: &[Value]) -> Result<Value> {
     use sqlparser::ast::Expr;
+    fn calls_pg_sleep(expr: &ScalarExpr) -> bool {
+        match expr {
+            ScalarExpr::Function { name, .. }
+                if name.eq_ignore_ascii_case("PG_SLEEP")
+                    || name.to_ascii_uppercase().ends_with(".PG_SLEEP") =>
+            {
+                true
+            }
+            _ => expr.children().into_iter().any(calls_pg_sleep),
+        }
+    }
     if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
         && let Some(v) = expr_to_value(e, params)
     {
@@ -3441,6 +3452,9 @@ fn values_cell(e: &sqlparser::ast::Expr, params: &[Value]) -> Result<Value> {
         .ok_or_else(|| anyhow::anyhow!("Unsupported VALUES expression: {e}"))?;
     if references_column(&expr) {
         anyhow::bail!("column \"{e}\" does not exist");
+    }
+    if calls_pg_sleep(&expr) {
+        anyhow::bail!("pg_sleep is not allowed in VALUES list constants");
     }
     let expr = crate::result_types::check_integer_ranges(&expr, &|_: &str| None);
     let value = eval_scalar_expr(&expr, &[], &[]);
@@ -3608,4 +3622,35 @@ fn maintenance_target(target: &str) -> Result<(Option<Vec<String>>, bool, bool)>
         }
     }
     Ok(((!tables.is_empty()).then_some(tables), analyze, verbose))
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+
+    fn plan_sql(sql: &str) -> anyhow::Result<LogicalPlan> {
+        let stmts = nodus_sql::parse_sql(sql).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        plan_statement(&stmts[0], &[])
+    }
+
+    #[test]
+    fn values_cell_constant_folding_keeps_pure_expressions() {
+        let plan = plan_sql("insert into avail_values_t values (1 + 2), ('a' || 'b')").unwrap();
+        let LogicalPlan::Insert { values_list, .. } = plan else {
+            panic!("expected Insert plan, got {plan:?}");
+        };
+        assert!(values_list.iter().any(|row| row.contains(&Value::Int(3))));
+    }
+
+    #[test]
+    fn values_cell_rejects_pg_sleep_at_plan_time() {
+        for sql in [
+            "insert into avail_values_t values (pg_sleep(30))",
+            "insert into avail_values_t values (1 + pg_sleep(30))",
+            "insert into avail_values_t values (pg_catalog.pg_sleep(30))",
+        ] {
+            let err = plan_sql(sql).unwrap_err().to_string();
+            assert!(err.contains("pg_sleep is not allowed"), "sql={sql}: {err}");
+        }
+    }
 }

@@ -61,6 +61,8 @@ pub(crate) struct SessionEnv {
         std::sync::Arc<dyn nodus_storage_api::KvEngine>,
         nodus_storage_api::Timestamp,
     )>,
+    /// Per-query cancellation check for cooperative waits such as `pg_sleep`.
+    pub(crate) cancellation: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 thread_local! {
@@ -113,6 +115,14 @@ pub(crate) fn with_setting<R>(name: &str, value: String, f: impl FnOnce() -> R) 
     });
     crate::user_types::forget_found();
     result
+}
+
+/// Whether the running query has been cancelled through its execution context.
+pub(crate) fn query_cancelled() -> bool {
+    with(|env| {
+        env.and_then(|e| e.cancellation.as_ref())
+            .is_some_and(|check| check())
+    })
 }
 
 /// The effective value of a run-time setting, or `None` if it is unknown.

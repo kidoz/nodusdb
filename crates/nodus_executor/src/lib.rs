@@ -872,6 +872,7 @@ impl MemExecutor {
             catalog: Some(self.catalog_reader.clone()),
             types: Some(self.types_catalog.clone()),
             storage: Some((self.kv.clone(), read_ts)),
+            cancellation: ctx.cancellation.clone(),
         }
     }
 

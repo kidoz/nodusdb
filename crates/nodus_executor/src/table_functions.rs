@@ -127,7 +127,7 @@ impl MemExecutor {
                     .map_err(|e| anyhow::anyhow!(e))?;
                 (vec![ty], values.into_iter().map(|v| vec![v]).collect())
             }
-            "generate_series" => generate_series_rows(&args),
+            "generate_series" => generate_series_rows(&args)?,
             "jsonb_array_elements" => json_array_elements_rows(&args, false),
             "jsonb_path_query" | "jsonb_path_query_tz" => {
                 let rows = crate::functions::jsonpath_query_rows(&args)?;
@@ -423,21 +423,83 @@ fn multirange_unnest_rows(args: &[Value]) -> (Vec<String>, Vec<Vec<Value>>) {
 }
 
 /// `generate_series(start, stop[, step])` over integers (step defaults to 1).
-fn generate_series_rows(args: &[Value]) -> (Vec<String>, Vec<Vec<Value>>) {
-    let start = args.first().and_then(value_as_i64);
-    let stop = args.get(1).and_then(value_as_i64);
-    let step = args.get(2).and_then(value_as_i64).unwrap_or(1);
-    let mut rows = Vec::new();
-    if let (Some(start), Some(stop)) = (start, stop)
-        && step != 0
-    {
-        let mut n = start;
-        while (step > 0 && n <= stop) || (step < 0 && n >= stop) {
-            rows.push(vec![Value::Int(n)]);
-            n += step;
-        }
+fn generate_series_rows(args: &[Value]) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+    const MAX_SERIES_ROWS: usize = 10_000_000;
+    let types = vec!["INTEGER".to_string()];
+    if !(2..=3).contains(&args.len()) {
+        return Err(anyhow::Error::msg(
+            crate::error_fields::DbError::new(
+                "function generate_series requires two or three arguments",
+            )
+            .code("42883")
+            .into_text(),
+        ));
     }
-    (vec!["INTEGER".to_string()], rows)
+    if args.iter().any(|a| matches!(a, Value::Null)) {
+        return Ok((types, Vec::new()));
+    }
+    let invalid_text = |s: &str| {
+        anyhow::Error::msg(
+            crate::error_fields::DbError::new(format!(
+                "invalid input syntax for type bigint: \"{s}\""
+            ))
+            .code("22P02")
+            .into_text(),
+        )
+    };
+    let arg_i64 = |v: &Value| -> Result<i64> {
+        match v {
+            Value::Int(i) => Ok(*i),
+            Value::Float(f) => {
+                if !f.is_finite() || *f >= 9223372036854775808.0 || *f < -9223372036854775808.0 {
+                    Err(anyhow::Error::msg(
+                        crate::error_fields::DbError::new(format!(
+                            "cannot convert {} to bigint",
+                            crate::render(v)
+                        ))
+                        .code("22003")
+                        .into_text(),
+                    ))
+                } else {
+                    Ok(*f as i64)
+                }
+            }
+            Value::Numeric(d) => d.to_i64().ok_or_else(|| invalid_text(&crate::render(v))),
+            Value::Text(s) => s.trim().parse::<i64>().map_err(|_| invalid_text(s)),
+            other => Err(invalid_text(&crate::render(other))),
+        }
+    };
+    let start = arg_i64(&args[0])?;
+    let stop = arg_i64(&args[1])?;
+    let step = match args.get(2) {
+        Some(v) => arg_i64(v)?,
+        None => 1,
+    };
+    if step == 0 {
+        return Err(anyhow::Error::msg(
+            crate::error_fields::DbError::new("step size cannot equal zero")
+                .code("22023")
+                .into_text(),
+        ));
+    }
+    let mut rows = Vec::new();
+    let mut n = start;
+    while (step > 0 && n <= stop) || (step < 0 && n >= stop) {
+        if rows.len() >= MAX_SERIES_ROWS {
+            return Err(anyhow::Error::msg(
+                crate::error_fields::DbError::new("generate_series produced too many rows")
+                    .code("54000")
+                    .into_text(),
+            ));
+        }
+        rows.push(vec![Value::Int(n)]);
+        // A step that would wrap `i64` ends the series cleanly after the last row.
+        let Some(next) = n.checked_add(step) else {
+            break;
+        };
+        n = next;
+    }
+    Ok((types, rows))
 }
 
 /// `jsonb_array_elements(arr)` / `jsonb_array_elements_text(arr)`: one row per
@@ -1580,5 +1642,175 @@ fn json_to_value(j: &serde_json::Value) -> Value {
         }
         serde_json::Value::String(s) => Value::Text(s.clone()),
         other => Value::Jsonb(other.clone()),
+    }
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+
+    fn series_values(args: &[Value]) -> Result<Vec<i64>> {
+        generate_series_rows(args).map(|(_, rows)| {
+            rows.into_iter()
+                .map(|r| match r.first() {
+                    Some(Value::Int(i)) => *i,
+                    _ => 0,
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn generate_series_zero_step_errors_22023() {
+        let err = generate_series_rows(&[Value::Int(1), Value::Int(5), Value::Int(0)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("step size cannot equal zero"), "{err}");
+        assert!(
+            crate::error_fields(&err)
+                .iter()
+                .any(|(k, v)| *k == "code" && *v == "22023")
+        );
+    }
+
+    #[test]
+    fn generate_series_invalid_args_error_22p02() {
+        for args in [
+            vec![Value::Text("abc".into()), Value::Int(5), Value::Int(1)],
+            vec![Value::Int(1), Value::Int(5), Value::Text("abc".into())],
+            vec![Value::Int(1), Value::Bool(true), Value::Int(1)],
+        ] {
+            let err = generate_series_rows(&args).unwrap_err().to_string();
+            assert!(
+                crate::error_fields(&err)
+                    .iter()
+                    .any(|(k, v)| *k == "code" && *v == "22P02")
+            );
+        }
+        // Numeric text arguments still work.
+        assert_eq!(
+            series_values(&[
+                Value::Text("1".into()),
+                Value::Text("3".into()),
+                Value::Text("1".into()),
+            ])
+            .unwrap(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn generate_series_null_args_yield_no_rows() {
+        assert!(
+            series_values(&[Value::Null, Value::Int(3), Value::Int(1)])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            series_values(&[Value::Int(1), Value::Int(3), Value::Null])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn generate_series_near_i64_limits_terminates_without_wrapping() {
+        assert_eq!(
+            series_values(&[
+                Value::Int(9223372036854775806),
+                Value::Int(9223372036854775807),
+                Value::Int(2),
+            ])
+            .unwrap(),
+            vec![9223372036854775806]
+        );
+        assert_eq!(
+            series_values(&[Value::Int(i64::MIN), Value::Int(i64::MIN), Value::Int(-2)]).unwrap(),
+            vec![i64::MIN]
+        );
+        assert_eq!(
+            series_values(&[Value::Int(i64::MAX), Value::Int(i64::MAX), Value::Int(1)]).unwrap(),
+            vec![i64::MAX]
+        );
+    }
+
+    #[test]
+    fn generate_series_directions_and_values_preserved() {
+        assert_eq!(
+            series_values(&[Value::Int(1), Value::Int(5)]).unwrap(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            series_values(&[Value::Int(5), Value::Int(1), Value::Int(-1)]).unwrap(),
+            vec![5, 4, 3, 2, 1]
+        );
+        assert!(
+            series_values(&[Value::Int(5), Value::Int(1), Value::Int(1)])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            series_values(&[Value::Int(1), Value::Int(5), Value::Int(-1)])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pg_sleep_rejects_nonfinite_and_negative_seconds() {
+        for seconds in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.5] {
+            crate::eval_error::reset();
+            let out = crate::functions::call("PG_SLEEP", &[Value::Float(seconds)]);
+            assert_eq!(out, Value::Null);
+            let err = crate::eval_error::check()
+                .expect_err("pg_sleep domain error must be recorded")
+                .to_string();
+            assert!(
+                crate::error_fields(&err)
+                    .iter()
+                    .any(|(k, v)| *k == "code" && *v == "22023"),
+                "{err}"
+            );
+        }
+        crate::eval_error::reset();
+        let _ = crate::functions::call("PG_SLEEP", &[Value::Float(0.0)]);
+        assert!(crate::eval_error::check().is_ok());
+    }
+
+    #[test]
+    fn pg_sleep_respects_statement_timeout_in_chunks() {
+        let run = crate::dml_join_tests::session();
+        run("SET statement_timeout = '50ms'").unwrap();
+        let start = std::time::Instant::now();
+        let err = run("SELECT pg_sleep(2)").unwrap_err().to_string();
+        assert!(
+            err.contains("canceling statement due to statement timeout"),
+            "{err}"
+        );
+        assert!(start.elapsed().as_secs_f64() < 1.5);
+    }
+
+    #[test]
+    fn pg_sleep_stops_on_user_cancellation() {
+        let (exec, _cat) =
+            crate::MemExecutor::shared(std::sync::Arc::new(nodus_audit::MemoryAuditSink::new()));
+        let ctx = crate::ExecutionContext {
+            session_id: "pg_sleep_cancel".into(),
+            cancellation: Some(std::sync::Arc::new(|| true)),
+            ..Default::default()
+        };
+        let _env = crate::session_env::install(exec.session_env(&ctx));
+        crate::eval_error::reset();
+        let start = std::time::Instant::now();
+        let out = crate::functions::call("PG_SLEEP", &[Value::Float(30.0)]);
+        assert_eq!(out, Value::Null);
+        let err = crate::eval_error::check()
+            .expect_err("cancelled pg_sleep records an error")
+            .to_string();
+        assert!(
+            err.contains("canceling statement due to user request"),
+            "{err}"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }
