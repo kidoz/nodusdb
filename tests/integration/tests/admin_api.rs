@@ -842,6 +842,33 @@ async fn admin_role_and_grant_api_round_trip() {
         .unwrap();
     assert_eq!(granted["granted"], serde_json::json!(true));
 
+    // The explanation must resolve the requested database and schema. A
+    // missing namespace must never fall back to a grant on default.public.
+    for (database, schema, expected) in [
+        ("default", "public", true),
+        ("other", "public", false),
+        ("default", "other", false),
+    ] {
+        let explanation: serde_json::Value = http
+            .get(format!("{base}/api/v1/authz/explain"))
+            .query(&[
+                ("principal", created["id"].as_str().unwrap()),
+                ("action", "SELECT"),
+                ("database", database),
+                ("schema", schema),
+                ("table", "reports"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(explanation["is_allowed"], expected, "{explanation}");
+    }
+
     // The grant is listed, resolved to the role + table names.
     let grants: serde_json::Value = http
         .get(format!("{base}/api/v1/grants"))

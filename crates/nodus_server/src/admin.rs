@@ -206,6 +206,8 @@ async fn require_token(
         }
     };
 
+    // The administrative endpoint itself is cluster-wide. A database named in
+    // request parameters must never widen the caller's system privileges.
     let authz_req = nodus_authz::AuthzRequest {
         principal_id,
         active_roles: vec![],
@@ -1002,8 +1004,9 @@ async fn query_audit(
 }
 
 /// `GET /api/v1/authz/explain?principal=<uuid>&action=SELECT&table=<name>`
-/// Returns the step-by-step authorization decision. Omit `table` to check a
-/// `System`-level action.
+/// Returns the step-by-step authorization decision. Table lookups accept
+/// optional `database` and `schema` parameters (default.public). Omit `table`
+/// to check a cluster-wide `System` action.
 async fn explain_authz(
     State(state): State<AdminState>,
     Query(params): Query<HashMap<String, String>>,
@@ -1019,18 +1022,20 @@ async fn explain_authz(
         .and_then(|s| Action::from_privilege(s))
         .unwrap_or(Action::Select);
 
-    // Resolve the resource: a named table (in default/public) or System.
-    let resource = match params.get("table") {
-        Some(name) => match state.catalog.get_table("default", "public", name) {
-            Ok(tbl) => ResourceRef::Table(tbl.id),
+    // Only the resolved descriptor can supply the subject's database scope.
+    let database = params.get("database").map_or("default", String::as_str);
+    let schema = params.get("schema").map_or("public", String::as_str);
+    let (resource, database_id) = match params.get("table") {
+        Some(name) => match state.catalog.get_table(database, schema, name) {
+            Ok(tbl) => (ResourceRef::Table(tbl.id), Some(tbl.database_id)),
             Err(_) => {
                 return Json(AuthzExplanation {
                     is_allowed: false,
-                    steps: vec![format!("Table '{name}' not found in default.public.")],
+                    steps: vec![format!("Table '{name}' not found in {database}.{schema}.")],
                 });
             }
         },
-        None => ResourceRef::System,
+        None => (ResourceRef::System, None),
     };
 
     let explanation = state
@@ -1040,7 +1045,7 @@ async fn explain_authz(
             active_roles: vec![],
             action,
             resource,
-            context: AuthzContext { database_id: None },
+            context: AuthzContext { database_id },
         })
         .unwrap_or(AuthzExplanation {
             is_allowed: false,

@@ -222,6 +222,14 @@ reads are still audited as `Denied`.
 
 ## Route privileges
 
+Admin route checks use cluster scope. A database named in the request
+cannot expand the caller's administrative privileges. For callers with
+`ReadAudit`, `GET /api/v1/authz/explain` accepts `database` and `schema`
+alongside `table`. These default to `default` and `public`. The explanation
+uses the resolved table's database ID for the subject's authorization check.
+A missing relation returns a negative decision. Omitting `table` requests
+a cluster-wide decision.
+
 | Route prefix | Required action |
 | --- | --- |
 | `/api/v1/sessions` | `ManageSessions` |
