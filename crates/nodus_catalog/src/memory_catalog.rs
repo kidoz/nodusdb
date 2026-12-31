@@ -1,13 +1,13 @@
 //! In-memory `CatalogReader`/`CatalogWriter` implementation.
 use crate::{
-    AddRoleMemberRequest, CatalogReader, CatalogSnapshot, CatalogStore, CatalogWriter,
-    ClusterVersion, CreateDatabaseRequest, CreateRoleRequest, CreateSchemaRequest,
+    AddRoleMemberRequest, CatalogReader, CatalogSnapshot, CatalogSnapshotFormat, CatalogStore,
+    CatalogWriter, ClusterVersion, CreateDatabaseRequest, CreateRoleRequest, CreateSchemaRequest,
     CreateTableRequest, DatabaseDescriptor, DatabaseId, DescriptorState, GrantDescriptor, GrantId,
     GrantPrivilegeRequest, GrantPrivilegesRequest, IndexId, IndexState, ObjectDescriptor,
     PrincipalDescriptor, PrincipalId, RemoveRoleMemberRequest, ResolveObjectRequest, ResourceRef,
     RevokePrivilegeRequest, RevokePrivilegesRequest, RoleId, RoleMembershipDescriptor,
     SchemaDescriptor, SchemaId, TableDescriptor, TableDescriptorChange, TableId,
-    UpdatePrincipalRequest,
+    UpdatePrincipalRequest, ViewPlanFormat,
 };
 use anyhow::Result;
 use nodus_temporal::UtcTimestamp;
@@ -453,6 +453,7 @@ impl CatalogReader for MemoryCatalog {
     fn export_snapshot(&self) -> CatalogSnapshot {
         let _snapshot = self.raft_snapshot_gate.lock();
         CatalogSnapshot {
+            format: CatalogSnapshotFormat::V1,
             databases: self.databases.read().values().cloned().collect(),
             schemas: self.schemas.read().values().cloned().collect(),
             tables: self.tables.read().values().cloned().collect(),
@@ -621,6 +622,9 @@ impl CatalogWriter for MemoryCatalog {
             columns: request.columns,
             indexes: vec![],
             constraints: request.constraints,
+            view_plan_format: (request.view_query.is_some()
+                || request.materialized_query.is_some())
+            .then_some(ViewPlanFormat::LogicalPlanV1),
             view_query: request.view_query,
             materialized_query: request.materialized_query,
             comment: None,
@@ -892,6 +896,7 @@ impl CatalogWriter for MemoryCatalog {
                 } else {
                     anyhow::bail!("\"{}\" is not a view", table.name);
                 }
+                table.view_plan_format = Some(ViewPlanFormat::LogicalPlanV1);
             }
             TableDescriptorChange::SetParents { parents, .. } => {
                 table.parents = parents;
@@ -1371,6 +1376,60 @@ mod tests {
         ))));
         let cat = MemoryCatalog::with_store(store).unwrap();
         assert_eq!(*cat.catalog_version.read(), 7);
+    }
+
+    #[test]
+    fn backup_and_view_formats_accept_legacy_and_reject_future_versions() {
+        let catalog = MemoryCatalog::new();
+        let db = catalog
+            .create_database(CreateDatabaseRequest {
+                id: DatabaseId::new(),
+                name: "db".into(),
+                owner_role_id: None,
+            })
+            .unwrap();
+        let schema = catalog
+            .create_schema(CreateSchemaRequest {
+                id: SchemaId::new(),
+                database_id: db.id,
+                name: "public".into(),
+                owner_role_id: None,
+                managed_access: false,
+            })
+            .unwrap();
+        for materialized in [false, true] {
+            catalog
+                .create_table(CreateTableRequest {
+                    id: TableId::new(),
+                    database_id: db.id,
+                    schema_id: schema.id,
+                    name: format!("view_{materialized}"),
+                    columns: vec![],
+                    constraints: vec![],
+                    view_query: (!materialized).then(|| "{}".into()),
+                    materialized_query: materialized.then(|| "{}".into()),
+                    parents: vec![],
+                    partition_by: None,
+                    partition_bound: None,
+                })
+                .unwrap();
+        }
+        let mut export = serde_json::to_value(catalog.export_snapshot()).unwrap();
+        assert_eq!(export["format"], "catalog-v1");
+        for table in export["tables"].as_array().unwrap() {
+            assert_eq!(table["view_plan_format"], "logical-plan-v1");
+        }
+        serde_json::from_value::<CatalogSnapshot>(export.clone()).unwrap();
+        export["format"] = "catalog-v2".into();
+        assert!(serde_json::from_value::<CatalogSnapshot>(export.clone()).is_err());
+        export.as_object_mut().unwrap().remove("format");
+        export["tables"][0]["view_plan_format"] = "logical-plan-v2".into();
+        assert!(serde_json::from_value::<CatalogSnapshot>(export.clone()).is_err());
+        for table in export["tables"].as_array_mut().unwrap() {
+            table.as_object_mut().unwrap().remove("view_plan_format");
+        }
+        let legacy = serde_json::from_value::<CatalogSnapshot>(export).unwrap();
+        assert_eq!(legacy.tables.len(), 2);
     }
 
     #[test]

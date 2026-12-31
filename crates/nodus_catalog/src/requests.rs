@@ -256,9 +256,20 @@ pub struct UpdatePrincipalRequest {
 /// The attributes of an [`UpdatePrincipalRequest`].
 pub type PrincipalDescriptorAttributes = crate::RoleAttributes;
 
+/// Format of the backup export, independent of the internal Raft catalog.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub enum CatalogSnapshotFormat {
+    #[default]
+    #[serde(rename = "catalog-v1")]
+    V1,
+}
+
 /// A serializable point-in-time snapshot of catalog state, used for backups.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CatalogSnapshot {
+    /// Missing on legacy V1 exports. Unknown formats must fail before import.
+    #[serde(default)]
+    pub format: CatalogSnapshotFormat,
     pub databases: Vec<DatabaseDescriptor>,
     pub schemas: Vec<SchemaDescriptor>,
     pub tables: Vec<TableDescriptor>,

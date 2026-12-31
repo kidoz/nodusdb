@@ -77,6 +77,14 @@ pub struct SchemaDescriptor {
     pub system_schema: bool,
 }
 
+/// The plan is stored as a JSON string so old readers can still parse V1.
+/// A future writer must gate a different encoding on reader support.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub enum ViewPlanFormat {
+    #[serde(rename = "logical-plan-v1")]
+    LogicalPlanV1,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableDescriptor {
     pub id: TableId,
@@ -95,6 +103,10 @@ pub struct TableDescriptor {
     pub indexes: Vec<IndexDescriptor>,
     #[serde(default)]
     pub constraints: Vec<TableConstraint>,
+    /// Applies to both ordinary and materialized views. A missing tag on a
+    /// legacy view means the original LogicalPlan JSON representation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_plan_format: Option<ViewPlanFormat>,
     #[serde(default)]
     pub view_query: Option<String>,
     /// For a materialized view, the query that `REFRESH` recomputes its

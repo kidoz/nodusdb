@@ -45,6 +45,14 @@ data-group namespaces:
 - The catalog's transaction writer, read-timestamp and last-write guards
   belong to the source transaction history and are excluded.
 
+New logical catalog exports include `"format":"catalog-v1"`. Descriptors
+for newly created or replaced views, including materialized views, carry
+`"view_plan_format":"logical-plan-v1"`. The plan itself remains a JSON
+string. A missing tag denotes the legacy V1 representation. The reader
+rejects an unknown format before importing the catalog. Older readers can
+ignore the additive tags, so any future change in encoding must first gate
+the writer on reader support.
+
 Logical restore sends the catalog snapshot through the destination's meta
 Raft group. During PITR it replays the legacy `\x00catalog\x00state` and
 level-six `\x00catalog\x00sql_state` histories in isolation, then imports the
