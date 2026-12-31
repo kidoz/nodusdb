@@ -4573,6 +4573,10 @@ fn session_unavailable(name: &str) -> Value {
 fn sequence_op(
     op: impl FnOnce(&crate::sequences::SequenceStore, &str) -> anyhow::Result<i64>,
 ) -> Value {
+    if session_env::describing() {
+        // The caller needs the BIGINT type only. Never advance the sequence.
+        return Value::Int(0);
+    }
     let env = session_env::with(|e| {
         e.and_then(|e| e.sequences.clone().map(|s| (s, e.session_id.clone())))
     });

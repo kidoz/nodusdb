@@ -111,7 +111,7 @@ impl NodusExtendedQueryHandler {
             })
             .await
             && let Some(probe) = describe_probe_plan(&plan)
-            && let Ok(out) = execute_off_reactor(self.executor.clone(), ctx.clone(), probe).await
+            && let Ok(out) = describe_off_reactor(self.executor.clone(), ctx.clone(), probe).await
         {
             for (col_name, col_type) in out.columns.into_iter().zip(out.types) {
                 fields.push(FieldInfo::new(
@@ -169,7 +169,7 @@ impl NodusExtendedQueryHandler {
             return Vec::new();
         }
 
-        match execute_off_reactor(self.executor.clone(), ctx, plan_zero).await {
+        match describe_off_reactor(self.executor.clone(), ctx, plan_zero).await {
             Ok(out) => out.columns.into_iter().zip(out.types).collect(),
             Err(_) => Vec::new(),
         }
@@ -1238,6 +1238,14 @@ where
             .map_err(PgWireError::FailedToParseParameter),
         None => Ok(None),
     }
+}
+
+async fn describe_off_reactor(
+    executor: std::sync::Arc<dyn nodus_executor::Executor>,
+    ctx: nodus_executor::ExecutionContext,
+    probe: nodus_executor::LogicalPlan,
+) -> anyhow::Result<nodus_executor::QueryOutput> {
+    tokio::task::spawn_blocking(move || executor.describe_logical(&ctx, probe)).await?
 }
 
 /// Builds a side-effect-free "describe probe" from `plan`: a variant that, when

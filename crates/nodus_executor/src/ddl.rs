@@ -1666,7 +1666,8 @@ impl MemExecutor {
         // The view's columns are its query's; stored, the query runs on
         // every read.
         let view_query_json = self.bind_view_plan(&serde_json::to_string(&*query)?);
-        let out = self.execute_logical_inner(ctx, shape_only(*query))?;
+        let out =
+            crate::session_env::describe(|| self.execute_logical_inner(ctx, shape_only(*query)))?;
         let view_cols = out
             .columns
             .iter()

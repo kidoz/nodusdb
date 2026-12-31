@@ -208,3 +208,22 @@ pub(crate) fn wall_micros() -> i64 {
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0)
 }
+
+thread_local! {
+    static DESCRIBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn describing() -> bool {
+    DESCRIBING.get()
+}
+
+pub(crate) fn describe<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DESCRIBING.set(self.0);
+        }
+    }
+    let _guard = Restore(DESCRIBING.replace(true));
+    f()
+}

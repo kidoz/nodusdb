@@ -307,6 +307,12 @@ pub trait Executor: Send + Sync {
         Ok(vec![])
     }
 
+    /// Execute a metadata-only probe prepared by the protocol handler.
+    /// Even a zero-row projection can invoke volatile scalar expressions.
+    fn describe_logical(&self, ctx: &ExecutionContext, probe: LogicalPlan) -> Result<QueryOutput> {
+        session_env::describe(|| self.execute_logical(ctx, probe))
+    }
+
     fn execute_logical(&self, ctx: &ExecutionContext, plan: LogicalPlan) -> Result<QueryOutput>;
     fn execute_physical(&self, ctx: &ExecutionContext, plan: PhysicalPlan) -> Result<Vec<Row>>;
 
