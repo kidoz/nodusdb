@@ -128,3 +128,42 @@ fn failed_wal_rotation_preserves_rows_through_retry_and_restart() {
 fn failed_manifest_flush_preserves_rows_through_retry_and_restart() {
     failed_flush_preserves_rows("MANIFEST.tmp");
 }
+
+#[test]
+fn point_and_scan_choose_latest_timestamp_across_layers() {
+    let dir = TempDir::new().unwrap();
+    let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    put(&db, b"a", b"new", 20);
+    let txn = TxnId::new();
+    db.delete_intent(txn, "b".into()).unwrap();
+    db.commit(txn, 20).unwrap();
+    db.flush().unwrap();
+    put(&db, b"a", b"old", 10);
+    put(&db, b"b", b"old", 10);
+    let check = |db: &LsmKvEngine| {
+        for (ts, expected) in [(15, vec!["old", "old"]), (20, vec!["new"])] {
+            let range = KeyRange {
+                start: "a".into(),
+                end: "c".into(),
+            };
+            let scan: Vec<_> = db
+                .scan(range, ts)
+                .unwrap()
+                .map(|r| r.unwrap().value)
+                .collect();
+            let points: Vec<_> = [b"a", b"b"]
+                .iter()
+                .filter_map(|k| db.get(*k, ts).unwrap())
+                .collect();
+            assert_eq!(scan, expected);
+            assert_eq!(points, scan);
+        }
+    };
+    check(&db);
+    db.flush().unwrap();
+    check(&db);
+    db.compact().unwrap();
+    check(&db);
+    drop(db);
+    check(&LsmKvEngine::with_wal(dir.path(), None).unwrap());
+}

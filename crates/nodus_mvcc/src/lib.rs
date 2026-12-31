@@ -97,15 +97,17 @@ impl VersionChain {
         }
     }
 
-    /// Read the newest version visible at `read_ts`, telling a visible
-    /// tombstone apart from the absence of any visible version.
-    pub fn read_visible(&self, read_ts: Timestamp) -> VisibleVersion<'_> {
-        match self
-            .versions
+    /// Includes tombstones so layered stores can compare version timestamps.
+    pub fn visible_at(&self, read_ts: Timestamp) -> Option<&MvccValue> {
+        self.versions
             .iter()
             .filter(|v| v.is_visible(read_ts))
             .max_by_key(|v| v.version)
-        {
+    }
+
+    /// Read the newest version visible at `read_ts`, distinguishing tombstones.
+    pub fn read_visible(&self, read_ts: Timestamp) -> VisibleVersion<'_> {
+        match self.visible_at(read_ts) {
             Some(version) => match &version.value {
                 Some(value) => VisibleVersion::Value(value),
                 None => VisibleVersion::Tombstone,

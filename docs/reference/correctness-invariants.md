@@ -15,6 +15,8 @@ them by name; the reasoning behind several of them lives in the
 
 SQL transactions default to `READ COMMITTED`. Each statement reads one MVCC snapshot and sees its own transaction’s pending writes. `READ UNCOMMITTED` uses the same snapshots. `REPEATABLE READ` keeps the snapshot taken by the first query or data-changing statement through the end of the transaction. A write conflict can return SQLSTATE `40001` at the write or at commit.
 
+Point reads and scans choose the greatest visible committed timestamp across the memtable and SSTables. A visible deletion at that timestamp hides older values even when those values reached a newer layer.
+
 Requesting `SERIALIZABLE` isolation or issuing `LOCK TABLE` inside a transaction returns SQLSTATE `0A000`. Applications can use that code to detect these unsupported operations.
 
 After finalizing `transactional-ddl-v6`, a SQL transaction can create, alter or drop catalog objects, modify rows and build indexes. The issuing session sees its own changes. Other sessions read the committed catalog and rows at their statement snapshot. Rollback, disconnect and rollback to a savepoint discard the corresponding changes. Sequence creation and restart participate in the transaction. Ordinary `nextval` calls on an existing sequence still consume values across rollback.

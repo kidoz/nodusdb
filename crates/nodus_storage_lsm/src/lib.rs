@@ -10,7 +10,7 @@ mod powercut_tests;
 mod snapshot;
 pub mod sstable;
 
-use nodus_mvcc::{GcMode, VersionChain, VisibleVersion};
+use nodus_mvcc::{GcMode, VersionChain};
 use nodus_storage_api::{
     IntentOperation, IntentReplacement, KeyRange, KvEngine, KvPair, KvResult, KvVersion,
     PendingIntents, Timestamp, TxnId, wallclock_micros,
@@ -219,15 +219,8 @@ impl Iterator for LazyMergeScan {
                 .min();
             let min_key = min_key?;
 
-            // Merge the version chains of EVERY source holding this key. A key's
-            // history can be split across the memtable and several SSTables (each
-            // flush captures only the versions live at that moment), so the
-            // version visible at `read_ts` may sit in a lower-precedence source.
-            // Reading only the highest-precedence chain (as before) would skip
-            // such a key entirely — silently omitting a row that `get` returns,
-            // because `get` falls through sources. `read`/visibility are
-            // order-independent (max visible version wins, intents excluded), so
-            // concatenating versions is correct, mirroring `scan_versions`.
+            // A key's history can span several layers. Compare timestamps
+            // across all of them, including tombstones, as point reads do.
             let mut merged = VersionChain::default();
             for source in &mut self.sources {
                 if source.front.as_ref().is_some_and(|(k, _)| *k == min_key) {
@@ -236,14 +229,10 @@ impl Iterator for LazyMergeScan {
                 }
             }
 
-            if let Some(val) = merged.read(self.read_ts) {
-                let version = merged
-                    .versions
-                    .iter()
-                    .filter(|v| v.is_visible(self.read_ts))
-                    .map(|v| v.version)
-                    .max()
-                    .unwrap_or(0);
+            if let Some(row) = merged.visible_at(self.read_ts)
+                && let Some(val) = &row.value
+            {
+                let version = row.version;
                 return Some(Ok(KvPair {
                     key: min_key,
                     value: Bytes::from(val.to_vec()),
@@ -471,6 +460,27 @@ impl LsmKvEngine {
                 return Ok(id);
             }
         }
+    }
+
+    /// Resolve by MVCC timestamp across every layer. As in the scan merge,
+    /// later layers win ties, and tombstones participate in the comparison.
+    fn visible_at(&self, key: &[u8], read_ts: Timestamp) -> Result<Option<nodus_mvcc::MvccValue>> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        self.snapshot_available()?;
+        let guard = self.memtable.read().unwrap();
+        let mut best = guard
+            .get(key)
+            .and_then(|chain| chain.visible_at(read_ts))
+            .cloned();
+        for sst in self.sstables.read().unwrap().iter().rev() {
+            if let Some(chain) = sst.get(key)?
+                && let Some(candidate) = chain.visible_at(read_ts)
+                && best.as_ref().is_none_or(|v| candidate.version > v.version)
+            {
+                best = Some(candidate.clone());
+            }
+        }
+        Ok(best)
     }
 
     /// Atomically persists the current file set (live SSTables + active WAL).
@@ -741,17 +751,21 @@ impl LsmKvEngine {
                     .extend(chain.versions);
             }
         }
-        // Normalize each merged chain (dedup + drop GC-able versions); drop keys
-        // left with no versions. Compaction merges ALL SSTables into one output,
-        // so the merged chain is the key's complete history and a newest-visible
-        // tombstone is fully reclaimable (`GcMode::Complete`) — this is what
-        // bounds tombstone accumulation.
-        merged.retain(|_, chain| {
+        // A lower timestamp may already exist in the memtable. Keep its
+        // masking tombstone until compaction covers the complete history.
+        let mem = self.memtable.read().unwrap();
+        merged.retain(|key, chain| {
             chain.versions.sort_by_key(|v| v.version);
             chain.versions.dedup();
-            chain.garbage_collect(watermark, GcMode::Complete);
+            let mode = if mem.contains_key(key) {
+                GcMode::Layered
+            } else {
+                GcMode::Complete
+            };
+            chain.garbage_collect(watermark, mode);
             !chain.versions.is_empty()
         });
+        drop(mem);
 
         let new_id = self.allocate_file_id()?;
         let new_sst = Sstable::build(dir.join(format!("{new_id}.sst")), &merged)?;
@@ -1144,34 +1158,9 @@ impl KvEngine for LsmKvEngine {
     }
 
     fn get(&self, key: &[u8], read_ts: Timestamp) -> Result<Option<Bytes>> {
-        let _snapshot = self.snapshot_gate.read().unwrap();
-        self.snapshot_available()?;
-        // A visible tombstone in a newer source hides every older source:
-        // stop there instead of falling through, or the deleted row would
-        // resurrect from an SSTable/older state. `Absent` (no version visible
-        // at `read_ts` in this chain) keeps searching older sources.
-        let guard = self.memtable.read().unwrap();
-        if let Some(chain) = guard.get(key) {
-            match chain.read_visible(read_ts) {
-                VisibleVersion::Value(val) => return Ok(Some(Bytes::from(val.to_vec()))),
-                VisibleVersion::Tombstone => return Ok(None),
-                VisibleVersion::Absent => {}
-            }
-        }
-
-        // Search through sstables from newest to oldest
-        let sst_guard = self.sstables.read().unwrap();
-        for sst in sst_guard.iter().rev() {
-            if let Some(chain) = sst.get(key)? {
-                match chain.read_visible(read_ts) {
-                    VisibleVersion::Value(val) => return Ok(Some(Bytes::from(val.to_vec()))),
-                    VisibleVersion::Tombstone => return Ok(None),
-                    VisibleVersion::Absent => {}
-                }
-            }
-        }
-
-        Ok(None)
+        Ok(self
+            .visible_at(key, read_ts)?
+            .and_then(|v| v.value.map(Bytes::from)))
     }
 
     fn scan(
@@ -1196,7 +1185,7 @@ impl KvEngine for LsmKvEngine {
             .map(|(k, chain)| (k.clone(), chain.clone()))
             .collect();
         // Ascending precedence: earlier SSTables first, then the memtable last, so
-        // the highest-precedence chain for a key wins the merge (matching `get`).
+        // the latest layer wins ties on equal timestamps (matching `get`).
         let mut sources: Vec<ScanSource> = Vec::with_capacity(sst_guard.len() + 1);
         for sst in sst_guard.iter() {
             // An unavailable source may contain committed rows. Failing to
