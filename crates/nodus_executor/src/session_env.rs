@@ -38,6 +38,9 @@ pub(crate) struct SessionEnv {
         std::sync::Arc<dyn nodus_authz::AuthzEngine>,
         nodus_catalog::PrincipalId,
     )>,
+    /// The authenticated identity remains the audit actor after SET ROLE.
+    pub(crate) actor: nodus_catalog::PrincipalId,
+    pub(crate) audit: std::sync::Arc<dyn nodus_audit::AuditSink>,
     /// Start of the current transaction (`now()`), microseconds since the epoch.
     pub(crate) transaction_micros: i64,
     /// Start of the current statement (`statement_timestamp()`).

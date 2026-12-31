@@ -861,7 +861,9 @@ impl MemExecutor {
             staged_notifications: Vec::new(),
             advisory: Some(self.advisory.clone()),
             stats: Some(self.stats.clone()),
-            authz: Some((self.authz.clone(), ctx.principal_id)),
+            authz: Some((self.authz.clone(), self.effective_principal(ctx))),
+            actor: ctx.principal_id,
+            audit: self.audit.clone(),
             in_explicit_txn,
             transaction_micros,
             statement_micros,
@@ -2191,17 +2193,35 @@ impl MemExecutor {
         resource: ResourceRef,
         decision: AuthzDecision,
     ) -> Result<()> {
+        Self::audit_and_enforce(
+            self.audit.as_ref(),
+            ctx.principal_id,
+            &ctx.session_id,
+            action,
+            resource,
+            decision,
+        )
+    }
+
+    fn audit_and_enforce(
+        audit: &dyn AuditSink,
+        actor: nodus_catalog::PrincipalId,
+        session: &str,
+        action: Action,
+        resource: ResourceRef,
+        decision: AuthzDecision,
+    ) -> Result<()> {
         // Successful plain reads are not audited; denials and other decisions are.
         if !decision.allowed || !matches!(action, Action::Select) {
-            self.audit.record_or_log(AuditEvent {
+            audit.record_or_log(AuditEvent {
                 id: AuditEventId::new(),
                 time: UtcTimestamp::now(),
-                actor: ctx.principal_id,
+                actor,
                 action: action.to_privilege().to_string(),
                 resource: Some(resource),
                 source_ip: None,
                 request_id: None,
-                session_id: Some(ctx.session_id.clone()),
+                session_id: Some(session.to_owned()),
                 query_id: None,
                 reason: Some(format!("{:?}", decision.reason)),
                 result: if decision.allowed {
