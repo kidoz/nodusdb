@@ -626,6 +626,34 @@ impl KvEngine for RaftKvEngine {
         })
     }
 
+    fn validate_write_snapshots(
+        &self,
+        txn: TxnId,
+        snapshots: &HashMap<Vec<u8>, Timestamp>,
+    ) -> KvResult<()> {
+        // Read the same participant namespaces that accepted these writes.
+        // A live intent excludes subsequent writers until we decide. A quorum
+        // barrier per group brings earlier commits (including deletes) into
+        // the local view even when the intent was forwarded to another node.
+        for (group, participant) in self.finalize_targets_peek(txn) {
+            if participant.intents.is_empty() {
+                continue;
+            }
+            self.router.read_barrier(&group)?;
+            let engine = self.engine_for(&group);
+            for key in participant.intents {
+                // SQL tracks row, index, sequence and catalog writes. Internal
+                // participant guard keys have no statement snapshot.
+                if let Some(&read_ts) = snapshots.get(&key)
+                    && engine.latest_version(&key)?.is_some_and(|ts| ts > read_ts)
+                {
+                    return Err(nodus_storage_api::KvError::WriteConflict(txn));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_intent(&self, txn_id: TxnId, key: Bytes, value: Bytes) -> KvResult<()> {
         let group_id = self.route(&key)?;
         let epoch = self.record_txn_group(txn_id, &group_id)?;

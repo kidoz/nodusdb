@@ -654,7 +654,7 @@ impl SequenceStore {
                     pair.key.clone(),
                     Bytes::from(serde_json::to_string(&updated.to_row())?),
                 )?;
-                let commit_ts = self.txn.commit_txn(txn_id)?;
+                let commit_ts = self.txn.commit_with_storage(txn_id, self.kv.as_ref())?;
                 self.kv.commit(txn_id, commit_ts)?;
                 Ok(Ok(updated))
             })();

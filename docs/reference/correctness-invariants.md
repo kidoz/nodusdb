@@ -15,6 +15,8 @@ them by name; the reasoning behind several of them lives in the
 
 SQL transactions default to `READ COMMITTED`. Each statement reads one MVCC snapshot and sees its own transaction’s pending writes. `READ UNCOMMITTED` uses the same snapshots. `REPEATABLE READ` keeps the snapshot taken by the first query or data-changing statement through the end of the transaction. A write conflict can return SQLSTATE `40001` at the write or at commit.
 
+Before a SQL write commits, the coordinator checks the latest committed version of each tracked key against its earliest write snapshot. A newer put or delete causes a serialization failure. The writer holds its intents during this check. On Raft, a quorum read barrier brings the participant view up to date for each affected group. This adds a round trip per participant group and depends on comparable transaction timestamps. It does not provide serializable predicate reads.
+
 Point reads and scans choose the greatest visible committed timestamp across the memtable and SSTables. A visible deletion at that timestamp hides older values even when those values reached a newer layer.
 
 Requesting `SERIALIZABLE` isolation or issuing `LOCK TABLE` inside a transaction returns SQLSTATE `0A000`. Applications can use that code to detect these unsupported operations.

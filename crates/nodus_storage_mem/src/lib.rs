@@ -203,6 +203,15 @@ impl KvEngine for MemKvEngine {
             .any(|(key, _)| key.starts_with(prefix)))
     }
 
+    fn latest_version(&self, key: &[u8]) -> Result<Option<Timestamp>> {
+        let _snapshot = self.snapshot_gate.read().unwrap();
+        let guard = self.store.read().unwrap();
+        Ok(guard
+            .get(key)
+            .and_then(|chain| chain.visible_at(u64::MAX))
+            .map(|v| v.version))
+    }
+
     fn get(&self, key: &[u8], read_ts: Timestamp) -> Result<Option<Bytes>> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         let guard = self.store.read().unwrap();

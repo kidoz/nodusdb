@@ -1163,6 +1163,10 @@ impl KvEngine for LsmKvEngine {
             .and_then(|v| v.value.map(Bytes::from)))
     }
 
+    fn latest_version(&self, key: &[u8]) -> Result<Option<Timestamp>> {
+        Ok(self.visible_at(key, u64::MAX)?.map(|v| v.version))
+    }
+
     fn scan(
         &self,
         range: KeyRange,

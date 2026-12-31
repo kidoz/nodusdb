@@ -139,6 +139,13 @@ pub trait TxnManager: Send + Sync {
     /// NodusDB uses Snapshot Isolation (OCC). Concurrent writes to the same key
     /// by a transaction that committed after our read_ts will abort this transaction.
     fn commit_txn(&self, txn_id: TxnId) -> Result<Timestamp>;
+    /// SQL writes hold their intents during storage validation. This also
+    /// detects commits made through a different transaction manager.
+    fn commit_with_storage(
+        &self,
+        txn_id: TxnId,
+        kv: &dyn nodus_storage_api::KvEngine,
+    ) -> Result<Timestamp>;
     fn abort_txn(&self, txn_id: TxnId) -> Result<()>;
 
     /// The highest timestamp at or below which MVCC versions can be safely
@@ -361,6 +368,34 @@ impl TxnManager for MemTxnManager {
         } else {
             anyhow::bail!("Transaction {} not found", txn_id.0);
         }
+    }
+
+    fn commit_with_storage(
+        &self,
+        txn_id: TxnId,
+        kv: &dyn nodus_storage_api::KvEngine,
+    ) -> Result<Timestamp> {
+        // Never hold the transaction table over ReadIndex or storage I/O.
+        // Each session serializes its own writes with commit.
+        let snapshots = {
+            let guard = self.records.read().unwrap();
+            let txn = guard
+                .get(&txn_id)
+                .ok_or_else(|| anyhow::anyhow!("unknown transaction {}", txn_id.0))?;
+            let mut snapshots = HashMap::new();
+            for (key, &ts) in txn.record.write_set.iter().zip(&txn.write_snapshots) {
+                let first = snapshots.entry(key.clone()).or_insert(ts);
+                *first = (*first).min(ts);
+            }
+            snapshots
+        };
+        if !snapshots.is_empty()
+            && let Err(error) = kv.validate_write_snapshots(txn_id, &snapshots)
+        {
+            self.abort_txn(txn_id)?;
+            return Err(error.into());
+        }
+        self.commit_txn(txn_id)
     }
 
     fn commit_txn(&self, txn_id: TxnId) -> Result<Timestamp> {

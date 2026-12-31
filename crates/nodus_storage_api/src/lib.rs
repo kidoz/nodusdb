@@ -217,6 +217,33 @@ pub trait KvEngine: Send + Sync {
         Ok(Box::new(self.scan(range, read_ts)?.take(limit)))
     }
 
+    /// The timestamp of the most recent committed put or deletion.
+    fn latest_version(&self, key: &[u8]) -> Result<Option<Timestamp>> {
+        let mut end = key.to_vec();
+        end.push(0);
+        let range = KeyRange {
+            start: Bytes::copy_from_slice(key),
+            end: end.into(),
+        };
+        self.scan_versions(range, 0, u64::MAX)?
+            .try_fold(None, |max, row| Ok(max.max(Some(row?.version))))
+    }
+
+    /// Called after intent acquisition and before choosing a commit timestamp.
+    /// Routed stores must first catch up to the owning groups' applied state.
+    fn validate_write_snapshots(
+        &self,
+        txn: TxnId,
+        snapshots: &std::collections::HashMap<Vec<u8>, Timestamp>,
+    ) -> KvResult<()> {
+        for (key, snapshot) in snapshots {
+            if self.latest_version(key)?.is_some_and(|ts| ts > *snapshot) {
+                return Err(KvError::WriteConflict(txn));
+            }
+        }
+        Ok(())
+    }
+
     /// Scans committed MVCC versions in `range` with `since_ts < version <= read_ts`.
     /// Unlike `scan`, this includes tombstones (`value = None`) so incremental
     /// backup can preserve deletes.
@@ -543,6 +570,10 @@ impl KvEngine for NamespacedKvEngine {
                 }
             })
         })))
+    }
+
+    fn latest_version(&self, key: &[u8]) -> Result<Option<Timestamp>> {
+        self.inner.latest_version(&self.physical_key(key))
     }
 
     fn scan_versions(

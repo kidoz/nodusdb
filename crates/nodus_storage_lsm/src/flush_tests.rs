@@ -167,3 +167,20 @@ fn point_and_scan_choose_latest_timestamp_across_layers() {
     drop(db);
     check(&LsmKvEngine::with_wal(dir.path(), None).unwrap());
 }
+
+#[test]
+fn compaction_retains_delete_over_older_memtable_row() {
+    let dir = TempDir::new().unwrap();
+    let db = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+    put(&db, b"other", b"value", 1);
+    db.flush().unwrap();
+    let txn = TxnId::new();
+    db.delete_intent(txn, "row".into()).unwrap();
+    db.commit(txn, 20).unwrap();
+    db.flush().unwrap();
+    put(&db, b"row", b"old", 10);
+    db.garbage_collect(30).unwrap();
+    db.compact().unwrap();
+    assert_eq!(db.get(b"row", 30).unwrap(), None);
+    assert_eq!(db.latest_version(b"row").unwrap(), Some(20));
+}

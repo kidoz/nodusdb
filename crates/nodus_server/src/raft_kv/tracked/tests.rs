@@ -53,6 +53,33 @@ fn pause_before(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_participant_rejects_stale_snapshot_before_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Cluster::open(dir.path()).await;
+    let first = TxnId::new();
+    c.write_pair(first).await;
+    let keys = c.keys();
+    let coordinator = c.engines[0].clone();
+    tokio::task::spawn_blocking(move || {
+        coordinator.commit(first, 1_000_000).unwrap();
+        let stale = TxnId::new();
+        coordinator
+            .write_intent(stale, keys[1].clone(), "new".into())
+            .unwrap();
+        let snapshots = std::collections::HashMap::from([(keys[1].to_vec(), 999_999)]);
+        assert!(matches!(
+            coordinator.validate_write_snapshots(stale, &snapshots),
+            Err(nodus_storage_api::KvError::WriteConflict(_))
+        ));
+        coordinator.abort(stale).unwrap();
+    })
+    .await
+    .unwrap();
+    c.assert_rows(true);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_fences_paused_coordinator_and_all_delayed_mutations() {
     let dir = tempfile::tempdir().unwrap();
     let c = Cluster::open(dir.path()).await;

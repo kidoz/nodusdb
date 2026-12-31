@@ -866,3 +866,68 @@ async fn removing_a_dead_node_keeps_quorum_and_is_not_readded() {
     assert_eq!(rows[0].get::<_, String>(0), "before");
     assert_eq!(rows[1].get::<_, String>(0), "after");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(cluster)]
+async fn stale_writer_on_another_coordinator_loses_after_remote_commit() {
+    let cluster = ClusterFixture::start(3).await.unwrap();
+    let writer = cluster.pg_client(0).await.unwrap();
+    writer
+        .batch_execute("CREATE TABLE remote_occ (id INT PRIMARY KEY, v INT);")
+        .await
+        .unwrap();
+    writer
+        .batch_execute("INSERT INTO remote_occ VALUES (1, 10)")
+        .await
+        .unwrap();
+    let stale = cluster.pg_client(1).await.unwrap();
+    stale
+        .batch_execute("SET nodus.linearizable_reads = on")
+        .await
+        .unwrap();
+    for change in [
+        "UPDATE remote_occ SET v = 11 WHERE id = 1",
+        "DELETE FROM remote_occ WHERE id = 1",
+    ] {
+        stale
+            .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .unwrap();
+        let row = stale
+            .query_one("SELECT v FROM remote_occ WHERE id = 1", &[])
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 10);
+        writer.batch_execute(change).await.unwrap();
+        stale
+            .batch_execute("UPDATE remote_occ SET v = 99 WHERE id = 1")
+            .await
+            .unwrap();
+        let error = stale
+            .batch_execute("COMMIT")
+            .await
+            .expect_err("stale writer committed");
+        assert_eq!(
+            error.code().map(|code| code.code()),
+            Some("40001"),
+            "{error:?}"
+        );
+        let current = writer
+            .query_opt("SELECT v FROM remote_occ WHERE id = 1", &[])
+            .await
+            .unwrap();
+        if change.starts_with("UPDATE") {
+            assert_eq!(current.unwrap().get::<_, i32>(0), 11);
+            writer
+                .batch_execute("UPDATE remote_occ SET v = 10 WHERE id = 1")
+                .await
+                .unwrap();
+        } else {
+            assert!(current.is_none());
+            writer
+                .batch_execute("INSERT INTO remote_occ VALUES (1, 10)")
+                .await
+                .unwrap();
+        }
+    }
+}

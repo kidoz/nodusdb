@@ -639,7 +639,7 @@ impl MemExecutor {
     /// the manager, so its storage intents must be released here: left behind,
     /// they would block every later write to those keys.
     pub(crate) fn commit_or_release(&self, txn_id: TxnId) -> Result<Timestamp> {
-        self.txn.commit_txn(txn_id).inspect_err(|_| {
+        self.txn.commit_with_storage(txn_id, self.kv.as_ref()).inspect_err(|_| {
             if let Err(error) = self.kv.abort(txn_id) {
                 tracing::warn!(?txn_id, %error, "failed to release intents of a txn that lost the commit check");
             }
