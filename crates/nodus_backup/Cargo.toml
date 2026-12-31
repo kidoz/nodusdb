@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
 serde.workspace = true
 uuid.workspace = true
 bytes.workspace = true
@@ -24,7 +23,6 @@ object_store = { version = "0.14.2", features = ["aws"] }
 nodus_catalog = { path = "../nodus_catalog" }
 nodus_storage_api = { path = "../nodus_storage_api" }
 nodus_storage_wal = { path = "../nodus_storage_wal" }
-nodus_monitoring = { path = "../nodus_monitoring" }
 
 [dev-dependencies]
 nodus_storage_mem = { path = "../nodus_storage_mem" }

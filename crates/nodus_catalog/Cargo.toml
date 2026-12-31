@@ -11,13 +11,11 @@ publish = false
 anyhow.workspace = true
 parking_lot.workspace = true
 nodus_common = { path = "../nodus_common" }
-thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 tracing.workspace = true
-async-trait.workspace = true
 
 [lints]
 workspace = true

@@ -11,13 +11,14 @@ publish = false
 anyhow.workspace = true
 tokio.workspace = true
 opentelemetry = "0.33.1"
-opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio", "testing"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
 # Use the *blocking* reqwest client: opentelemetry_sdk's batch processor
 # drives the exporter from a dedicated OS thread with no Tokio runtime, so an
 # async (`reqwest-client`) HTTP client panics with "there is no reactor running".
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 
 [dev-dependencies]
+opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 # In-process OTLP/HTTP collector for CI: verifies the export network path
 # without a standalone collector.
 axum = "0.8.9"

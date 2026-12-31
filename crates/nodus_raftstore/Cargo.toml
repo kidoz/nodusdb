@@ -9,7 +9,6 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
 serde.workspace = true
 bytes.workspace = true
 openraft.workspace = true
@@ -25,7 +24,6 @@ serde_json.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 sha2.workspace = true
-nodus_upgrade = { version = "0.1.0", path = "../nodus_upgrade" }
 
 [dev-dependencies]
 nodus_storage_mem = { path = "../nodus_storage_mem" }

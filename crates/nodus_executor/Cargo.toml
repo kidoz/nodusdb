@@ -11,18 +11,15 @@ publish = false
 nodus_error = { path = "../nodus_error" }
 nodus_common = { path = "../nodus_common" }
 anyhow.workspace = true
-thiserror.workspace = true
 serde.workspace = true
 uuid.workspace = true
 nodus_sql = { path = "../nodus_sql" }
 nodus_catalog = { path = "../nodus_catalog" }
 nodus_txn = { path = "../nodus_txn" }
-nodus_sharding = { path = "../nodus_sharding" }
 nodus_storage_api = { path = "../nodus_storage_api" }
 nodus_authz = { path = "../nodus_authz" }
 nodus_security = { path = "../nodus_security" }
 nodus_audit = { path = "../nodus_audit" }
-nodus_meta = { path = "../nodus_meta" }
 nodus_storage_mem = { path = "../nodus_storage_mem" }
 nodus_storage_lsm = { path = "../nodus_storage_lsm" }
 bytes.workspace = true
@@ -36,7 +33,6 @@ sha2.workspace = true
 num-bigint.workspace = true
 num-traits.workspace = true
 unicode-normalization.workspace = true
-async-trait.workspace = true
 tracing.workspace = true
 
 [lints]

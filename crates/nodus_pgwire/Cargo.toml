@@ -12,7 +12,6 @@ pgwire.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 postgres-types.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
@@ -28,10 +27,6 @@ nodus_telemetry = { path = "../nodus_telemetry" }
 serde_json.workspace = true
 uuid.workspace = true
 tokio-rustls = "0.26.6"
-tokio-util = "0.7.20"
-
-[dev-dependencies]
-proptest.workspace = true
 
 [lints]
 workspace = true

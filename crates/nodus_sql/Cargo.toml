@@ -9,8 +9,6 @@ publish = false
 
 [dependencies]
 sqlparser.workspace = true
-anyhow.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
