@@ -212,7 +212,7 @@ async fn require_token(
         .authorize(authz_req)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Audit every mutating control-plane request (anything but a read). Capture
+    // Audit every mutation and every authorization denial, including reads. Capture
     // the method/path now because `next.run` consumes `req`. The PITR target is
     // lifted out of the query string so restore audits record it structurally.
     let method = req.method().clone();
@@ -223,7 +223,7 @@ async fn require_token(
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
     );
     let record_audit = |result: &str, error: Option<String>| {
-        if !is_mutation {
+        if !is_mutation && decision.allowed {
             return;
         }
         state.audit_sink.record_or_log(AuditEvent {
@@ -919,7 +919,7 @@ async fn kill_session(State(state): State<AdminState>, Path(id): Path<String>) -
 async fn query_audit(
     State(state): State<AdminState>,
     Query(params): Query<HashMap<String, String>>,
-) -> Json<Vec<AuditEvent>> {
+) -> Response {
     let query = AuditQuery {
         actor: params
             .get("actor")
@@ -931,7 +931,22 @@ async fn query_audit(
         until: None,
         limit: params.get("limit").and_then(|s| s.parse().ok()),
     };
-    Json(state.audit.query(&query).unwrap_or_default())
+    // File-backed queries read and decode rotated segments under the sink lock.
+    // A failed read must be distinguishable from a successful empty search.
+    let audit = state.audit;
+    match tokio::task::spawn_blocking(move || audit.query(&query)).await {
+        Ok(Ok(events)) => return Json(events).into_response(),
+        Ok(Err(error)) => {
+            // A decoder error may include text from the audit record.
+            tracing::error!(io_kind = ?error.downcast_ref::<std::io::Error>().map(|e| e.kind()), "audit trail read failed");
+        }
+        Err(error) => tracing::error!(panic = error.is_panic(), "audit query task failed"),
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"code": "audit_unavailable", "error": "Audit trail unavailable"})),
+    )
+        .into_response()
 }
 
 /// `GET /api/v1/authz/explain?principal=<uuid>&action=SELECT&table=<name>`

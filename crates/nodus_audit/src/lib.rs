@@ -227,10 +227,16 @@ impl AuditSink for FileAuditSink {
                 self.rotate()?;
             }
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        // Set the mode at creation, including the first write after rotation.
+        // Preserve operator-managed permissions on pre-existing log files.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&self.path)?;
         writeln!(file, "{line}")?;
         Ok(())
     }
@@ -375,6 +381,14 @@ mod tests {
         // `max_files` is retained (`.3` was dropped).
         assert!(path.exists(), "live audit file should exist");
         assert!(path.with_extension("jsonl.1").exists(), "expected rotation");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [&path, &sink.segment_path(1), &sink.segment_path(2)] {
+                let mode = std::fs::metadata(file).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "audit file accessible to group or others");
+            }
+        }
         assert!(
             !path.with_extension("jsonl.3").exists(),
             "oldest segment beyond max_files must be dropped"

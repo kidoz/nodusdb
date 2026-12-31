@@ -160,16 +160,25 @@ is refused rather than allowed.
 | `401 Unauthorized` | No credentials, or credentials that failed authentication. |
 | `403 Forbidden` | Authenticated, but the principal lacks the required action — or the path maps to no known action. |
 | `500 Internal Server Error` | The authorization engine itself failed. |
+| `503 Service Unavailable` | The audit search failed. The response has code `audit_unavailable` and omits record contents and file paths. |
 
 ## Auditing
 
 Every mutating request — anything other than `GET`, `HEAD`, or `OPTIONS` —
 records an audit event carrying the actor, the action, the method and path, and
-the result. Denials are audited as `Denied` with the reason, so a rejected
-privileged request is as visible as a successful one.
+the result. The authorization middleware also records denied reads as
+`Denied` with the reason. It omits query strings. Successful reads do not
+generate audit events. Authentication failures occur before authorization.
+
+`GET /api/v1/audit` returns an empty array for a successful search with no
+matches. If reading or decoding a segment fails, the whole search returns
+`503`. Check the server logs and the configured audit files before retrying.
 
 The default in-memory audit sink retains the most recent 10,000 events per
-process. Set `audit.file_path` for a persistent trail with file rotation. If an
+process. Set `audit.file_path` for a persistent trail with file rotation. On
+Unix, the server creates new files with mode `0600` subject to the process
+umask. Existing files retain their permissions. Check the live file and
+rotated segments when upgrading, including access for log collectors. If an
 audit write fails, the server emits an error log with the event ID, actor and
 sink error. The operation keeps its own result so clients can distinguish a
 completed mutation from one that needs retrying.

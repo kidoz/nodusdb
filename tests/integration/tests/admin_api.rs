@@ -134,6 +134,77 @@ async fn admin_audit_api_returns_events() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn audit_query_distinguishes_empty_results_from_unreadable_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let mut config = nodus_config::NodusConfig::default();
+    config.admin.token = Some("audit-test-token".into());
+    config.audit.file_path = Some(path.to_string_lossy().into_owned());
+    let server = TestServer::start_with_config(config).await.unwrap();
+    let http = reqwest::Client::new();
+    let url = format!(
+        "http://{}/api/v1/audit?action=unused_action",
+        server.http_addr
+    );
+    let query = || http.get(&url).bearer_auth("audit-test-token");
+    let empty = query().send().await.unwrap();
+    assert_eq!(empty.status(), 200);
+    assert_eq!(
+        empty.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!([])
+    );
+
+    // An unreadable historical segment invalidates the search even if the
+    // live segment is healthy. Do not send file contents or paths to clients.
+    let segment = dir.path().join("audit.jsonl.1");
+    std::fs::write(&segment, b"private test record\n").unwrap();
+    let failed = query().send().await.unwrap();
+    assert_eq!(failed.status(), 503);
+    assert_eq!(
+        failed.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"code": "audit_unavailable", "error": "Audit trail unavailable"})
+    );
+    std::fs::remove_file(segment).unwrap();
+    assert_eq!(query().send().await.unwrap().status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn denied_admin_read_is_audited_without_recording_query_parameters() {
+    let server = TestServer::start().await.unwrap();
+    let client = connect(&server.pgwire_addr).await;
+    client
+        .simple_query("CREATE ROLE limited_reader LOGIN PASSWORD 'reader-test'")
+        .await
+        .unwrap();
+    let http = reqwest::Client::new();
+    let url = format!("http://{}/api/v1/audit", server.http_addr);
+    let denied = http
+        .get(&url)
+        .query(&[("action", "private-filter")])
+        .basic_auth("limited_reader", Some("reader-test"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    let events: Vec<serde_json::Value> = http
+        .get(&url)
+        .query(&[("action", "ReadAudit"), ("result", "Denied")])
+        .basic_auth("nodus", Some("nodus"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"], "GET /api/v1/audit");
+    assert!(events[0]["actor"].is_string());
+    assert!(!events[0].to_string().contains("private-filter"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn admin_authz_explain_denies_unknown_principal() {
     let server = TestServer::start().await.expect("server starts");
     let http = reqwest::Client::new();
@@ -502,7 +573,6 @@ async fn durable_audit_persists_to_configured_file() {
 
     // And the events were written to the configured JSONL file.
     let contents = std::fs::read_to_string(&path).expect("audit file exists");
-    println!("AUDIT CONTENTS: {}", contents);
     assert!(contents.contains("\"action\":\"CREATE\""));
     let _ = std::fs::remove_file(&path);
 }
