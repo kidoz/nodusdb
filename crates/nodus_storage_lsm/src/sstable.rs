@@ -87,8 +87,11 @@ impl Bloom {
     }
 
     fn maybe_contains(&self, key: &[u8]) -> bool {
-        self.positions(key)
-            .all(|pos| self.bits[pos / 8] & (1 << (pos % 8)) != 0)
+        self.positions(key).all(|pos| {
+            self.bits
+                .get(pos / 8)
+                .is_some_and(|byte| byte & (1 << (pos % 8)) != 0)
+        })
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -103,8 +106,14 @@ impl Bloom {
         if buf.len() < 12 {
             bail!("corrupt bloom block");
         }
-        let num_bits = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let num_hashes = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+        let num_bits = u64::from_le_bytes(buf[0..8].try_into().context("corrupt bloom block")?);
+        let num_hashes = u32::from_le_bytes(buf[8..12].try_into().context("corrupt bloom block")?);
+        if num_bits == 0 || num_bits.div_ceil(8) != (buf.len() - 12) as u64 {
+            bail!("corrupt bloom block");
+        }
+        if !(1..=64).contains(&num_hashes) {
+            bail!("corrupt bloom block");
+        }
         Ok(Self {
             num_bits,
             num_hashes,
@@ -541,5 +550,61 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
 
         assert!(Sstable::open(&path).get(b"k1").is_err());
+    }
+
+    #[test]
+    fn bloom_decode_validates_header_and_length() {
+        let mut bloom = Bloom::new(32);
+        for i in 0..32 {
+            bloom.add(format!("key-{i}").as_bytes());
+        }
+        let encoded = bloom.encode();
+        let decoded = Bloom::decode(&encoded).unwrap();
+        assert_eq!(decoded.num_bits, bloom.num_bits);
+        assert_eq!(decoded.num_hashes, bloom.num_hashes);
+        assert_eq!(decoded.bits, bloom.bits);
+        for i in 0..32 {
+            assert!(decoded.maybe_contains(format!("key-{i}").as_bytes()));
+        }
+
+        assert!(Bloom::decode(&encoded[..11]).is_err());
+
+        let mut zero_bits = Vec::new();
+        zero_bits.extend_from_slice(&0u64.to_le_bytes());
+        zero_bits.extend_from_slice(&7u32.to_le_bytes());
+        assert!(Bloom::decode(&zero_bits).is_err());
+
+        let mut extra_byte = encoded.clone();
+        extra_byte.push(0);
+        assert!(Bloom::decode(&extra_byte).is_err());
+        let mut missing_byte = encoded.clone();
+        missing_byte.pop();
+        assert!(Bloom::decode(&missing_byte).is_err());
+
+        let mut huge_bits = zero_bits.clone();
+        huge_bits[0..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        huge_bits.extend_from_slice(&[0u8; 8]);
+        assert!(Bloom::decode(&huge_bits).is_err());
+
+        for num_hashes in [0u32, 65, u32::MAX] {
+            let mut bad = encoded.clone();
+            bad[8..12].copy_from_slice(&num_hashes.to_le_bytes());
+            assert!(Bloom::decode(&bad).is_err());
+        }
+        for num_hashes in [1u32, 64] {
+            let mut boundary = encoded.clone();
+            boundary[8..12].copy_from_slice(&num_hashes.to_le_bytes());
+            assert!(Bloom::decode(&boundary).is_ok());
+        }
+    }
+
+    #[test]
+    fn bloom_maybe_contains_tolerates_truncated_in_memory_bits() {
+        let bloom = Bloom {
+            num_bits: 64,
+            num_hashes: 7,
+            bits: vec![0],
+        };
+        assert!(!bloom.maybe_contains(b"absent"));
     }
 }
