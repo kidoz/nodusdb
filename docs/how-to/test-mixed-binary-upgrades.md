@@ -48,6 +48,13 @@ The historical `--candidate` matrix includes reopening a candidate's
 data directory with earlier development binaries. The current persistent
 WAL format takes effect automatically, so that downgrade is unsupported.
 The pinned historical pair uses its own binaries and is unaffected.
+Run the candidate matrix only on its disposable test directories. In a
+candidate run based on `efef3de` the new replica received the v1 snapshot
+and read the expected row. The older reader restarted after feature rollback,
+won election and reported `Idle`, but returned no row for the same key.
+Successful startup and election alone are insufficient evidence of recovery.
+See the [durability contract](../reference/durability-contract.md) for the
+on-disk rollback constraint.
 
 The historical candidate matrix requires twenty-seven checks. It includes
 transaction-authority-v5 qualification with a separately pinned level-4 reader,

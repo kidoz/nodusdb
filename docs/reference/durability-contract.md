@@ -167,10 +167,13 @@ recovery.
 Persistent stores write protected WAL frames from their first append at
 every cluster level. No administrative action is required. The v2 tag
 identifies the on-disk encoding. The required `active_wal` manifest field
-uses `{"wal_v2": id}` so an older reader stops before attempting tail
-repair. Use the current binary for recovery and point-in-time restore.
-Opening an existing store publishes this format. Keep a separate verified
-copy if you need to run an older development binary.
+uses `{"wal_v2": id}`. Strict legacy readers reject this field. Some older
+development readers treat a manifest they cannot parse as missing and infer
+the active files from directory contents. They can start with missing data.
+Use the current binary for recovery and point-in-time restore. Opening an
+existing store publishes this format. Before upgrading, keep a separate
+verified copy for rollback. Never open the upgraded directory with an older
+development binary, even after rolling back a cluster feature.
 
 A v2 frame starts with 32 little-endian header bytes. The fields are a reserved u32 sentinel
 (`0xffffffff`), header CRC32 over bytes 8–31, payload length and CRC32

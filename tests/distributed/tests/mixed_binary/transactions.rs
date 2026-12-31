@@ -255,23 +255,26 @@ pub async fn qualify(m: &mut Matrix) {
     m.record("readerless_admission_and_executable_downgrade_refused_at_level_five",
         json!({"admission":"rejected","authority_unchanged":true,"old_process":"exited with failure","new_restart_rows":3}));
 
-    qualify_catalog(m).await;
+    qualify_catalog(m, None).await;
 }
 
 /// The DDL boundary can run after the historical matrix or directly on a
 /// fresh four-voter level-5 cluster.
-pub async fn qualify_catalog(m: &mut Matrix) {
+pub async fn qualify_catalog(m: &mut Matrix, previous_member: Option<usize>) {
     let previous = PathBuf::from(std::env::var_os("NODUS_MIXED_V5").unwrap());
     let leader = m.leader().await;
-    let follower = (leader + 1) % 4;
+    let follower = previous_member.unwrap_or((leader + 1) % 4);
+    assert_ne!(follower, leader);
     let seeds: Vec<_> = (0..4)
         .filter(|i| *i != follower)
         .map(|i| m.nodes[i].http.clone())
         .collect();
-    m.nodes[follower].kill();
-    m.nodes[follower].start(&previous, &m.root, &seeds);
-    m.alive(follower).await;
-    m.ready(follower).await;
+    if previous_member.is_none() {
+        m.nodes[follower].kill();
+        m.nodes[follower].start(&previous, &m.root, &seeds);
+        m.alive(follower).await;
+        m.ready(follower).await;
+    }
     assert_eq!(m.capability(follower).await["txn_authority_version"], 1);
     m.elect(leader).await;
     let before = m.state(leader).await;

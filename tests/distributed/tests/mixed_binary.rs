@@ -489,12 +489,21 @@ async fn pinned_binary_upgrade_matrix() {
 #[ignore = "requires pinned level-5 and candidate production binaries"]
 async fn transactional_ddl_previous_reader_boundary() {
     let mut matrix = Matrix::new();
-    for node in 0..4 {
+    for node in 0..3 {
         matrix.start(node, true, node > 0);
         matrix.alive(node).await;
         matrix.ready(node).await;
     }
+    // Exercise a forward upgrade. The level-5 binary cannot open a directory
+    // that a current binary has already converted to the protected WAL.
+    let previous = std::path::PathBuf::from(std::env::var_os("NODUS_MIXED_V5").unwrap());
+    let peers: Vec<_> = matrix.nodes[..3].iter().map(|n| n.http.clone()).collect();
+    matrix.nodes[3].start(&previous, &matrix.root, &peers);
+    matrix.alive(3).await;
+    matrix.ready(3).await;
+    matrix.elect(0).await;
     let leader = matrix.leader().await;
+    matrix.voters(leader, 4).await;
     for target in [
         "snapshot-v2",
         "migration-v3",
@@ -509,7 +518,7 @@ async fn transactional_ddl_previous_reader_boundary() {
             .await;
         matrix.phase(leader, "finalize", "Finalized").await;
     }
-    transactions::qualify_catalog(&mut matrix).await;
+    transactions::qualify_catalog(&mut matrix, Some(3)).await;
     let leader = matrix.leader().await;
     matrix.sql(leader, "BEGIN; INSERT INTO ddl_upgrade VALUES (43); SAVEPOINT keep_row; CREATE TABLE ddl_transient(id INT); ROLLBACK TO keep_row; COMMIT").await;
     let follower = (leader + 1) % 4;
