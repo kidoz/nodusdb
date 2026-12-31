@@ -159,6 +159,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish to GHCR
+        id: push
         env:
           IMAGE: ghcr.io/kidoz/nodusdb
           LOCAL_IMAGE: nodusdb:${{ github.sha }}
@@ -168,15 +169,20 @@ jobs:
           version="${RELEASE_TAG#v}"
           docker tag "$LOCAL_IMAGE" "$IMAGE:$version"
           docker tag "$LOCAL_IMAGE" "$IMAGE:$RELEASE_TAG"
-          docker push "$IMAGE:$version"
-          docker push "$IMAGE:$RELEASE_TAG"
+          # Bind the signature to the registry receipt of this push.
+          docker push "$IMAGE:$version" | tee "$RUNNER_TEMP/push.log"
+          digest="$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid or inconsistent image digest" >&2; exit 1; }
+          docker push "$IMAGE:$RELEASE_TAG" | tee "$RUNNER_TEMP/tag.log"
+          [[ "$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/tag.log")" == "$digest" ]] || { echo "Invalid or inconsistent image digest" >&2; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Sign container image (keyless)
         env:
           COSIGN_YES: "true"
           IMAGE: ghcr.io/kidoz/nodusdb
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: cosign sign --yes "$IMAGE:${RELEASE_TAG#v}"
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
 
       - name: Publish GitHub release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
