@@ -50,6 +50,51 @@ pub enum Value {
     Bytea(Vec<u8>),
 }
 
+/// Non-finite floats cannot be represented by `serde_json` (`Float` would
+/// serialize as `{"Float":null}`, which fails to decode). Store them as the
+/// three PostgreSQL float texts instead; finite floats stay byte-identical.
+fn encode_nonfinite_float(value: &Value) -> Value {
+    match value {
+        Value::Float(f) if !f.is_finite() => Value::Text(
+            if f.is_nan() {
+                "NaN"
+            } else if *f > 0.0 {
+                "Infinity"
+            } else {
+                "-Infinity"
+            }
+            .to_string(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(encode_nonfinite_float).collect()),
+        other => other.clone(),
+    }
+}
+
+fn nonfinite_float_from_text(text: &str) -> Option<f64> {
+    match text {
+        "NaN" => Some(f64::NAN),
+        "Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+
+fn restore_nonfinite_float_array(value: &mut Value) {
+    if let Value::Array(items) = value {
+        for item in items {
+            match item {
+                Value::Text(t) => {
+                    if let Some(f) = nonfinite_float_from_text(t) {
+                        *item = Value::Float(f);
+                    }
+                }
+                Value::Array(_) => restore_nonfinite_float_array(item),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Encodes a row for storage. A numeric is written as its decimal text, so
 /// the stored row stays readable by binaries that predate [`Value::Numeric`].
 pub(crate) fn encode_row(row: &[Value]) -> serde_json::Result<String> {
@@ -60,7 +105,7 @@ pub(crate) fn encode_row(row: &[Value]) -> serde_json::Result<String> {
             Value::Json(text) => Value::Text(text.clone()),
             Value::Record(_) => Value::Text(render(v)),
             Value::Bytea(bytes) => Value::Text(crate::bytea::hex_text(bytes)),
-            other => other.clone(),
+            other => encode_nonfinite_float(other),
         })
         .collect();
     serde_json::to_string(&stored)
@@ -96,6 +141,18 @@ pub(crate) fn restore_row(row: &mut [Value], columns: &[nodus_catalog::ColumnDes
                 && let Ok(json) = crate::json_text::parse(t)
             {
                 *value = Value::Jsonb(json);
+            }
+            continue;
+        }
+        if column_type(&column.data_type) == ColumnType::Float {
+            if let Value::Text(t) = &*value {
+                if let Some(f) = nonfinite_float_from_text(t) {
+                    *value = Value::Float(f);
+                }
+            } else if let Value::Array(_) = &*value
+                && array_element_type(&column.data_type).is_some()
+            {
+                restore_nonfinite_float_array(&mut *value);
             }
             continue;
         }
@@ -1530,5 +1587,73 @@ mod tests {
         );
         // Same-type paths are unaffected.
         assert_eq!(compare(&Value::Int(9), &Value::Int(10)), Ordering::Less);
+    }
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+
+    #[test]
+    fn finite_float_encoding_is_unchanged() {
+        for f in [0.0, -1.5, 1e100, f64::MIN_POSITIVE] {
+            let encoded = encode_row(&[Value::Float(f)]).unwrap();
+            let legacy = serde_json::to_string(&[Value::Float(f)]).unwrap();
+            assert_eq!(encoded, legacy);
+        }
+    }
+
+    #[test]
+    fn nonfinite_float_rows_round_trip_through_mem_executor() {
+        let run = crate::dml_join_tests::session();
+        run("create table avail_float_t (id int primary key, f float8, fa float8[])").unwrap();
+        run("insert into avail_float_t values \
+             (1, 'NaN'::float8, '{NaN,Infinity,-Infinity,1.5}'::float8[]), \
+             (2, 'Infinity'::float8, '{1.5}'::float8[]), \
+             (3, '-Infinity'::float8, '{}'::float8[]), \
+             (4, 2.25, NULL)")
+        .unwrap();
+        let out = run("select id, f, fa from avail_float_t order by id").unwrap();
+        assert_eq!(out.rows.len(), 4);
+        assert_eq!(out.rows[0].values[0], Value::Int(1));
+        assert!(matches!(&out.rows[0].values[1], Value::Float(f) if f.is_nan()));
+        match &out.rows[0].values[2] {
+            Value::Array(items) => {
+                assert_eq!(items.len(), 4);
+                assert!(matches!(&items[0], Value::Float(f) if f.is_nan()));
+                assert!(matches!(&items[1], Value::Float(f) if f.is_infinite() && *f > 0.0));
+                assert!(matches!(&items[2], Value::Float(f) if f.is_infinite() && *f < 0.0));
+                assert!(matches!(&items[3], Value::Float(f) if *f == 1.5));
+            }
+            other => panic!("expected float array, got {other:?}"),
+        }
+        assert!(matches!(&out.rows[1].values[1], Value::Float(f) if f.is_infinite() && *f > 0.0));
+        assert!(matches!(&out.rows[2].values[1], Value::Float(f) if f.is_infinite() && *f < 0.0));
+        assert_eq!(out.rows[3].values[1], Value::Float(2.25));
+    }
+
+    #[test]
+    fn nonfinite_float_array_elements_restore_via_restore_row() {
+        let run = crate::dml_join_tests::session();
+        run("create table avail_float_u (id int primary key, f float8)").unwrap();
+        run("insert into avail_float_u values (1, 1.5)").unwrap();
+        let _ = run("select * from avail_float_u").unwrap();
+
+        let mut value = Value::Array(vec![
+            Value::Text("NaN".into()),
+            Value::Text("Infinity".into()),
+            Value::Text("-Infinity".into()),
+            Value::Text("not a float".into()),
+            Value::Text("2.5".into()),
+        ]);
+        restore_nonfinite_float_array(&mut value);
+        let Value::Array(items) = &value else {
+            panic!("expected array");
+        };
+        assert!(matches!(&items[0], Value::Float(f) if f.is_nan()));
+        assert!(matches!(&items[1], Value::Float(f) if f.is_infinite() && *f > 0.0));
+        assert!(matches!(&items[2], Value::Float(f) if f.is_infinite() && *f < 0.0));
+        assert_eq!(items[3], Value::Text("not a float".to_string()));
+        assert_eq!(items[4], Value::Text("2.5".to_string()));
     }
 }

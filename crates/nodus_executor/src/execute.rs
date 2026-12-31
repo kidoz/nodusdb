@@ -581,10 +581,9 @@ impl MemExecutor {
                 self.maybe_read_barrier(&ctx.session_id, key.as_bytes())?;
                 match self.kv.get(key.as_bytes(), read_ts)? {
                     Some(val) => {
-                        let row: Vec<Value> = serde_json::from_slice(&val).unwrap_or_default();
-                        Ok(vec![Row {
-                            values: row.into_iter().collect(),
-                        }])
+                        let columns = self.table_columns(table_id);
+                        let row = Self::decode_row(&val, &columns)?;
+                        Ok(vec![Row { values: row }])
                     }
                     None => Ok(vec![]),
                 }
