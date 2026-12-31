@@ -377,6 +377,32 @@ impl NodusConfig {
                 "tls.require_tls requires tls.enabled = true".into(),
             ));
         }
+        if self.tls.require_client_auth && (!self.tls.enabled || self.tls.client_ca_path.is_none())
+        {
+            return Err(ConfigError::Invalid(
+                "tls.require_client_auth requires tls.enabled = true and tls.client_ca_path".into(),
+            ));
+        }
+        if self.admin.token.as_deref() == Some("change-me-admin-token") {
+            return Err(ConfigError::Invalid(
+                "admin.token is the placeholder 'change-me-admin-token'; set a real secret".into(),
+            ));
+        }
+        if self
+            .admin
+            .token
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "admin.token must not be empty or whitespace".into(),
+            ));
+        }
+        if self.admin.password.as_deref() == Some("change-me") {
+            return Err(ConfigError::Invalid(
+                "admin.password is the placeholder 'change-me'; set a real secret".into(),
+            ));
+        }
         // Inter-node mTLS must run on its own listener: requiring client
         // certificates on the shared HTTP port would also lock out admin/web
         // clients, so a dedicated `raft_listen_addr` is mandatory.
@@ -553,5 +579,41 @@ mod tests {
         let mut cfg = NodusConfig::default();
         cfg.observability.log_level = "loud".into();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn require_client_auth_requires_tls_and_client_ca() {
+        let mut cfg = NodusConfig::default();
+        cfg.tls.require_client_auth = true;
+        assert!(cfg.validate().is_err());
+
+        cfg.tls.enabled = true;
+        cfg.tls.cert_path = Some("server.crt".into());
+        cfg.tls.key_path = Some("server.key".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.tls.client_ca_path = Some("ca.crt".into());
+        assert!(cfg.validate().is_ok());
+
+        cfg.tls.enabled = false;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn placeholder_and_empty_admin_credentials_rejected() {
+        let mut cfg = NodusConfig::default();
+        cfg.admin.token = Some("change-me-admin-token".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.admin.token = Some("   ".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.admin.token = None;
+        cfg.admin.password = Some("change-me".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.admin.password = Some("a-strong-password".into());
+        cfg.admin.token = Some("a-strong-token".into());
+        assert!(cfg.validate().is_ok());
     }
 }

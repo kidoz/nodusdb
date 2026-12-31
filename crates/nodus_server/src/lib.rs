@@ -481,6 +481,8 @@ fn load_tls_config(
                 .allow_unauthenticated()
                 .build()?
         }
+    } else if tls.require_client_auth {
+        anyhow::bail!("tls.require_client_auth requires tls.client_ca_path");
     } else {
         WebPkiClientVerifier::no_client_auth()
     };
@@ -2320,6 +2322,22 @@ mod tests {
             require_tls: false,
         };
         assert!(load_tls_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn require_client_auth_without_client_ca_errors() {
+        let cfg = TlsConfig {
+            enabled: true,
+            cert_path: Some("nonexistent-server.crt".into()),
+            key_path: Some("nonexistent-server.key".into()),
+            client_ca_path: None,
+            require_client_auth: true,
+            require_tls: false,
+        };
+        let Err(err) = load_tls_config(&cfg) else {
+            panic!("expected require_client_auth without client_ca_path to fail");
+        };
+        assert!(err.to_string().contains("tls.client_ca_path"), "{err}");
     }
 
     #[test]
