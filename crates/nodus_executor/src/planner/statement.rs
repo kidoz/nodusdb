@@ -98,17 +98,12 @@ pub fn plan_statement(stmt: &sqlparser::ast::Statement, params: &[Value]) -> Res
             temporary,
             if_not_exists,
             name,
-            data_type,
             sequence_options,
             ..
         } => Ok(LogicalPlan::CreateSequence {
             name: temp_relation_name(name, *temporary)?,
             if_not_exists: *if_not_exists,
-            spec: sequence_spec(
-                data_type.as_ref().map(|t| t.to_string()),
-                sequence_options,
-                params,
-            )?,
+            spec: sequence_spec(None, sequence_options, params)?,
         }),
         Statement::CreateTable(create_table) => {
             let columns = &create_table.columns;
@@ -841,20 +836,33 @@ pub fn plan_statement(stmt: &sqlparser::ast::Statement, params: &[Value]) -> Res
             let on_conflict = match &insert.on {
                 Some(sqlparser::ast::OnInsert::OnConflict(oc)) => {
                     use crate::plan_types::{ConflictTarget, OnConflictClause};
-                    let target = oc.conflict_target.as_ref().map(|t| match t {
-                        sqlparser::ast::ConflictTarget::Columns(cols) => {
-                            ConflictTarget::Columns(cols.iter().map(|c| c.value.clone()).collect())
-                        }
-                        sqlparser::ast::ConflictTarget::OnConstraint(name) => {
-                            ConflictTarget::Constraint(
-                                name.0
-                                    .last()
-                                    .and_then(|p| p.as_ident())
-                                    .map(|i| i.value.clone())
-                                    .unwrap_or_else(|| name.to_string()),
-                            )
-                        }
-                    });
+                    let target = oc
+                        .conflict_target
+                        .as_ref()
+                        .map(|t| -> anyhow::Result<ConflictTarget> {
+                            Ok(match t {
+                                sqlparser::ast::ConflictTarget::Columns { columns, predicate } => {
+                                    if predicate.is_some() {
+                                        anyhow::bail!(
+                                            "ON CONFLICT ... WHERE index predicate is not supported"
+                                        );
+                                    }
+                                    ConflictTarget::Columns(
+                                        columns.iter().map(|c| c.value.clone()).collect(),
+                                    )
+                                }
+                                sqlparser::ast::ConflictTarget::OnConstraint(name) => {
+                                    ConflictTarget::Constraint(
+                                        name.0
+                                            .last()
+                                            .and_then(|p| p.as_ident())
+                                            .map(|i| i.value.clone())
+                                            .unwrap_or_else(|| name.to_string()),
+                                    )
+                                }
+                            })
+                        })
+                        .transpose()?;
                     Some(match &oc.action {
                         sqlparser::ast::OnConflictAction::DoNothing => {
                             OnConflictClause::DoNothing { target }
@@ -1710,7 +1718,7 @@ pub fn plan_statement(stmt: &sqlparser::ast::Statement, params: &[Value]) -> Res
                 domain: false,
             })
         }
-        Statement::Declare { stmts } => {
+        Statement::Declare { stmts, .. } => {
             let [declare] = stmts.as_slice() else {
                 anyhow::bail!("DECLARE of several cursors is not supported");
             };
@@ -2034,7 +2042,7 @@ fn view_check_option(options: &sqlparser::ast::CreateTableOptions) -> Result<Opt
     };
     for option in options {
         if let sqlparser::ast::SqlOption::KeyValue { key, value } = option
-            && key.value.eq_ignore_ascii_case("check_option")
+            && option_key_ident(key).is_some_and(|k| k.eq_ignore_ascii_case("check_option"))
         {
             let value = expr_to_value(value, &[])
                 .map(|v| crate::value::render(&v).to_ascii_lowercase())
@@ -2052,9 +2060,18 @@ fn has_no_data_marker(options: &sqlparser::ast::CreateTableOptions) -> bool {
     match options {
         sqlparser::ast::CreateTableOptions::With(options) => options.iter().any(|option| {
             matches!(option, sqlparser::ast::SqlOption::KeyValue { key, .. }
-                if key.value == nodus_sql::NO_DATA_OPTION)
+                if option_key_ident(key) == Some(nodus_sql::NO_DATA_OPTION))
         }),
         _ => false,
+    }
+}
+
+/// The identifier a table option key names, when it is a single identifier
+/// rather than a qualified name such as `toast.autovacuum_enabled`.
+fn option_key_ident(key: &sqlparser::ast::ObjectName) -> Option<&str> {
+    match key.0.as_slice() {
+        [sqlparser::ast::ObjectNamePart::Identifier(ident)] => Some(ident.value.as_str()),
+        _ => None,
     }
 }
 
@@ -2190,9 +2207,7 @@ fn sequence_change(options: &str, params: &[Value]) -> Result<crate::sequences::
         let sql = format!("CREATE SEQUENCE nodus_sequence_options {}", rest.join(" "));
         let mut statements = nodus_sql::parse_sql(&sql)?;
         let Some(sqlparser::ast::Statement::CreateSequence {
-            data_type,
-            sequence_options,
-            ..
+            sequence_options, ..
         }) = statements.pop()
         else {
             anyhow::bail!("malformed ALTER SEQUENCE options: {options}");
@@ -2203,9 +2218,11 @@ fn sequence_change(options: &str, params: &[Value]) -> Result<crate::sequences::
                 _ => anyhow::bail!("sequence option must be an integer constant: {e}"),
             }
         };
-        change.data_type = data_type.map(|t| t.to_string());
         for option in &sequence_options {
             match option {
+                O::DataType(t) => change.data_type = Some(t.to_string()),
+                // NodusDB tracks no owners, as for `OWNED BY` on CREATE.
+                O::OwnedBy(_) => {}
                 O::IncrementBy(e, _) => change.increment = Some(integer(e)?),
                 O::MinValue(e) => change.min_value = Some(e.as_ref().map(&integer).transpose()?),
                 O::MaxValue(e) => change.max_value = Some(e.as_ref().map(&integer).transpose()?),
@@ -3486,6 +3503,9 @@ fn sequence_spec(
     };
     for option in options {
         match option {
+            O::DataType(t) => spec.data_type = Some(t.to_string()),
+            // NodusDB tracks no owners, as for `OWNED BY` on ALTER.
+            O::OwnedBy(_) => {}
             O::IncrementBy(e, _) => spec.increment = Some(integer(e)?),
             O::MinValue(e) => spec.min_value = e.as_ref().map(&integer).transpose()?,
             O::MaxValue(e) => spec.max_value = e.as_ref().map(&integer).transpose()?,

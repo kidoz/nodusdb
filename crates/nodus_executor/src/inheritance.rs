@@ -436,6 +436,11 @@ mod tests {
         assert_eq!(values(&sql, "select a from only oc"), ["2"]);
         assert_eq!(values(&sql, "select a from only op x"), ["1"]);
         assert_eq!(values(&sql, "select a from only op as x"), ["1"]);
+        assert_eq!(values(&sql, "select a from only (op)"), ["1"]);
+        assert_eq!(
+            values(&sql, "select a from op* order by a"),
+            ["1", "2", "3"]
+        );
         assert_eq!(
             values(
                 &sql,

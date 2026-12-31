@@ -108,10 +108,11 @@ pub(crate) fn parse_filter_expr(
         }
         Expr::IsNull(inner) => plain_column(inner).map(FilterExpr::IsNull),
         Expr::IsNotNull(inner) => plain_column(inner).map(FilterExpr::IsNotNull),
-        Expr::InList {
+        Expr::In {
             expr: inner,
-            list,
+            target: sqlparser::ast::InTarget::List(list),
             negated,
+            ..
         } => plain_column(inner).and_then(|left| {
             let list = list
                 .iter()
@@ -123,10 +124,11 @@ pub(crate) fn parse_filter_expr(
                 negated: *negated,
             })
         }),
-        Expr::InSubquery {
+        Expr::In {
             expr: inner,
-            subquery,
+            target: sqlparser::ast::InTarget::Subquery(subquery),
             negated,
+            ..
         } => {
             let subquery = Box::new(plan_query(subquery, params)?);
             // Column left side, or a literal one (`1 IN (SELECT ...)`).

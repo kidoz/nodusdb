@@ -20,8 +20,13 @@ pub(crate) fn target_table(
     relation: &sqlparser::ast::TableFactor,
 ) -> Result<(String, Option<String>, bool)> {
     match relation {
-        sqlparser::ast::TableFactor::Table { name, alias, .. } => {
-            let (name, only) = factor_only(name);
+        sqlparser::ast::TableFactor::Table {
+            name,
+            alias,
+            inheritance,
+            ..
+        } => {
+            let (name, only) = factor_inheritance(name, inheritance);
             Ok((name, table_alias_name(alias.as_ref())?, only))
         }
         other => anyhow::bail!("Unsupported table relation: {other}"),
@@ -40,6 +45,21 @@ pub(crate) fn factor_only(name: &sqlparser::ast::ObjectName) -> (String, bool) {
         return (rest.to_string(), true);
     }
     (name.to_string(), false)
+}
+
+/// The name a table factor reads, and whether only that table is read. Along
+/// with the token rewriter's mark, sqlparser parses the table inheritance
+/// markers it supports itself (`ONLY (t)`, `t*`).
+pub(crate) fn factor_inheritance(
+    name: &sqlparser::ast::ObjectName,
+    inheritance: &Option<sqlparser::ast::TableInheritance>,
+) -> (String, bool) {
+    let (name, marked) = factor_only(name);
+    let inherited = matches!(
+        inheritance,
+        Some(sqlparser::ast::TableInheritance::Only { .. })
+    );
+    (name, marked || inherited)
 }
 
 pub fn parse_object_name(name: &str) -> Result<(&str, &str, &str)> {
@@ -774,8 +794,13 @@ fn plan_from(
             (alias, None)
         } else {
             match &from[0].relation {
-                TableFactor::Table { name, alias, .. } => {
-                    let (name, only) = factor_only(name);
+                TableFactor::Table {
+                    name,
+                    alias,
+                    inheritance,
+                    ..
+                } => {
+                    let (name, only) = factor_inheritance(name, inheritance);
                     first_only = only;
                     (name, table_alias_name(alias.as_ref())?)
                 }
@@ -1349,6 +1374,9 @@ fn join_constraint(
             cols.iter().map(|c| c.to_string()).collect(),
             false,
         ),
+        JoinConstraint::UsingAlias(_, _) => {
+            anyhow::bail!("JOIN ... USING (...) AS alias is not supported")
+        }
         JoinConstraint::Natural => (join_type, None, Vec::new(), true),
         JoinConstraint::None => (join_type, None, Vec::new(), false),
     })
@@ -2929,8 +2957,13 @@ fn plan_join(
         });
     }
     match relation {
-        TableFactor::Table { name, alias, .. } => {
-            let (name, only) = factor_only(name);
+        TableFactor::Table {
+            name,
+            alias,
+            inheritance,
+            ..
+        } => {
+            let (name, only) = factor_inheritance(name, inheritance);
             Ok(crate::Join {
                 only,
                 ..join(name, table_alias_name(alias.as_ref())?)

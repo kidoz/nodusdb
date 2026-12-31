@@ -58,7 +58,11 @@ impl Inference {
                 self.expression(left, right_type.or_else(|| context.clone()), columns)?;
                 self.expression(right, left_type.or(context), columns)?;
             }
-            Expr::InList { expr, list, .. } => {
+            Expr::In {
+                expr,
+                target: sqlparser::ast::InTarget::List(list),
+                ..
+            } => {
                 let ty = expression_type(expr, columns);
                 self.expression(expr, None, columns)?;
                 for item in list {

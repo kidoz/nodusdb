@@ -2877,9 +2877,10 @@ fn operand_start(tokens: &[sqlparser::tokenizer::TokenWithSpan], before: usize) 
     }
 }
 
-/// The mark `ONLY <name>` is left behind as, for the planner to strip: the
-/// parser cannot take `ONLY` before a table name (it reads `only` as the
-/// name and the real name as its alias, or fails on `ONLY t AS x`).
+/// The mark `ONLY <name>` is left behind as, for the planner to strip. The
+/// parser also parses table inheritance markers itself (`ONLY (t)`, `t*`),
+/// which the planner reads from the table factor; the mark keeps the other
+/// spellings on the same path.
 pub const ONLY_MARK: &str = "\u{0}only:";
 
 /// The mark `DROP INDEX CONCURRENTLY`'s name is left behind as, for the
@@ -2888,7 +2889,8 @@ pub const CONCURRENT_MARK: &str = "\u{0}conc:";
 
 /// Rewrites `FROM/JOIN/UPDATE/DELETE ONLY <name>` into a marked name the
 /// planner recognizes. A `TRUNCATE ... ONLY` is left alone: the parser
-/// understands that form itself.
+/// understands that form itself, and `ONLY (<name>)` and `<name>*` reach the
+/// planner as table inheritance markers.
 fn rewrite_only(
     tokens: Vec<sqlparser::tokenizer::TokenWithSpan>,
 ) -> Vec<sqlparser::tokenizer::TokenWithSpan> {
@@ -5569,8 +5571,9 @@ mod tests {
             one("UPDATE ONLY ip SET b = 'z'"),
             "UPDATE \"\u{0}only:ip\" SET b = 'z'"
         );
-        assert_eq!(one("SELECT a FROM only"), "SELECT a FROM only");
-        // A quoted `only` is a table of that name, and TRUNCATE keeps its own.
+        // `only` is a reserved keyword, as in PostgreSQL: unquoted it is a
+        // table-inheritance marker, while quoting it names a table.
+        assert!(parse_sql("SELECT a FROM only").is_err());
         assert_eq!(one("SELECT a FROM \"only\""), "SELECT a FROM \"only\"");
         assert_eq!(one("TRUNCATE ONLY t"), "TRUNCATE ONLY t");
         assert_eq!(

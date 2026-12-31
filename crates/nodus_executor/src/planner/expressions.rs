@@ -1206,10 +1206,11 @@ pub(crate) fn lower_scalar(expr: &sqlparser::ast::Expr, params: &[Value]) -> Opt
                 ],
             })
         }
-        Expr::InList {
+        Expr::In {
             expr: inner,
-            list,
+            target: sqlparser::ast::InTarget::List(list),
             negated,
+            ..
         } => Some(ScalarExpr::InList {
             expr: Box::new(lower_scalar(inner, params)?),
             list: list
@@ -1312,10 +1313,11 @@ pub(crate) fn lower_scalar(expr: &sqlparser::ast::Expr, params: &[Value]) -> Opt
                 exists
             })
         }
-        Expr::InSubquery {
+        Expr::In {
             expr: inner,
-            subquery,
+            target: sqlparser::ast::InTarget::Subquery(subquery),
             negated,
+            ..
         } => {
             let any = ScalarExpr::Quantified {
                 left: Box::new(lower_scalar(inner, params)?),
@@ -2634,7 +2636,11 @@ pub(crate) fn unknown_function_error(expr: &sqlparser::ast::Expr) -> Option<Stri
         Expr::Between {
             expr, low, high, ..
         } => vec![expr, low, high],
-        Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).collect(),
+        Expr::In {
+            expr,
+            target: sqlparser::ast::InTarget::List(list),
+            ..
+        } => std::iter::once(&**expr).chain(list).collect(),
         Expr::Tuple(items) => items.iter().collect(),
         Expr::Case {
             operand,
