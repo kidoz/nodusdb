@@ -42,8 +42,32 @@ type LsmTelemetryObserver = Arc<dyn Fn(LsmTelemetryEvent) + Send + Sync>;
 
 /// Flush the memtable once its (approximate) live size reaches this many bytes.
 const DEFAULT_FLUSH_THRESHOLD: usize = 4 * 1024 * 1024;
-/// Compact once this many SSTables accumulate, to bound read amplification.
+/// Minimum fan-in for a flush-triggered merge.
 const COMPACTION_TRIGGER: usize = 4;
+/// Bound the number of open iterators even with highly uneven flush sizes.
+const MAX_SSTABLES: usize = 16;
+
+/// Only merge a suffix. The replacement gets the newest file ID and must
+/// retain the precedence of the last input, including after a restart.
+fn automatic_merge_start(tables: &[Sstable]) -> Result<usize> {
+    let mut start = tables.len();
+    let mut newer_bytes = 0u64;
+    for table in tables.iter().rev() {
+        let size = std::fs::metadata(&table.path)?.len();
+        if start < tables.len() && size > newer_bytes.saturating_mul(2) {
+            break;
+        }
+        newer_bytes = newer_bytes.saturating_add(size);
+        start -= 1;
+    }
+    if tables.len() - start >= COMPACTION_TRIGGER {
+        Ok(start)
+    } else if tables.len() >= MAX_SSTABLES {
+        Ok(tables.len() - COMPACTION_TRIGGER)
+    } else {
+        Ok(tables.len())
+    }
+}
 const MANIFEST_FILE: &str = "MANIFEST";
 
 /// A new generation starts at creation, upgrade or snapshot replacement.
@@ -846,7 +870,7 @@ impl LsmKvEngine {
 
         // Bound read amplification once enough SSTables have accumulated.
         if self.sstables.read().unwrap().len() >= COMPACTION_TRIGGER {
-            self.compact_inner()?;
+            self.compact_inner(true)?;
         }
         Ok(())
     }
@@ -859,15 +883,29 @@ impl LsmKvEngine {
     pub fn compact(&self) -> Result<()> {
         let _snapshot = self.snapshot_gate.read().unwrap();
         self.snapshot_available()?;
-        self.compact_inner()
+        self.compact_inner(false)
     }
 
-    fn compact_inner(&self) -> Result<()> {
-        if self.data_dir.is_none() || self.sstables.read().unwrap().len() < 2 {
+    fn compact_inner(&self, automatic: bool) -> Result<()> {
+        let Some(dir) = self.data_dir.as_deref() else {
+            return Ok(());
+        };
+        let _guard = self.flush_compact_lock.lock().unwrap();
+        self.snapshot_available()?;
+        let tables = self.sstables.read().unwrap();
+        let start = if automatic {
+            automatic_merge_start(&tables)?
+        } else {
+            0
+        };
+        if tables.len() - start < 2 {
             return Ok(());
         }
+        let inputs = tables[start..].iter().map(|s| s.path.clone()).collect();
+        drop(tables);
         let started = Instant::now();
-        let result = self.compact_inner_impl();
+        let result = self.compact_inner_impl(dir, start, inputs);
+        drop(_guard);
         self.emit_telemetry(LsmTelemetryEvent::Compaction {
             elapsed: started.elapsed(),
             success: result.is_ok(),
@@ -915,27 +953,12 @@ impl LsmKvEngine {
         Ok(ChainMerge { sources })
     }
 
-    fn compact_inner_impl(&self) -> Result<()> {
-        let dir = match &self.data_dir {
-            Some(d) => d.clone(),
-            None => return Ok(()),
-        };
-        let _guard = self.flush_compact_lock.lock().unwrap();
-        self.snapshot_available()?;
-
-        // Snapshot the current SSTable paths. `flush_compact_lock` ensures the set
-        // does not change underneath us, so replacing it wholesale below is safe.
-        let old_paths: Vec<PathBuf> = self
-            .sstables
-            .read()
-            .unwrap()
-            .iter()
-            .map(|s| s.path.clone())
-            .collect();
-        if old_paths.len() < 2 {
-            return Ok(());
-        }
-
+    fn compact_inner_impl(
+        &self,
+        dir: &std::path::Path,
+        start: usize,
+        old_paths: Vec<PathBuf>,
+    ) -> Result<()> {
         // Merge oldest → newest so newer versions extend the chain.
         let watermark = self.gc_watermark.load(Ordering::Relaxed);
         let sorted = {
@@ -954,7 +977,10 @@ impl LsmKvEngine {
             .collect::<Result<Vec<_>>>()?;
         // Never hold the memtable lock across a disk read or write. Preserve
         // masking tombstones for keys with a history outside this merge.
-        let layered: HashSet<_> = self.memtable.read().unwrap().keys().cloned().collect();
+        // An older table outside the suffix may contain any key. Retain all
+        // masking tombstones in this case without building a key set.
+        let layered: Option<HashSet<_>> =
+            (start == 0).then(|| self.memtable.read().unwrap().keys().cloned().collect());
         let compacted = ChainMerge { sources }.filter_map(|item| {
             let (key, mut chain) = match item {
                 Ok(row) => row,
@@ -962,7 +988,7 @@ impl LsmKvEngine {
             };
             chain.versions.sort_by_key(|v| v.version);
             chain.versions.dedup();
-            let mode = if layered.contains(&key) {
+            let mode = if layered.as_ref().is_none_or(|keys| keys.contains(&key)) {
                 GcMode::Layered
             } else {
                 GcMode::Complete
@@ -973,17 +999,23 @@ impl LsmKvEngine {
         let new_id = self.allocate_file_id()?;
         let new_sst = Sstable::build_sorted(&dir.join(format!("{new_id}.sst")), compacted, None)?;
 
-        // Atomic swap: install the single compacted SSTable, persist the manifest
-        // (commit point), then delete the now-orphaned old files.
+        // Preserve the untouched prefix through both publication and rollback.
         let _wal = self.wal.write().unwrap();
         self.snapshot_available()?;
-        let previous = std::mem::replace(&mut *self.sstables.write().unwrap(), vec![new_sst]);
+        let previous = {
+            let mut tables = self.sstables.write().unwrap();
+            let inputs = tables.split_off(start);
+            tables.push(new_sst);
+            inputs
+        };
         if let Err(error) = self.save_manifest(false) {
-            *self.sstables.write().unwrap() = previous;
+            let mut tables = self.sstables.write().unwrap();
+            tables.truncate(start);
+            tables.extend(previous);
             return Err(error.context("publishing compaction manifest"));
         }
         drop(_wal);
-        self.emit_sstable_count(1);
+        self.emit_sstable_count(start + 1);
         for path in old_paths {
             let _ = std::fs::remove_file(path);
         }
@@ -1913,6 +1945,39 @@ mod tests {
             )
             .unwrap();
         engine.commit(txn, ts).unwrap();
+    }
+
+    #[test]
+    fn incremental_compaction_keeps_older_files_and_masks_deleted_rows_after_restart() {
+        let dir = TempDir::new().unwrap();
+        let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        put(&engine, "old", "keep", 1);
+        put(&engine, "removed", &"x".repeat(64 * 1024), 2);
+        engine.flush().unwrap();
+        let base = engine.sstables.read().unwrap()[0].path.clone();
+        let txn = TxnId::new();
+        engine
+            .delete_intent(txn, Bytes::from_static(b"removed"))
+            .unwrap();
+        engine.commit(txn, 3).unwrap();
+        engine.flush().unwrap();
+        engine.garbage_collect(4).unwrap();
+        for i in 1..COMPACTION_TRIGGER {
+            put(&engine, "new", &i.to_string(), 4 + i as u64);
+            engine.flush().unwrap();
+        }
+        assert_eq!(engine.sstables.read().unwrap().len(), 2);
+        assert!(base.exists());
+        drop(engine);
+        let engine = LsmKvEngine::with_wal(dir.path(), None).unwrap();
+        assert_eq!(engine.get(b"old", 100).unwrap().unwrap(), "keep");
+        assert_eq!(engine.get(b"removed", 100).unwrap(), None);
+        assert_eq!(engine.get(b"new", 5).unwrap().unwrap(), "1");
+        assert_eq!(engine.get(b"new", 100).unwrap().unwrap(), "3");
+        engine.compact().unwrap();
+        assert!(!base.exists());
+        assert_eq!(engine.sstables.read().unwrap().len(), 1);
+        assert_eq!(engine.get(b"removed", 100).unwrap(), None);
     }
 
     fn scan_all(engine: &LsmKvEngine, read_ts: Timestamp) -> Vec<(String, String)> {

@@ -83,6 +83,7 @@ is what the commit-acknowledgement ordering rests on.
 | Archive cleanup while a commit spans WAL segments | `nodus_storage_lsm`: `archived_wal_reclamation_preserves_cross_segment_commits` |
 | Cleanup after an unpublished or corrupt manifest | `nodus_storage_lsm`: `wal_reclamation_uses_published_manifest_and_fails_closed` |
 | Compaction merges accumulated SSTables | `nodus_storage_lsm`: `compaction_merges_accumulated_sstables` |
+| Partial compaction preserves older files and masking tombstones through restart | `nodus_storage_lsm`: `incremental_compaction_keeps_older_files_and_masks_deleted_rows_after_restart` |
 | Recovery across flush and compaction (manifest-driven) | `nodus_storage_lsm`: `manifest_recovery_after_flush_and_compaction` |
 | Unreadable or missing SSTable during a read | `nodus_storage_lsm`: `unavailable_sstable_fails_reads_instead_of_hiding_committed_rows` |
 | Committed row and catalog survive a full restart | `tests/fault`: `committed_data_survives_a_restart` |
@@ -290,6 +291,20 @@ before it repairs an eligible active tail. It rejects damaged sealed tails.
 The repair checks the scanned file length again and never creates missing
 segments. Exclude concurrent writers and filesystem changes throughout
 startup. See [Durable WAL boundary](#durable-wal-boundary).
+
+## Incremental compaction
+
+After a flush, the automatic merge starts at the newest SSTable and works
+backwards. It stops before an input larger than twice the combined size of
+the newer inputs. A merge normally needs four inputs. At 16 files, the
+engine merges at least the newest four to bound the number of open iterators.
+The output replaces a contiguous suffix so the new file ID preserves the
+existing order of precedence. Only the replaced files are unlinked after
+the manifest is durable.
+
+Partial merges retain masking tombstones because older files may contain
+values for the same keys. An explicit `compact()` still merges all files.
+Both paths stream version chains and can run synchronously with a flush.
 
 ## SSTable v2 integrity
 
