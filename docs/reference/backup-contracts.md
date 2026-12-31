@@ -156,7 +156,14 @@ job always sets them, so its pass cannot be a vacuous skip.
 
 11. Backup, restore, delete, retention, and key-access operations pass
     authorization and emit audit events.
-12. Archived WAL objects and indexes are append-only. Identical publication
+12. The archiver verifies the exact upload bytes against the local seal
+    for each tracked predecessor. Missing required evidence stops that pass
+    before publishing an index for the affected log. PITR verifies all commits
+    after the base snapshot through the target timestamp in each protected
+    batch before applying any of them or filtering excluded keys. Other
+    commits in the same segment may have intents outside the planned window.
+    Replay discards their buffered intents without publishing them.
+    Archived WAL objects and indexes are append-only. Identical publication
     retries are idempotent; a different segment or index at an existing key is
     rejected without replacing the original. A restored node must use an isolated
     repository prefix before resuming normal archiving until automatic timeline

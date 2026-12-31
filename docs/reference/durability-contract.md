@@ -43,9 +43,11 @@ is what the commit-acknowledgement ordering rests on.
 | Intents spanning rotation survive single and batch commits. A failed outgoing sync stops further acknowledgements | `nodus_storage_lsm` tests `outgoing_segment_is_synced_before_cross_segment_commit` and `outgoing_sync_failure_stops_rotation_and_later_commits` |
 | Generation, exact seals, manifest integrity and commit proofs | `nodus_storage_lsm` integration suite `wal_integrity` and `nodus_storage_wal::synced_prefix::tests` |
 | One sync per queued group and restart across rotation and cleanup | `powercut_tests::queued_verified_commits_share_one_sync_and_one_failure_boundary` and `powercut_tests::verified_rotation_and_cleanup_interruptions_preserve_acked_rows` |
+| Archive refusal and verified point-in-time recovery | `nodus_server` test `archive_requires_seals_and_restores_verified_cross_segment_commits` |
 | Synced data survives tail repair. Damaged lengths, lost synced bytes and ambiguous legacy tails stop recovery | `nodus_storage_wal` test `damaged_lengths_never_discard_complete_frames` and `wal_recovery` tests `synced_prefix_rejects_lost_or_corrupt_final_commits_and_missing_markers` and `ambiguous_legacy_tail_is_preserved_until_a_clean_upgrade` |
 | Uncertain publication requires reopening. Both generations remain available | `nodus_storage_lsm` tests `uncertain_manifest_sync_fences_writes_until_reopen` and `uncertain_compaction_sync_preserves_both_manifest_generations` |
 | Restart with a backward clock preserves votes, replaced log entries, applied state and purges | `nodus_raftstore` test `clock_regression_cannot_undo_votes_or_replacement_logs` |
+| A failed checkpoint leaves the active log writable and out of the archive until a later seal and restore | `nodus_server` test `archive_ignores_unpublished_successors_and_keeps_later_commits` |
 | Torn or partial trailing WAL record | `nodus_storage_lsm`: `torn_wal_tail_does_not_prevent_recovery` |
 | Torn WAL tail truncates at recovery, and commits acknowledged after that recovery survive the next power cut | `nodus_storage_wal`: `recover_truncates_a_torn_tail_so_later_appends_stay_replayable`; `nodus_storage_lsm`: `powercut_tests::torn_wal_tail_recovers_and_later_commits_survive_the_next_power_cut` |
 | Power cut after acknowledged commits, cut at every byte of the unsynced WAL tail (clean and torn variants) | `nodus_storage_lsm`: `powercut_tests::acknowledged_commits_survive_power_cut_at_every_byte_of_the_unsynced_tail` |
@@ -360,6 +362,12 @@ a historical one. Use deployment provenance to establish a genuine legacy
 store, and restore a consistent manifest/backup for modern manifest loss.
 
 ## Local WAL archive cleanup
+
+The archiver starts at the manifest's active WAL and follows the published
+predecessor chain. It skips a pass if the requested checkpoint or lineage
+check fails. It uploads sealed predecessors oldest first and stops on the
+first upload failure. An orphan with a larger numeric ID cannot seal a log.
+Cleanup removes a contiguous eligible prefix including its sync markers.
 
 The server may remove an archived local WAL segment only after backup retention
 permits cleanup **and** the LSM's published manifest places it below the local

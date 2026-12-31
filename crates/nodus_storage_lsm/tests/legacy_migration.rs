@@ -65,6 +65,9 @@ fn explicit_migration_validates_plaintext_and_encrypted_legacy_stores() {
             engine.get(b"wal", 30).unwrap(),
             Some(Bytes::from("replayed"))
         );
+        assert!(engine.sealed_wal_segments().unwrap().is_empty());
+        engine.flush().unwrap();
+        assert_eq!(engine.sealed_wal_segments().unwrap(), vec![2]);
         drop(engine);
         let migrated = image(dir.path());
         assert!(migrate_legacy_manifest(dir.path(), &[1], 2, key).is_err());

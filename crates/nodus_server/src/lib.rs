@@ -296,36 +296,34 @@ async fn archive_closed_wal_segments(
     wal_key: Option<[u8; 32]>,
     force_checkpoint: bool,
 ) {
-    if force_checkpoint && let Err(error) = local_kv.flush() {
-        tracing::warn!(%error, "WAL archive checkpoint failed");
-    }
-    let Ok(entries) = std::fs::read_dir(dir_path) else {
-        return;
-    };
-    let mut logs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("log")
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            && let Ok(id) = stem.parse::<u64>()
-        {
-            logs.push((id, path));
+    let kv = local_kv.clone();
+    let logs = tokio::task::spawn_blocking(move || {
+        if force_checkpoint {
+            kv.flush()?;
         }
-    }
-    logs.sort_by_key(|(id, _)| *id);
-    let Some(max_id) = logs.iter().map(|(id, _)| *id).max() else {
-        return;
+        kv.sealed_wal_segments()
+    })
+    .await;
+    let logs = match logs {
+        Ok(Ok(logs)) => logs,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "skipping WAL archive after checkpoint or lineage failure");
+            return;
+        }
+        Err(error) => {
+            tracing::error!(%error, "WAL archive checkpoint task failed");
+            return;
+        }
     };
-
     let mut archived = Vec::new();
-    for (id, path) in logs {
-        if id >= max_id {
-            continue;
-        }
+    for id in logs {
         let filename = format!("{id}.log");
+        let path = dir_path.join(&filename);
         // Decode the exact bytes to be uploaded, away from Raft runtime workers.
+        let store = local_kv.clone();
         let read = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-            let bytes = std::fs::read(path)?;
+            let bytes = std::fs::read(&path)?;
+            store.verify_archive_segment(id, &bytes)?;
             let index = wal_archive_txn_index(&bytes, wal_key)?;
             Ok((bytes, index))
         })
@@ -340,7 +338,8 @@ async fn archive_closed_wal_segments(
         match result {
             Ok(_) => archived.push((id, filename)),
             Err(error) => {
-                tracing::warn!(segment_id = id, %error, "WAL archive failed; retaining local segment")
+                tracing::warn!(segment_id = id, %error, "WAL archive failed; retaining local segment");
+                break;
             }
         }
     }
@@ -363,8 +362,18 @@ async fn archive_closed_wal_segments(
                 .unwrap_or(false),
             None => false,
         };
-        if cleanup_allowed && let Err(error) = local_kv.reclaim_archived_wal_segment(id) {
-            tracing::warn!(segment_id = id, %error, "archived WAL cleanup failed; retaining local segment");
+        // Reclaim a contiguous prefix. A hole could strand older segments
+        // outside the next walk from the active header.
+        if !cleanup_allowed {
+            break;
+        }
+        match local_kv.reclaim_archived_wal_segment(id) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                tracing::warn!(segment_id = id, %error, "archived WAL cleanup failed; retaining local segment");
+                break;
+            }
         }
     }
 }
@@ -2313,6 +2322,161 @@ mod tests {
         );
         // Empty falls back to a unique temp dir.
         assert!(backup_dir("").starts_with(std::env::temp_dir()));
+    }
+
+    #[tokio::test]
+    async fn archive_requires_seals_and_restores_verified_cross_segment_commits()
+    -> anyhow::Result<()> {
+        use nodus_storage_api::{KvEngine, TxnId};
+        let dir = tempfile::tempdir()?;
+        let key = Some([17; 32]);
+        let kv: Arc<dyn KvEngine> =
+            Arc::new(nodus_storage_lsm::LsmKvEngine::with_wal(dir.path(), key)?);
+        let backup = BackupOrchestrator::new(Arc::new(nodus_backup::MemBackupRepository::new()));
+        backup
+            .create_full_backup(
+                "source",
+                10,
+                1,
+                1,
+                vec![nodus_backup::BackupObject {
+                    name: "kv_data.json".into(),
+                    bytes: "[]".into(),
+                }],
+            )
+            .await?;
+        let tx = TxnId::new();
+        kv.write_intent(tx, "a".into(), "first".into())?;
+        kv.flush()?;
+        kv.write_intent(tx, "b".into(), "second".into())?;
+        kv.commit(tx, 20)?;
+        kv.flush()?;
+        let marker = dir.path().join("1.log.sync");
+        let proof = std::fs::read(&marker)?;
+        std::fs::remove_file(&marker)?;
+        archive_closed_wal_segments(dir.path(), &backup, &kv, key, false).await;
+        assert!(backup.load_wal_archive_indexes().await?.is_empty());
+        assert!(dir.path().join("1.log").exists());
+        std::fs::write(marker, proof)?;
+        archive_closed_wal_segments(dir.path(), &backup, &kv, key, false).await;
+        let plan = backup.plan_pitr_restore(20).await?;
+        let segments = backup.load_pitr_wal_segments(&plan).await?;
+        assert_eq!(segments.len(), 2);
+        let recovered = nodus_storage_mem::MemKvEngine::new();
+        BackupOrchestrator::replay_pitr_wal_segments(&plan, &segments, &recovered, key)?;
+        assert_eq!(recovered.get(b"a", 20)?, Some("first".into()));
+        assert_eq!(recovered.get(b"b", 20)?, Some("second".into()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_restore_checks_exactly_the_planned_commit_window() -> anyhow::Result<()> {
+        use nodus_storage_api::{KvEngine, TxnId};
+        let dir = tempfile::tempdir()?;
+        let kv: Arc<dyn KvEngine> =
+            Arc::new(nodus_storage_lsm::LsmKvEngine::with_wal(dir.path(), None)?);
+        let backup = BackupOrchestrator::new(Arc::new(nodus_backup::MemBackupRepository::new()));
+        backup
+            .create_full_backup(
+                "source",
+                10,
+                1,
+                1,
+                vec![nodus_backup::BackupObject {
+                    name: "kv_data.json".into(),
+                    bytes: "[]".into(),
+                }],
+            )
+            .await?;
+        let base = TxnId::new();
+        let wanted = TxnId::new();
+        let late = TxnId::new();
+        kv.write_intent(base, "earlier".into(), "a".into())?;
+        kv.write_intent(late, "later".into(), "b".into())?;
+        kv.flush()?;
+        kv.write_intent(base, "old".into(), "a".into())?;
+        kv.write_intent(wanted, "row".into(), "included".into())?;
+        kv.write_intent(late, "future".into(), "b".into())?;
+        kv.commit_batch(vec![(wanted, 20), (base, 10), (late, 30)])?;
+        archive_closed_wal_segments(dir.path(), &backup, &kv, None, true).await;
+        // Only the second log is needed. The two other batch members
+        // have incomplete write sets in this plan and must never be applied.
+        let mut plan = backup.plan_pitr_restore(20).await?;
+        let segments = backup.load_pitr_wal_segments(&plan).await?;
+        assert_eq!(segments.len(), 1);
+        let recovered = nodus_storage_mem::MemKvEngine::new();
+        let report =
+            BackupOrchestrator::replay_pitr_wal_segments(&plan, &segments, &recovered, None)?;
+        assert_eq!((report.commits_applied, report.commits_skipped), (1, 2));
+        assert_eq!(recovered.get(b"row", 20)?, Some("included".into()));
+        assert_eq!(recovered.get(b"old", 30)?, None);
+        assert_eq!(recovered.get(b"future", 30)?, None);
+        // Expanding the range without loading the earlier log must reject
+        // the entire batch, including the first member whose proof is valid.
+        for (start, end) in [(9, 20), (10, 30)] {
+            plan.base_snapshot_ts = start;
+            plan.replay_start_ts = start;
+            plan.target_ts = end;
+            plan.replay_end_ts = end;
+            let empty = nodus_storage_mem::MemKvEngine::new();
+            let error =
+                BackupOrchestrator::replay_pitr_wal_segments(&plan, &segments, &empty, None)
+                    .unwrap_err();
+            assert!(
+                error.to_string().contains("intent proof mismatch"),
+                "{error}"
+            );
+            assert_eq!(empty.get(b"row", 30)?, None);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_ignores_unpublished_successors_and_keeps_later_commits() -> anyhow::Result<()>
+    {
+        use nodus_storage_api::{KvEngine, TxnId};
+        let dir = tempfile::tempdir()?;
+        let kv: Arc<dyn KvEngine> =
+            Arc::new(nodus_storage_lsm::LsmKvEngine::with_wal(dir.path(), None)?);
+        let backup = BackupOrchestrator::new(Arc::new(nodus_backup::MemBackupRepository::new()));
+        let write = |ts| -> anyhow::Result<()> {
+            let txn = TxnId::new();
+            kv.write_intent(txn, "row".into(), format!("value-{ts}").into())?;
+            kv.commit(txn, ts)?;
+            Ok(())
+        };
+        write(10)?;
+        let block = dir.path().join("MANIFEST.tmp");
+        std::fs::create_dir(&block)?;
+        archive_closed_wal_segments(dir.path(), &backup, &kv, None, true).await;
+        assert!(dir.path().join("3.log").exists());
+        std::fs::remove_dir(block)?;
+        archive_closed_wal_segments(dir.path(), &backup, &kv, None, false).await;
+        assert!(backup.load_wal_archive_indexes().await?.is_empty());
+        backup
+            .create_full_backup(
+                "source",
+                10,
+                1,
+                1,
+                vec![nodus_backup::BackupObject {
+                    name: "kv_data.json".into(),
+                    bytes: "[]".into(),
+                }],
+            )
+            .await?;
+        write(20)?;
+        archive_closed_wal_segments(dir.path(), &backup, &kv, None, true).await;
+        let indexes = backup.load_wal_archive_indexes().await?;
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].segment_id, "1.log");
+        assert_eq!(indexes[0].last_commit_ts, Some(20));
+        let plan = backup.plan_pitr_restore(20).await?;
+        let segments = backup.load_pitr_wal_segments(&plan).await?;
+        let recovered = nodus_storage_mem::MemKvEngine::new();
+        BackupOrchestrator::replay_pitr_wal_segments(&plan, &segments, &recovered, None)?;
+        assert_eq!(recovered.get(b"row", 20)?, Some("value-20".into()));
+        Ok(())
     }
 
     #[tokio::test]
