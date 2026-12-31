@@ -339,14 +339,23 @@ impl MemExecutor {
             );
         }
         let size = self.lo_require(session, oid)?;
-        if offset < 0 || offset > MAX_LARGE_OBJECT_SIZE {
+        if !(0..=MAX_LARGE_OBJECT_SIZE).contains(&offset) {
             anyhow::bail!(seek_error(offset));
         }
         let length = match nbytes {
             Some(nbytes) if nbytes <= size - offset => nbytes,
             _ => (size - offset).max(0),
         };
-        let mut out = Vec::with_capacity(length as usize);
+        // Sparse holes read as zeroes. A single bytea result must fit the
+        // PostgreSQL varlena limit even if the object is much larger.
+        if length > (1 << 30) - 5 {
+            return Err(
+                crate::error_fields::DbError::new("large object read exceeds bytea limit")
+                    .code("54000")
+                    .into(),
+            );
+        }
+        let mut out = vec![0; length as usize];
         for (page, data) in self.lo_pages(session, oid)? {
             let start = page * PAGE_SIZE;
             if start >= offset + length {
@@ -355,7 +364,8 @@ impl MemExecutor {
             let from = (offset - start).max(0) as usize;
             let to = ((offset + length - start).min(data.len() as i64)).max(0) as usize;
             if from < to {
-                out.extend_from_slice(&data[from..to]);
+                let at = (start - offset).max(0) as usize;
+                out[at..at + to - from].copy_from_slice(&data[from..to]);
             }
         }
         Ok(out)
@@ -366,7 +376,7 @@ impl MemExecutor {
     pub(crate) fn lo_put(&self, session: &str, oid: i64, offset: i64, data: &[u8]) -> Result<()> {
         // PostgreSQL opens the object before it seeks.
         self.lo_require(session, oid)?;
-        if offset < 0 || offset > MAX_LARGE_OBJECT_SIZE {
+        if !(0..=MAX_LARGE_OBJECT_SIZE).contains(&offset) {
             anyhow::bail!(seek_error(offset));
         }
         self.lo_write_at(session, oid, offset, data)
@@ -391,6 +401,7 @@ impl MemExecutor {
         let first = offset / PAGE_SIZE;
         let last = (end - 1).div_euclid(PAGE_SIZE);
         for page in first..=last.max(first) {
+            crate::runtime_limits::step()?;
             let start = page * PAGE_SIZE;
             let mut bytes = self
                 .lo_read_key(session, &page_key(oid, page))?
@@ -428,7 +439,7 @@ impl MemExecutor {
             };
             for (page, _) in self.lo_pages(session, oid)? {
                 if page > last {
-                    self.delete_row(session, page_key(oid, page));
+                    self.delete_row(session, page_key(oid, page))?;
                 }
             }
             if length > 0
@@ -442,7 +453,8 @@ impl MemExecutor {
             }
             self.lo_resize(session, oid, length)?;
         } else if length > size {
-            self.lo_write_at(session, oid, size, &vec![0u8; (length - size) as usize])?;
+            // Extend the logical size without materializing unwritten pages.
+            self.lo_resize(session, oid, length)?;
         }
         Ok(())
     }
@@ -452,9 +464,9 @@ impl MemExecutor {
     pub(crate) fn lo_unlink(&self, session: &str, oid: i64) -> Result<i64> {
         self.lo_require(session, oid)?;
         for (page, _) in self.lo_pages(session, oid)? {
-            self.delete_row(session, page_key(oid, page));
+            self.delete_row(session, page_key(oid, page))?;
         }
-        self.delete_row(session, meta_key(oid));
+        self.delete_row(session, meta_key(oid))?;
         let mut all = self.large_objects.lock();
         if let Some(descriptors) = all.get_mut(session) {
             for descriptor in descriptors.iter_mut() {
@@ -510,11 +522,13 @@ impl MemExecutor {
         fd: i64,
         use_it: impl FnOnce(&mut Descriptor) -> Result<R>,
     ) -> Result<R> {
+        let txn = self.active_txns.read().get(session).map(|txn| txn.txn_id);
         let mut all = self.large_objects.lock();
         let found = all
             .get_mut(session)
-            .and_then(|descriptors| descriptors.get_mut(fd.max(0) as usize))
-            .and_then(Option::as_mut);
+            .and_then(|descriptors| descriptors.get_mut(usize::try_from(fd).ok()?))
+            .and_then(Option::as_mut)
+            .filter(|d| d.txn == txn);
         let Some(descriptor) = found else {
             anyhow::bail!(
                 crate::error_fields::DbError::new(format!("invalid large-object descriptor: {fd}"))
@@ -528,10 +542,12 @@ impl MemExecutor {
 
     /// `lo_close(fd)`.
     pub(crate) fn lo_close(&self, session: &str, fd: i64) -> Result<()> {
+        let txn = self.active_txns.read().get(session).map(|txn| txn.txn_id);
         let mut all = self.large_objects.lock();
         let found = all
             .get_mut(session)
-            .and_then(|descriptors| descriptors.get_mut(fd.max(0) as usize))
+            .and_then(|descriptors| descriptors.get_mut(usize::try_from(fd).ok()?))
+            .filter(|slot| slot.as_ref().is_some_and(|d| d.txn == txn))
             .and_then(Option::take);
         if found.is_none() {
             anyhow::bail!(
@@ -561,7 +577,7 @@ impl MemExecutor {
                     );
                 }
             };
-            if target < 0 || target > MAX_LARGE_OBJECT_SIZE {
+            if !(0..=MAX_LARGE_OBJECT_SIZE).contains(&target) {
                 anyhow::bail!(seek_error(target));
             }
             descriptor.offset = target;
@@ -627,7 +643,7 @@ impl MemExecutor {
                     .into_text()
                 );
             }
-            if length < 0 || length > MAX_LARGE_OBJECT_SIZE {
+            if !(0..=MAX_LARGE_OBJECT_SIZE).contains(&length) {
                 anyhow::bail!(
                     crate::error_fields::DbError::new(format!(
                         "invalid large object truncation target: {length}"
@@ -755,6 +771,26 @@ mod tests {
             value(&sql, "select encode(lo_get(90002), 'hex')"),
             "000000000000"
         );
+    }
+
+    #[test]
+    fn sparse_object_extents_read_as_zeroes_without_allocating_the_gap() {
+        let sql = session();
+        run(&sql, "select lo_create(90110)");
+        run(&sql, "select lo_put(90110, 8192, 'a'::bytea)");
+        assert_eq!(
+            value(&sql, "select encode(lo_get(90110, 8190, 3), 'hex')"),
+            "000061"
+        );
+        run(
+            &sql,
+            "select lo_truncate64(lo_open(90110, 393216), 4294967296)",
+        );
+        assert_eq!(
+            value(&sql, "select encode(lo_get(90110, 4294967294, 4), 'hex')"),
+            "0000"
+        );
+        assert!(sql("select lo_get(90110)").is_err());
     }
 
     #[test]
