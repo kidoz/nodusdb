@@ -1454,6 +1454,7 @@ fn test_left_outer_join() {
 /// A `MemKvEngine` wrapper whose `commit` fails while `fail_commit` is set,
 /// modelling a Raft submit that never landed.
 struct FailCommitKv {
+    panic_after_write: std::sync::atomic::AtomicBool,
     fail_catalog_read: std::sync::atomic::AtomicBool,
     inner: nodus_storage_mem::MemKvEngine,
     fail_commit: std::sync::atomic::AtomicBool,
@@ -1463,6 +1464,7 @@ impl FailCommitKv {
     fn new() -> Self {
         Self {
             inner: nodus_storage_mem::MemKvEngine::new(),
+            panic_after_write: Default::default(),
             fail_commit: std::sync::atomic::AtomicBool::new(false),
             fail_catalog_read: Default::default(),
         }
@@ -1495,7 +1497,14 @@ impl KvEngine for FailCommitKv {
         key: Bytes,
         value: Bytes,
     ) -> nodus_storage_api::KvResult<()> {
-        self.inner.write_intent(txn_id, key, value)
+        self.inner.write_intent(txn_id, key, value)?;
+        assert!(
+            !self
+                .panic_after_write
+                .swap(false, std::sync::atomic::Ordering::SeqCst),
+            "injected statement panic"
+        );
+        Ok(())
     }
 
     fn delete_intent(&self, txn_id: TxnId, key: Bytes) -> nodus_storage_api::KvResult<()> {
@@ -1901,6 +1910,29 @@ fn repeatable_read_pins_catalog_and_sequence_ddl_rolls_back_with_rows() {
         render_row(&sql(&exec, &b, "SELECT nextval('sq')").unwrap().rows[0]),
         ["8"]
     );
+}
+
+#[test]
+fn implicit_panic_after_intent_rolls_back_before_session_reuse() {
+    let kv = Arc::new(FailCommitKv::new());
+    let (exec, ctx) = executor_with_kv(kv.clone());
+    sql(&exec, &ctx, "CREATE TABLE unwind_test (id INT PRIMARY KEY)").unwrap();
+    kv.panic_after_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sql(&exec, &ctx, "INSERT INTO unwind_test VALUES (1)")
+    }));
+    assert!(result.is_err());
+    assert!(!kv.has_pending_intents(b"").unwrap());
+    assert!(!exec.active_txns.read().contains_key(&ctx.session_id));
+    sql(&exec, &ctx, "INSERT INTO unwind_test VALUES (2)").unwrap();
+    let mut other = ctx.clone();
+    other.session_id.push_str("-other");
+    let rows = sql(&exec, &other, "SELECT * FROM unwind_test")
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values, vec![Value::Int(2)]);
 }
 
 #[test]

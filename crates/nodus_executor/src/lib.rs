@@ -2478,9 +2478,28 @@ impl Executor for MemExecutor {
         // A statement's uncorrelated subqueries are evaluated afresh.
         self.subplan_cache.lock().remove(&ctx.session_id);
         self.note_activity(ctx, true);
-        let result = self.execute_logical_tracked(ctx, plan);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.execute_logical_tracked(ctx, plan)
+        }));
         self.note_activity(ctx, false);
-        result
+        match result {
+            Ok(outcome) => outcome,
+            Err(panic) => {
+                // A panic skips the statement epilogue. Leave explicit and
+                // simple-query blocks to their owners. Commit removes the
+                // active record before publication: never abort an uncertain
+                // outcome once that handoff has happened.
+                let implicit = self
+                    .active_txns
+                    .read()
+                    .get(&ctx.session_id)
+                    .is_some_and(|txn| !txn.in_block());
+                if implicit && let Err(error) = self.exec_rollback(ctx) {
+                    tracing::error!(%error, "implicit rollback after statement panic failed");
+                }
+                std::panic::resume_unwind(panic)
+            }
+        }
     }
 
     fn execute_physical(&self, ctx: &ExecutionContext, plan: PhysicalPlan) -> Result<Vec<Row>> {
