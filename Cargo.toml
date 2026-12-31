@@ -47,32 +47,32 @@ license = "Apache-2.0"
 repository = "https://github.com/kidoz/nodusdb"
 
 [workspace.dependencies]
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.55.1", features = ["full"] }
 axum = "0.8.9"
 tower-http = { version = "0.7.1", features = ["cors", "fs"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-thiserror = "2.0.21"
-anyhow = "1.0.104"
-clap = { version = "4.6.7", features = ["derive"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order", "arbitrary_precision"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+thiserror = "2.0.27"
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.158", features = ["preserve_order", "arbitrary_precision"] }
 prometheus-client = "0.26.0"
-reqwest = { version = "0.13.5", features = ["json", "query"] }
-figment = { version = "0.10.19", features = ["toml", "env"] }
+reqwest = { version = "0.13.6", features = ["json", "query"] }
+figment = { version = "0.11.0", features = ["toml"] }
 pgwire = { version = "0.45.0", features = ["pg-type-chrono", "pg-type-jiff"] }
 sqlparser = "0.64.0"
 postgres-types = { version = "0.2.15", features = ["array-impls", "derive", "with-chrono-0_4", "with-jiff-1", "with-serde_json-1", "with-uuid-1"] }
-tokio-postgres = "0.7.18"
-async-trait = "0.1.92"
+tokio-postgres = "0.7.19"
+async-trait = "0.1.95"
 futures-util = "0.3.34"
-uuid = { version = "1.29.0", features = ["v4", "v5", "serde"] }
+uuid = { version = "1.30.0", features = ["v4", "v5", "serde"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
-chrono = { version = "0.4.45", features = ["serde"] }
-bytes = "1.12.1"
+chrono = { version = "0.4.46", features = ["serde"] }
+bytes = "1.12.2"
 parking_lot = "0.13.0"
-openraft = { version = "0.9.25", features = ["serde"] }
-sha2 = "0.11.1"
+openraft = { version = "0.9.26", features = ["serde"] }
+sha2 = "0.11.3"
 md-5 = "0.11.0"
 rust_decimal = "1.43.0"
 num-bigint = "0.5.1"
@@ -82,7 +82,7 @@ proptest = "1.12.0"
 criterion = "0.8.2"
 iceberg = "=0.11.0"
 iceberg-catalog-rest = "=0.11.0"
-object_store = { version = "0.14.2", features = ["aws"] }
+object_store = { version = "0.14.3", features = ["aws"] }
 typetag = "0.2.23"
 # Keep Arrow/Parquet on the major version exposed by iceberg 0.11.0.
 arrow-array = "58.4.2"

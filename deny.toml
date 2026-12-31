@@ -21,10 +21,9 @@ version = 2
 unmaintained = "all"
 yanked = "warn"
 ignore = [
-    # paste is a transitive proc-macro of porcupine-rs, a test-only
-    # linearizability checker used by the distributed tests. No maintained
-    # release of porcupine-rs exists without it yet.
-    { id = "RUSTSEC-2024-0436", reason = "paste is a test-only transitive dep via porcupine-rs; no maintained replacement path yet" },
+    # The optional Iceberg CLI builds Parquet 58 with this proc macro.
+    # Distributed tests also pull it through porcupine-rs.
+    { id = "RUSTSEC-2024-0436", reason = "paste via parquet 58 (Iceberg) and porcupine-rs (tests); revisit when both upstreams migrate" },
     # Jiff handles new UTC instants and pgwire TIME. Keep Chrono for legacy
     # metadata and SQL date and timestamp ranges. OpenRaft, object_store,
     # pg_interval and Arrow also depend on it.

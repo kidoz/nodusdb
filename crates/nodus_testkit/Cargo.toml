@@ -19,8 +19,8 @@ thiserror.workspace = true
 nodus_server = { path = "../nodus_server", features = ["test-utils"] }
 nodus_security = { path = "../nodus_security" }
 nodus_config = { path = "../nodus_config" }
-rcgen = "0.14.10"
-libc = "0.2.191"
+rcgen = "0.14.12"
+libc = "0.2.192"
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3.27.0"

@@ -28,7 +28,7 @@ chrono.workspace = true
 nodus_temporal = { path = "../nodus_temporal" }
 sqlparser.workspace = true
 serde_json.workspace = true
-regex = "1.13.1"
+regex = "1.13.2"
 md-5.workspace = true
 sha2.workspace = true
 num-bigint.workspace = true
