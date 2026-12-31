@@ -5,6 +5,9 @@ on:
     - cron: '0 2 * * *' # Run nightly at 2 AM
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   fuzz:
     name: AFL smoke tests (10 seconds per target)
@@ -13,8 +16,12 @@ jobs:
       AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES: '1'
       AFL_SKIP_CPUFREQ: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - name: Install cargo-afl
         run: cargo install cargo-afl --locked --version 0.19.2
       - name: Build AFL runtime for the selected Rust compiler
@@ -54,7 +61,7 @@ jobs:
           run_smoke wal fuzz_wal_record
       - name: Upload AFL crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: afl-crashes-${{ github.run_id }}
           path: tests/fuzz/out_*/**/crashes/**
