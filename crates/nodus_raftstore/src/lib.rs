@@ -422,6 +422,7 @@ impl ShardCommand {
                 | Self::BackupJobV1(_)
                 | Self::UpdateShardMapConditional { .. }
                 | Self::UpdateShardPlacementsConditional { .. }
+                | Self::SplitShard { .. }
         )
     }
 
@@ -1320,6 +1321,21 @@ impl NodusRaftStore {
                 error: Some("reserved upgrade authority key".into()),
             });
         }
+        let unsupported_command = match cmd {
+            ShardCommand::SplitShard { .. } => Some(
+                "SplitShard is not applied through generic Raft write; use the V3 migration journal",
+            ),
+            ShardCommand::InstallSnapshot { .. } => Some(
+                "InstallSnapshot is not a Raft log command; use the snapshot install mechanism",
+            ),
+            _ => None,
+        };
+        if let Some(message) = unsupported_command {
+            return Ok(ShardResponse {
+                success: false,
+                error: Some(message.to_string()),
+            });
+        }
         if let Some(kv) = &sm.kv {
             if let Some(response) = txn_participant::reject_legacy(
                 kv.as_ref(),
@@ -1372,6 +1388,9 @@ impl NodusRaftStore {
                                 Bytes::from(value.clone()),
                             ),
                         )?;
+                    } else {
+                        success = false;
+                        error = Some("invalid transaction id".to_string());
                     }
                 }
                 ShardCommand::DeleteIntent { txn_id, key, .. } => {
@@ -1381,6 +1400,9 @@ impl NodusRaftStore {
                             txn_id,
                             kv.delete_intent(TxnId(tid), Bytes::from(key.clone())),
                         )?;
+                    } else {
+                        success = false;
+                        error = Some("invalid transaction id".to_string());
                     }
                 }
                 ShardCommand::CommitTxn {
@@ -1392,6 +1414,9 @@ impl NodusRaftStore {
                             txn_id,
                             kv.commit(TxnId(tid), *commit_ts),
                         )?;
+                    } else {
+                        success = false;
+                        error = Some("invalid transaction id".to_string());
                     }
                 }
                 ShardCommand::AbortTxn { txn_id, .. } => {
@@ -1399,6 +1424,9 @@ impl NodusRaftStore {
                         // Recorded-ID cleanup was rejected above;
                         // explicit owner rollback uses namespace mapping.
                         error = apply_kv_result("AbortTxn", txn_id, kv.abort(TxnId(tid)))?;
+                    } else {
+                        success = false;
+                        error = Some("invalid transaction id".to_string());
                     }
                 }
                 ShardCommand::PrepareTxn { txn_id, .. } => {
@@ -1418,6 +1446,9 @@ impl NodusRaftStore {
                         } else {
                             tracing::debug!("Raft prepared txn {txn_id} for commit");
                         }
+                    } else {
+                        success = false;
+                        error = Some("invalid transaction id".to_string());
                     }
                 }
                 ShardCommand::IndexPutIntent {
@@ -1433,6 +1464,9 @@ impl NodusRaftStore {
                                 Bytes::from(value.clone()),
                             ),
                         )?;
+                    } else {
+                        success = false;
+                        error = Some("invalid transaction id".to_string());
                     }
                 }
                 ShardCommand::IndexDeleteIntent { txn_id, key, .. } => {
@@ -1442,8 +1476,16 @@ impl NodusRaftStore {
                             txn_id,
                             kv.delete_intent(TxnId(tid), Bytes::from(key.clone())),
                         )?;
+                    } else {
+                        success = false;
+                        error = Some("invalid transaction id".to_string());
                     }
                 }
+                // Only `UpdateShardMap` / `UpdateShardPlacements` reach here;
+                // `meta_update` below applies them and propagates failures.
+                // Catalog, migration, authority, participant, and upgrade
+                // commands all return earlier in `apply_to_state_machine` or
+                // `apply_command`.
                 _ => {}
             }
         }
@@ -2289,6 +2331,159 @@ mod tests {
         let engine = Arc::new(FailingKv::default());
         let store = NodusRaftStore::with_kv(engine.clone()).unwrap();
         (store, engine)
+    }
+
+    async fn apply_normal_cmd(
+        store: &mut NodusRaftStore,
+        index: u64,
+        cmd: ShardCommand,
+    ) -> ShardResponse {
+        let mut entry = blank_entry(1, index);
+        entry.payload = EntryPayload::Normal(cmd);
+        store
+            .apply_to_state_machine(&[entry])
+            .await
+            .expect("apply must not halt state machine on logical rejection")
+            .pop()
+            .expect("one entry yields one response")
+    }
+
+    #[tokio::test]
+    async fn split_shard_and_install_snapshot_commands_return_failure() {
+        let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
+        let mut store = NodusRaftStore::with_kv(kv).unwrap();
+        for (index, cmd) in [
+            ShardCommand::SplitShard {
+                split_key: b"pk".to_vec(),
+            },
+            ShardCommand::InstallSnapshot {
+                snapshot_id: "snap-1".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = apply_normal_cmd(&mut store, index as u64 + 1, cmd).await;
+            assert!(!response.success);
+            assert!(response.error.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_txn_id_kv_commands_fail_without_writing_intents() {
+        let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
+        let mut store = NodusRaftStore::with_kv(kv.clone()).unwrap();
+        let invalid = "x".repeat(100_000);
+        let commands = vec![
+            ShardCommand::PutIntent {
+                txn_id: invalid.clone(),
+                key: b"row:1".to_vec(),
+                value: b"v".to_vec(),
+                shard_id: None,
+            },
+            ShardCommand::DeleteIntent {
+                txn_id: invalid.clone(),
+                key: b"row:1".to_vec(),
+                shard_id: None,
+            },
+            ShardCommand::IndexPutIntent {
+                txn_id: invalid.clone(),
+                index_id: "idx".into(),
+                key: b"row:1".to_vec(),
+                value: b"v".to_vec(),
+            },
+            ShardCommand::IndexDeleteIntent {
+                txn_id: invalid.clone(),
+                index_id: "idx".into(),
+                key: b"row:1".to_vec(),
+            },
+            ShardCommand::CommitTxn {
+                txn_id: invalid.clone(),
+                commit_ts: 10,
+                shard_id: None,
+            },
+            ShardCommand::AbortTxn {
+                txn_id: invalid.clone(),
+                shard_id: None,
+                recorded: false,
+            },
+        ];
+        for (i, cmd) in commands.into_iter().enumerate() {
+            let response = apply_normal_cmd(&mut store, i as u64 + 1, cmd).await;
+            assert!(!response.success);
+            assert_eq!(response.error.as_deref(), Some("invalid transaction id"));
+        }
+        assert!(!kv.has_pending_intents(b"").unwrap());
+
+        let valid = TxnId::new();
+        let response = apply_normal_cmd(
+            &mut store,
+            10,
+            ShardCommand::PutIntent {
+                txn_id: valid.0.to_string(),
+                key: b"row:1".to_vec(),
+                value: b"v".to_vec(),
+                shard_id: None,
+            },
+        )
+        .await;
+        assert!(response.success);
+        assert_eq!(
+            kv.pending_intent_keys(valid),
+            vec![Bytes::from_static(b"row:1")]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_txn_id_prepare_votes_no_while_valid_prepare_votes() {
+        let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
+        let mut store = NodusRaftStore::with_kv(kv).unwrap();
+        let invalid = apply_normal_cmd(
+            &mut store,
+            1,
+            ShardCommand::PrepareTxn {
+                txn_id: "not-a-uuid".to_string(),
+                shard_id: None,
+            },
+        )
+        .await;
+        assert!(!invalid.success);
+        assert_eq!(invalid.error.as_deref(), Some("invalid transaction id"));
+
+        let tid = uuid::Uuid::new_v4().to_string();
+        let missing = apply_normal_cmd(
+            &mut store,
+            2,
+            ShardCommand::PrepareTxn {
+                txn_id: tid.clone(),
+                shard_id: None,
+            },
+        )
+        .await;
+        assert!(!missing.success);
+
+        let put = apply_normal_cmd(
+            &mut store,
+            3,
+            ShardCommand::PutIntent {
+                txn_id: tid.clone(),
+                key: b"row:2".to_vec(),
+                value: b"v".to_vec(),
+                shard_id: None,
+            },
+        )
+        .await;
+        assert!(put.success);
+        let live = apply_normal_cmd(
+            &mut store,
+            4,
+            ShardCommand::PrepareTxn {
+                txn_id: tid,
+                shard_id: None,
+            },
+        )
+        .await;
+        assert!(live.success);
     }
 
     #[tokio::test]
