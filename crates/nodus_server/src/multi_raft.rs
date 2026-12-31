@@ -193,7 +193,12 @@ impl KvEngine for ClockAdvancingKvEngine {
 /// Identifier of the metadata group that owns catalog, RBAC, and cluster state.
 pub const META_SHARD: &str = "shard-meta";
 
-type GroupMachines = HashMap<String, Arc<tokio::sync::RwLock<nodus_raftstore::StateMachine>>>;
+struct GroupMachine {
+    state: Arc<tokio::sync::RwLock<nodus_raftstore::StateMachine>>,
+    closed: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + Sync>>,
+}
+
+type GroupMachines = HashMap<String, GroupMachine>;
 
 /// Owns the shared `RaftState` group map and the machinery to spin up new Raft
 /// groups on demand. Cheap to clone is not required; it is held behind an `Arc`.
@@ -295,7 +300,7 @@ impl MultiRaftManager {
             .read()
             .await
             .get(group)
-            .cloned()
+            .map(|machine| machine.state.clone())
             .ok_or_else(|| anyhow::anyhow!("raft group '{group}' not found"))
     }
 
@@ -522,7 +527,10 @@ impl MultiRaftManager {
             .with_snapshot_compatibility(Arc::new(
                 nodus_raftstore::upgrade::DurableSnapshotCompatibility(self.base_kv.clone()),
             ));
-        let machine = store.state_machine.clone();
+        let machine = GroupMachine {
+            state: store.state_machine.clone(),
+            closed: Box::pin(store.closed()),
+        };
         let (log_store, state_machine) = openraft::storage::Adaptor::new(store);
         let network = NodusNetworkFactory::new(shard_id.to_string(), self.transport.clone());
         let id = shard_id.to_owned();
@@ -864,9 +872,14 @@ impl MultiRaftManager {
         self.hosted.write().unwrap().clear();
         self.deferrals.write().unwrap().clear();
         self.log_byte_retention.write().unwrap().clear();
-        self.machines.write().await.clear();
+        let machines = std::mem::take(&mut *self.machines.write().await);
         for raft in groups {
             let _ = raft.shutdown().await;
+        }
+        // OpenRaft joins its core, but the apply queue can outlive it.
+        // Never allow a restart to open a second writer on the same WAL.
+        for machine in machines.into_values() {
+            machine.closed.await;
         }
     }
 
@@ -878,14 +891,13 @@ impl MultiRaftManager {
         let stopped = self.stopped.clone().read_owned().await;
         anyhow::ensure!(!*stopped, "Raft group manager stopped");
         let group = self.group_lifecycle(group_id).await;
-        let raft = {
+        let (raft, machine) = {
             let mut rafts = self.state.rafts.write().await;
             let mut machines = self.machines.write().await;
             self.hosted.write().unwrap().remove(group_id);
             self.deferrals.write().unwrap().remove(group_id);
             self.log_byte_retention.write().unwrap().remove(group_id);
-            machines.remove(group_id);
-            rafts.remove(group_id)
+            (rafts.remove(group_id), machines.remove(group_id))
         };
         let storage = self.base_kv.clone();
         let prefix = format!("{group_id}\0").into_bytes();
@@ -897,6 +909,9 @@ impl MultiRaftManager {
             let _group = group;
             if let Some(raft) = raft {
                 raft.shutdown().await?;
+            }
+            if let Some(machine) = machine {
+                machine.closed.await;
             }
             tokio::task::spawn_blocking(move || -> Result<()> {
                 storage.reclaim_namespace(&prefix)?;

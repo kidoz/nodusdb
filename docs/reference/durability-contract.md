@@ -379,6 +379,14 @@ existing manifest format and does not require upgrade finalization.
 
 ## Raft replay and entry size
 
+The apply worker persists progress after each normal command before applying
+another command. This keeps a rejected intent from being replayed after a later
+command releases its blocker. A crash between an individual command and its
+progress record can still replay that command, so its effects must be idempotent.
+Conflict truncation removes the suffix from the highest index down. Startup
+rejects gaps between retained unapplied entries or after the applied index.
+Recover a replica with a gap from a healthy member.
+
 Raft checks the JSON size of each proposed command against the 2 MiB append
 request limit, reserving 4 KiB for the envelope. A single oversized command is
 rejected before replication. A byte array can occupy several times its raw

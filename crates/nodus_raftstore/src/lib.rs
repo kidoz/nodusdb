@@ -33,6 +33,8 @@ use serde::{Deserialize, Serialize};
 pub mod backup;
 mod catalog_apply;
 mod control_recovery;
+#[cfg(test)]
+mod crash_tests;
 pub mod migration;
 pub mod network;
 pub mod proposal;
@@ -888,6 +890,9 @@ pub struct NodusRaftStore {
     /// must defer, never fail the group) without breaking the filesystem.
     #[cfg(test)]
     fail_builds_for_test: Arc<AtomicBool>,
+    // Keep this last so the final signal follows destruction of every
+    // storage handle held by this clone. No values are sent on the channel.
+    lifetime: tokio::sync::watch::Sender<()>,
 }
 
 impl Default for NodusRaftStore {
@@ -906,6 +911,16 @@ fn temp_snapshot_dir() -> PathBuf {
 }
 
 impl NodusRaftStore {
+    /// Completes once all Raft storage adaptors, log readers and snapshot
+    /// builders have released the store. The core abort signal alone does
+    /// not join the background apply worker.
+    pub fn closed(&self) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
+        let mut rx = self.lifetime.subscribe();
+        async move {
+            let _ = rx.changed().await;
+        }
+    }
+
     /// This group's snapshot-deferral tracker (shared handle). The manager
     /// captures one per group at creation for the node's metrics loop.
     pub fn deferral(&self) -> SnapshotDeferral {
@@ -927,6 +942,7 @@ impl NodusRaftStore {
     /// In-memory store (no durability) — for tests and ephemeral groups.
     pub fn new() -> Self {
         Self {
+            lifetime: tokio::sync::watch::channel(()).0,
             tracked_participants: Arc::new(AtomicBool::new(false)),
             log: Arc::new(RwLock::new(BTreeMap::new())),
             log_serialized_sizes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -987,6 +1003,22 @@ impl NodusRaftStore {
             applied.last_purged,
             applied.last_applied
         );
+        // A missing unapplied entry cannot be reconstructed from the state
+        // machine. Older releases could leave this shape on interrupted
+        // conflict truncation. Never advertise the disconnected suffix.
+        let mut previous = applied.last_applied.map(|id| id.index);
+        for &index in log.keys() {
+            if applied.last_applied.is_some_and(|id| index <= id.index) {
+                continue;
+            }
+            if let Some(prev) = previous {
+                anyhow::ensure!(
+                    prev.checked_add(1) == Some(index),
+                    "Raft log gap after {prev} before {index}; recover replica from a healthy member"
+                );
+            }
+            previous = Some(index);
+        }
         let persisted_snapshot_meta = meta.load_snapshot_meta()?;
         // All committed metadata has decoded successfully. Only now discard
         // unfinished local metadata writes, before any consensus worker starts.
@@ -1049,6 +1081,7 @@ impl NodusRaftStore {
             bytes: Arc::new(AtomicU64::new(log_serialized_sizes.values().sum())),
         };
         Ok(Self {
+            lifetime: tokio::sync::watch::channel(()).0,
             tracked_participants: Arc::new(AtomicBool::new(tracked_participants)),
             log: Arc::new(RwLock::new(log)),
             log_serialized_sizes: Arc::new(std::sync::Mutex::new(log_serialized_sizes)),
@@ -1521,10 +1554,6 @@ impl NodusRaftStore {
     /// Persists the current applied-state pointer (durable when backed by a
     /// `KvEngine`; a no-op for the in-memory store). A durable-write failure is
     /// reported so the apply is not acknowledged against state a crash would lose.
-    fn persist_applied(&self, sm: &StateMachine) -> Result<(), StorageError<u64>> {
-        self.persist_applied_at(sm, sm.last_applied_log)
-    }
-
     fn persist_applied_at(
         &self,
         sm: &StateMachine,
@@ -1905,8 +1934,9 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
         log_id: LogId<u64>,
     ) -> Result<(), StorageError<u64>> {
         let mut log = self.log.write().await;
-        let keys: Vec<u64> = log.range(log_id.index..).map(|(k, _)| *k).collect();
-        for key in keys {
+        // Delete from the tail. Each durable intermediate state must itself
+        // be a prefix, including after process exit before the cache update.
+        while let Some((&key, _)) = log.range(log_id.index..).next_back() {
             // Drop the durable record before the cache entry: on failure the
             // entry stays cached and openraft sees the error, so a conflict
             // truncation is never acknowledged while the conflicting entry
@@ -1918,6 +1948,8 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
                     )))
                 })?;
             }
+            #[cfg(test)]
+            crash_tests::cut("truncate", key);
             log.remove(&key);
             let bytes = self
                 .log_serialized_sizes
@@ -1956,8 +1988,8 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
         let entry_count = entries.len();
         let mut sm = self.state_machine.write().await;
         let mut res = Vec::with_capacity(entries.len());
-        let mut catalog_checkpoint = None;
-        for entry in entries {
+
+        for (position, entry) in entries.iter().enumerate() {
             match &entry.payload {
                 EntryPayload::Normal(cmd) => {
                     if let Some(response) = catalog_apply::apply_classic(&sm, cmd, entry.log_id)
@@ -1967,10 +1999,6 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
                             )))
                         })?
                     {
-                        // The catalog carries the identity of the most recent mutation.
-                        // Checkpoint it before another mutation can replace that identity.
-                        self.persist_applied_at(&sm, Some(entry.log_id))?;
-                        catalog_checkpoint = Some(entry.log_id);
                         res.push(response);
                     } else {
                         res.push(self.apply_with_catalog_projection(&sm, cmd, entry.log_id)?);
@@ -1988,14 +2016,17 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
                     error: None,
                 }),
             }
+            // A rejected intent can become valid as soon as the next
+            // command commits its blocker. Never let a later command change
+            // the replay preconditions of an uncheckpointed entry. Only the
+            // current entry may need its own idempotent replay on restart.
+            // Blanks and membership only affect the checkpoint itself.
+            if matches!(entry.payload, EntryPayload::Normal(_)) || position + 1 == entry_count {
+                #[cfg(test)]
+                crash_tests::cut("apply", entry.log_id.index);
+                self.persist_applied_at(&sm, Some(entry.log_id))?;
+            }
             sm.last_applied_log = Some(entry.log_id);
-        }
-        // Persist how far we've applied (and the membership at that point) so a
-        // restart resumes from here instead of re-applying the whole log. A
-        // durable-write failure aborts the apply: openraft must not treat these
-        // entries as applied when a crash would forget them.
-        if catalog_checkpoint != sm.last_applied_log {
-            self.persist_applied(&sm)?;
         }
         tracing::debug!(
             entries = entry_count,

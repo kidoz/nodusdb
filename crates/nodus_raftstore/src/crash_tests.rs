@@ -1,0 +1,144 @@
+//! Exit a child process on the real path, without unwinding the LSM or Raft.
+use super::*;
+use nodus_storage_lsm::LsmKvEngine;
+
+pub(super) fn cut(operation: &str, index: u64) {
+    if let Ok(point) = std::env::var("NODUS_TEST_RAFT_CUT")
+        && point == format!("{operation}-{index}")
+    {
+        std::process::exit(42);
+    }
+}
+
+fn entry(index: u64, cmd: ShardCommand) -> Entry<NodusTypeConfig> {
+    Entry {
+        log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+        payload: EntryPayload::Normal(cmd),
+    }
+}
+
+#[tokio::test]
+async fn crash_preserves_conditional_apply_and_log_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("NODUS_TEST_RAFT_DIR").map(PathBuf::from);
+    let [a, b, c] = [1, 2, 3].map(|n| TxnId(uuid::Uuid::from_u128(n)));
+    let put = |i, id: TxnId, value: &str| {
+        entry(
+            i,
+            ShardCommand::PutIntent {
+                txn_id: id.0.to_string(),
+                key: b"k".to_vec(),
+                value: value.as_bytes().to_vec(),
+                shard_id: None,
+            },
+        )
+    };
+    let commit = |i, id: TxnId| {
+        entry(
+            i,
+            ShardCommand::CommitTxn {
+                txn_id: id.0.to_string(),
+                commit_ts: 100 + i,
+                shard_id: None,
+            },
+        )
+    };
+    let log = [
+        put(1, a, "one"),
+        put(2, b, "two"),
+        commit(3, a),
+        put(4, c, "three"),
+        commit(5, c),
+    ];
+    if let Some(path) = path {
+        let kv = Arc::new(LsmKvEngine::with_wal(&path, None).unwrap());
+        let mut store = NodusRaftStore::with_kv_at(kv, path.join("snap")).unwrap();
+        store.append_to_log(log.to_vec()).await.unwrap();
+        store.apply_to_state_machine(&log[..1]).await.unwrap();
+        if std::env::var("NODUS_TEST_RAFT_CUT")
+            .unwrap()
+            .starts_with("truncate")
+        {
+            store
+                .delete_conflict_logs_since(log[1].log_id)
+                .await
+                .unwrap();
+        } else {
+            store.apply_to_state_machine(&log[1..3]).await.unwrap();
+        }
+        panic!("exit point was not reached");
+    }
+    for (point, applied, end) in [
+        ("apply-2", 1, 5),
+        ("apply-3", 2, 5),
+        ("truncate-5", 1, 4),
+        ("truncate-3", 1, 2),
+    ] {
+        let path = dir.path().join(point);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "crash_tests::crash_preserves_conditional_apply_and_log_prefix",
+            ])
+            .env("NODUS_TEST_RAFT_CUT", point)
+            .env("NODUS_TEST_RAFT_DIR", &path)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42), "{point}");
+        let kv = Arc::new(LsmKvEngine::with_wal(&path, None).unwrap());
+        let mut store = NodusRaftStore::with_kv_at(kv.clone(), path.join("snap")).unwrap();
+        assert_eq!(
+            store.last_applied_state().await.unwrap().0.unwrap().index,
+            applied
+        );
+        let recovered = store.try_get_log_entries(..).await.unwrap();
+        assert_eq!(
+            recovered.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
+            (1..=end).collect::<Vec<_>>()
+        );
+        if point.starts_with("apply") {
+            let results = store
+                .apply_to_state_machine(&recovered[applied as usize..])
+                .await
+                .unwrap();
+            assert!(results.iter().rev().take(3).all(|r| r.success));
+            assert!(kv.pending_intent_keys(b).is_empty());
+            assert_eq!(
+                kv.get(b"k", u64::MAX).unwrap().as_deref(),
+                Some(b"three".as_slice())
+            );
+        }
+    }
+}
+
+#[test]
+fn broken_unapplied_suffix_is_refused() {
+    let kv = Arc::new(nodus_storage_mem::MemKvEngine::new());
+    let meta = RaftMetaStore::new(kv.clone()).unwrap();
+    let blank = |index| Entry {
+        log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+        payload: EntryPayload::Blank,
+    };
+    meta.append_entries(&[blank(1), blank(3)]).unwrap();
+    let err = NodusRaftStore::with_kv(kv).err().unwrap();
+    assert!(err.to_string().contains("Raft log gap"));
+    assert_eq!(meta.load_log().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn closing_waits_for_the_last_storage_worker() {
+    let store = NodusRaftStore::new();
+    let builder = store.clone();
+    let closed = store.closed();
+    tokio::pin!(closed);
+    drop(store);
+    tokio::select! {
+        biased;
+        () = &mut closed => panic!("a snapshot builder still owns the store"),
+        () = tokio::task::yield_now() => {}
+    }
+    drop(builder);
+    tokio::time::timeout(std::time::Duration::from_secs(2), closed)
+        .await
+        .unwrap();
+}
