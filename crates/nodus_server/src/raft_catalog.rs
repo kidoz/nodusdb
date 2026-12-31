@@ -20,6 +20,14 @@ pub struct RaftCatalogWriter {
 
 impl RaftCatalogWriter {
     /// Replicate a catalog command and surface a labelled error on failure.
+    ///
+    /// `RaftRouter::submit` applies locally on the leader or forwards to a
+    /// remote leader over HTTP; a forwarded write returns before this node has
+    /// applied the entry. After `submit` succeeds, `read_barrier` waits until
+    /// this node's own state machine has applied at least the quorum-confirmed
+    /// read index, so a subsequent local `self.reader` read observes the write.
+    /// Both steps block via `blocking_recv`, so callers must be on a blocking
+    /// thread (`spawn_blocking`).
     fn replicate(&self, op: &str, cmd: ShardCommand) -> Result<()> {
         let cmd = if self.transactional_ddl()? {
             ShardCommand::CatalogMutationV6 {
@@ -32,6 +40,10 @@ impl RaftCatalogWriter {
         self.router.submit(&self.shard_id, cmd).map_err(|e| {
             tracing::error!("{op} client_write failed: {e}");
             anyhow::anyhow!("{op} raft error: {e}")
+        })?;
+        self.router.read_barrier(&self.shard_id).map_err(|e| {
+            tracing::error!("{op} local read barrier failed: {e}");
+            anyhow::anyhow!("{op} local read barrier error: {e}")
         })
     }
 }
@@ -72,10 +84,8 @@ impl CatalogWriter for RaftCatalogWriter {
     fn create_table(&self, request: CreateTableRequest) -> Result<TableDescriptor> {
         let id = request.id;
         self.replicate("create_table", ShardCommand::CreateTable(request))?;
-        // `client_write` (openraft 0.9) resolves only after the entry is applied to
-        // the leader's state machine, so the table is already visible here. Reading
-        // the local catalog is correct because a non-leader would have failed the
-        // replication above with ForwardToLeader.
+        // `replicate` ran a local read barrier after leader commit (including
+        // remote-leader forwards), so this local projection is up to date.
         self.reader.get_table_by_id(id)
     }
 
