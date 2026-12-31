@@ -23,7 +23,7 @@ use pgwire::messages::cancel::CancelRequest;
 use pgwire::messages::startup::SecretKey;
 use pgwire::tokio::process_socket;
 use tokio::net::{TcpListener, TcpStream};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::copy::NodusCopyHandler;
 use crate::extended_query::NodusExtendedQueryHandler;
@@ -109,7 +109,7 @@ impl CancelHandler for NodusCancelHandler {
     async fn on_cancel_request(&self, cancel: CancelRequest) {
         let secret = secret_key_to_i32(&cancel.secret_key);
         let accepted = self.registry.cancel_backend_query(cancel.pid, secret);
-        info!(
+        debug!(
             "Received cancel request for backend pid={} accepted={}",
             cancel.pid, accepted
         );
