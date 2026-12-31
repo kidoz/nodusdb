@@ -244,25 +244,26 @@ impl SimpleQueryHandler for NodusQueryHandler {
             }
         }
         for stmt in statements {
-            let plan = match nodus_executor::plan_statement(&stmt, &[]) {
-                Ok(plan) => plan,
-                Err(e) => {
-                    error!("Failed to plan SQL");
-                    self.metrics.query_errors_total.inc();
-                    // A batch stops at its first failure, after the
-                    // statements before it report, as PostgreSQL's does.
-                    let message = e.to_string();
-                    let code = match sqlstate_for_execution_error(&message) {
-                        "XX000" => "0A000",
-                        code => code,
-                    };
-                    responses.push(Response::Error(Box::new(error_info(
-                        "ERROR", code, &message,
-                    ))));
-                    failed = true;
-                    break;
-                }
-            };
+            let plan =
+                match plan_off_reactor(move || nodus_executor::plan_statement(&stmt, &[])).await {
+                    Ok(plan) => plan,
+                    Err(e) => {
+                        error!("Failed to plan SQL");
+                        self.metrics.query_errors_total.inc();
+                        // A batch stops at its first failure, after the
+                        // statements before it report, as PostgreSQL's does.
+                        let message = e.to_string();
+                        let code = match sqlstate_for_execution_error(&message) {
+                            "XX000" => "0A000",
+                            code => code,
+                        };
+                        responses.push(Response::Error(Box::new(error_info(
+                            "ERROR", code, &message,
+                        ))));
+                        failed = true;
+                        break;
+                    }
+                };
 
             let plan = transaction_plan(client, plan)?;
             let executed_plan = plan.clone();
@@ -368,10 +369,15 @@ impl NodusQueryHandler {
         // Stream only a lone SELECT; batches and other statements keep the
         // existing path (which echoes ParameterStatus, drives tx state, etc.).
         let plan = match nodus_sql::parse_sql(query) {
-            Ok(stmts) if stmts.len() == 1 => match nodus_executor::plan_statement(&stmts[0], &[]) {
-                Ok(plan @ nodus_executor::LogicalPlan::Select { .. }) => plan,
-                _ => return Ok(false),
-            },
+            Ok(mut stmts) if stmts.len() == 1 => {
+                let Some(stmt) = stmts.pop() else {
+                    return Ok(false);
+                };
+                match plan_off_reactor(move || nodus_executor::plan_statement(&stmt, &[])).await {
+                    Ok(plan @ nodus_executor::LogicalPlan::Select { .. }) => plan,
+                    _ => return Ok(false),
+                }
+            }
             _ => return Ok(false),
         };
 
@@ -499,5 +505,67 @@ impl NodusQueryHandler {
                 Err(to_exec_error(e, self))
             }
         }
+    }
+}
+
+/// Runs `plan_statement` on the blocking pool so CPU-heavy constant folding or
+/// planning cannot stall the async connection task. Panics inside planning are
+/// caught at the `spawn_blocking` boundary and surfaced as internal errors.
+pub(crate) async fn plan_off_reactor<F>(plan_fn: F) -> anyhow::Result<nodus_executor::LogicalPlan>
+where
+    F: FnOnce() -> anyhow::Result<nodus_executor::LogicalPlan> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(plan_fn).await {
+        Ok(result) => result,
+        Err(join_err) => {
+            let detail = if join_err.is_panic() {
+                match join_err.into_panic().downcast::<String>() {
+                    Ok(s) => *s,
+                    Err(p) => match p.downcast::<&'static str>() {
+                        Ok(s) => s.to_string(),
+                        Err(_) => "unknown panic".to_string(),
+                    },
+                }
+            } else {
+                "planning task cancelled".to_string()
+            };
+            Err(anyhow::anyhow!("internal error planning query: {detail}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod availability_fix_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn plan_off_reactor_plans_and_maps_errors_and_panics() {
+        let stmts = nodus_sql::parse_sql("select 1").unwrap();
+        let stmt = stmts[0].clone();
+        let plan = plan_off_reactor(move || nodus_executor::plan_statement(&stmt, &[]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            plan,
+            nodus_executor::LogicalPlan::Select { .. }
+                | nodus_executor::LogicalPlan::SelectLiteral { .. }
+        ));
+
+        let bad = nodus_sql::parse_sql("select from").unwrap_err();
+        assert!(
+            plan_off_reactor(move || Err(anyhow::anyhow!(bad.to_string())))
+                .await
+                .is_err()
+        );
+
+        let join_panic = plan_off_reactor(|| panic!("planner boom"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            join_panic.contains("internal error planning query"),
+            "{join_panic}"
+        );
+        assert!(join_panic.contains("planner boom"), "{join_panic}");
     }
 }

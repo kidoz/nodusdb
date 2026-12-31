@@ -106,7 +106,10 @@ impl NodusExtendedQueryHandler {
         let mut fields = vec![];
         if let Ok(mut stmts) = nodus_sql::parse_sql(query_str)
             && let Some(parsed) = stmts.pop()
-            && let Ok(plan) = nodus_executor::plan_statement(&parsed, &parameters)
+            && let Ok(plan) = crate::simple_query::plan_off_reactor(move || {
+                nodus_executor::plan_statement(&parsed, &parameters)
+            })
+            .await
             && let Some(probe) = describe_probe_plan(&plan)
             && let Ok(out) = execute_off_reactor(self.executor.clone(), ctx.clone(), probe).await
         {
@@ -143,7 +146,11 @@ impl NodusExtendedQueryHandler {
             return Vec::new();
         };
         let parameters = vec![nodus_executor::Value::Null; parameter_count];
-        let Ok(plan) = nodus_executor::plan_statement(&parsed, &parameters) else {
+        let Ok(plan) = crate::simple_query::plan_off_reactor(move || {
+            nodus_executor::plan_statement(&parsed, &parameters)
+        })
+        .await
+        else {
             return Vec::new();
         };
 
@@ -191,10 +198,19 @@ impl NodusExtendedQueryHandler {
         }
         let raw_sql = &portal.statement.statement;
         let plan = match nodus_sql::parse_sql(raw_sql) {
-            Ok(stmts) if stmts.len() == 1 => match nodus_executor::plan_statement(&stmts[0], &[]) {
-                Ok(plan @ nodus_executor::LogicalPlan::Select { .. }) => plan,
-                _ => return Ok(None),
-            },
+            Ok(mut stmts) if stmts.len() == 1 => {
+                let Some(stmt) = stmts.pop() else {
+                    return Ok(None);
+                };
+                match crate::simple_query::plan_off_reactor(move || {
+                    nodus_executor::plan_statement(&stmt, &[])
+                })
+                .await
+                {
+                    Ok(plan @ nodus_executor::LogicalPlan::Select { .. }) => plan,
+                    _ => return Ok(None),
+                }
+            }
             _ => return Ok(None),
         };
 
@@ -423,8 +439,12 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
             let statements = nodus_sql::parse_sql(&portal.statement.statement)
                 .map_err(|e| user_error("ERROR", "42601", e.to_string()))?;
             if let Some(statement) = statements.first() {
-                let plan = nodus_executor::plan_statement(statement, &[])
-                    .map_err(|_| user_error("ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block"))?;
+                let statement = statement.clone();
+                let plan = crate::simple_query::plan_off_reactor(move || {
+                    nodus_executor::plan_statement(&statement, &[])
+                })
+                .await
+                .map_err(|_| user_error("ERROR", "25P02", "current transaction is aborted, commands ignored until end of transaction block"))?;
                 transaction_plan(client, plan)?;
             }
         }
@@ -1075,7 +1095,11 @@ impl ExtendedQueryHandler for NodusExtendedQueryHandler {
                 return Err(PgWireError::UserError(Box::new(err)));
             }
         };
-        let plan = match nodus_executor::plan_statement(&stmt, &params) {
+        let plan = match crate::simple_query::plan_off_reactor(move || {
+            nodus_executor::plan_statement(&stmt, &params)
+        })
+        .await
+        {
             Ok(plan) => plan,
             Err(e) => {
                 error!("Failed to plan SQL");
