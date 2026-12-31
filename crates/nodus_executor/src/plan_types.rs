@@ -1481,6 +1481,8 @@ pub struct RoleAttrsPatch {
     pub valid_until: Option<Option<String>>,
     #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
+    pub clear_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

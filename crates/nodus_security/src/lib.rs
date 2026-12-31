@@ -110,6 +110,35 @@ impl SessionRegistry {
         }
     }
 
+    /// Admit a login and claim its slot under the same lock. Startup has
+    /// already registered the connection with an anonymous principal.
+    pub fn admit_login(
+        &self,
+        session_id: &str,
+        principal_id: PrincipalId,
+        database_id: DatabaseId,
+        limit: i32,
+    ) -> bool {
+        let Ok(mut sessions) = self.sessions.write() else {
+            return false;
+        };
+        if limit >= 0
+            && sessions
+                .values()
+                .filter(|s| s.principal_id == principal_id)
+                .count()
+                >= limit as usize
+        {
+            return false;
+        }
+        let Some(entry) = sessions.get_mut(session_id) else {
+            return false;
+        };
+        entry.principal_id = principal_id;
+        entry.database_id = Some(database_id);
+        true
+    }
+
     pub fn update_principal(&self, session_id: &str, principal_id: PrincipalId) {
         if let Some(e) = self.sessions.write().unwrap().get_mut(session_id) {
             e.principal_id = principal_id;
@@ -282,6 +311,15 @@ pub struct PasswordAuthenticator {
     catalog: Arc<dyn CatalogReader>,
 }
 
+/// None means an invalid stored date. Login fails closed for these records.
+pub fn password_valid_at(until: &str, now: UtcTimestamp) -> Option<bool> {
+    match until.trim().to_ascii_lowercase().as_str() {
+        "infinity" | "+infinity" => Some(true),
+        "-infinity" => Some(false),
+        _ => Some(now < UtcTimestamp::parse_utc(until)?),
+    }
+}
+
 impl PasswordAuthenticator {
     pub fn new(catalog: Arc<dyn CatalogReader>) -> Self {
         Self {
@@ -353,6 +391,18 @@ impl PasswordAuthenticator {
             .is_ok_and(|principal| !principal.attributes.can_login)
     }
 
+    pub fn connection_limit(&self, id: PrincipalId) -> Result<i32, AuthError> {
+        let role = self
+            .catalog
+            .get_principal_by_id(id)
+            .map_err(|_| AuthError::InvalidCredentials(id.to_string()))?;
+        Ok(if role.attributes.superuser {
+            -1
+        } else {
+            role.attributes.connection_limit
+        })
+    }
+
     /// Resolves a startup database and verifies that a database-scoped
     /// principal is used only in that database. Global principals have no
     /// database restriction.
@@ -413,6 +463,11 @@ impl PasswordAuthenticator {
         }
         .map_err(|_| denied())?;
         if principal.name != username
+            || principal
+                .attributes
+                .valid_until
+                .as_deref()
+                .is_some_and(|until| password_valid_at(until, UtcTimestamp::now()) != Some(true))
             || principal.state != DescriptorState::Public
             || !(matches!(
                 principal.principal_type,

@@ -3062,7 +3062,7 @@ fn role_attributes(
             _ => anyhow::bail!("VALID UNTIL must be a string literal"),
         }
     }
-    if let Some(password) = password {
+    if let Some(password @ sqlparser::ast::Password::Password(_)) = password {
         attributes.password = Some(password_verifier(password, params)?);
     }
     Ok(attributes)
@@ -3094,9 +3094,13 @@ fn role_attrs_patch(
             },
             O::Password(password) => match password {
                 sqlparser::ast::Password::Password(expr) => {
+                    patch.clear_password = false;
                     patch.password = Some(password_verifier(password, params)?)
                 }
-                sqlparser::ast::Password::NullPassword => patch.password = None,
+                sqlparser::ast::Password::NullPassword => {
+                    patch.clear_password = true;
+                    patch.password = None;
+                }
             },
         }
     }

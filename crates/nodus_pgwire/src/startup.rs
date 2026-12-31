@@ -393,9 +393,27 @@ impl StartupHandler for NodusStartupHandler {
                                 Ok(id) => id,
                                 Err(_) => return reject_for(client, &database_name).await,
                             };
-                            self.registry
-                                .update_principal(&session_id, session.principal_id);
-                            self.registry.update_database(&session_id, database_id);
+                            let Ok(limit) =
+                                self.authenticator.connection_limit(session.principal_id)
+                            else {
+                                return reject_for(client, &exchange.username).await;
+                            };
+                            if !self.registry.admit_login(
+                                &session_id,
+                                session.principal_id,
+                                database_id,
+                                limit,
+                            ) {
+                                return reject_with(
+                                    client,
+                                    ErrorInfo::new(
+                                        "FATAL".into(),
+                                        "53300".into(),
+                                        "too many connections for role".into(),
+                                    ),
+                                )
+                                .await;
+                            }
                             client.metadata_mut().insert(
                                 METADATA_NODUS_PRINCIPAL_ID.to_string(),
                                 session.principal_id.to_string(),

@@ -237,6 +237,7 @@ impl MemExecutor {
         if self.catalog_reader.get_principal_by_name(&name).is_ok() {
             anyhow::bail!("role \"{name}\" already exists");
         }
+        validate_login_options(&attributes)?;
         let created = self
             .catalog_writer
             .create_role(nodus_catalog::CreateRoleRequest {
@@ -317,7 +318,19 @@ impl MemExecutor {
         let mut attributes = principal.attributes.clone();
         match &action {
             AlterRoleAction::Attributes { patch } => {
+                if principal.name == "nodus"
+                    && principal.principal_type == PrincipalType::User
+                    && (patch.password.is_some()
+                        || patch.clear_password
+                        || patch.can_login == Some(false))
+                {
+                    return Err(DbError::new("bootstrap login is managed by the operator")
+                        .hint("Rotate admin.password on every node.")
+                        .code("0A000")
+                        .into());
+                }
                 apply_patch(&mut attributes, patch);
+                validate_login_options(&attributes)?;
             }
             AlterRoleAction::Rename { .. } => {}
             AlterRoleAction::SetSetting { name, value } => {
@@ -1178,6 +1191,22 @@ fn kind_kind(kind: &str) -> Result<GrantKind> {
     }
 }
 
+fn validate_login_options(attributes: &RoleAttributes) -> Result<()> {
+    if attributes.connection_limit < -1 {
+        return Err(DbError::new("invalid connection limit")
+            .code("22023")
+            .into());
+    }
+    if let Some(until) = &attributes.valid_until
+        && nodus_security::password_valid_at(until, nodus_temporal::UtcTimestamp::now()).is_none()
+    {
+        return Err(DbError::new("invalid VALID UNTIL timestamp")
+            .code("22007")
+            .into());
+    }
+    Ok(())
+}
+
 /// Applies an `ALTER ROLE` option patch over a role's attributes.
 fn apply_patch(attributes: &mut RoleAttributes, patch: &crate::plan_types::RoleAttrsPatch) {
     if let Some(value) = patch.can_login {
@@ -1207,7 +1236,9 @@ fn apply_patch(attributes: &mut RoleAttributes, patch: &crate::plan_types::RoleA
     if let Some(value) = &patch.valid_until {
         attributes.valid_until = value.clone();
     }
-    if let Some(value) = &patch.password {
+    if patch.clear_password {
+        attributes.password = None;
+    } else if let Some(value) = &patch.password {
         attributes.password = Some(value.clone());
     }
 }

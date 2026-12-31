@@ -28,6 +28,23 @@ impl UtcTimestamp {
         Self(Repr::Instant(Timestamp::now()))
     }
 
+    /// Parse an ISO instant. A bare date or local timestamp uses UTC.
+    pub fn parse_utc(input: &str) -> Option<Self> {
+        let input = input.trim();
+        if let Ok(ts) = input.parse::<Timestamp>() {
+            return Some(Self(Repr::Instant(ts)));
+        }
+        let local = input.parse::<jiff::civil::DateTime>().ok().or_else(|| {
+            input
+                .parse::<jiff::civil::Date>()
+                .ok()
+                .map(|date| date.at(0, 0, 0, 0))
+        })?;
+        Some(Self(Repr::Instant(
+            jiff::tz::Offset::UTC.to_timestamp(local).ok()?,
+        )))
+    }
+
     /// Converts the physical timestamp carried by a catalog mutation.
     pub fn from_timestamp_micros(micros: i64) -> Option<Self> {
         DateTime::from_timestamp_micros(micros).map(Self::from)

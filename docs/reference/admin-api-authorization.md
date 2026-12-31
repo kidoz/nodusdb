@@ -64,6 +64,17 @@ Set `admin.password` (or `NODUS_ADMIN__PASSWORD`) to use a known bootstrap
 password. When it is unset, the server generates a random password at startup
 and keeps it out of the logs.
 
+For the configured bootstrap user, SQL password changes and NOLOGIN return
+`0A000`. Rotate `admin.password` on all nodes through deployment configuration.
+Ordinary SQL roles can clear their password verifier with `ALTER ROLE ...
+PASSWORD NULL`. A role administrator must have authority to alter the role.
+
+New logins check VALID UNTIL. Dates and offset-free ISO timestamps use UTC,
+explicit offsets identify an instant and `infinity` removes the expiration.
+The connection limit is per server process and principal. A limit of -1 is
+unlimited. The check and admission of a pgwire connection share the session
+registry lock. Superuser roles are exempt. Existing sessions remain active.
+
 Statement tracing at debug level, `/api/v1/sessions`, and `/api/v1/queries`
 use the same SQL display text. With the default `observability.log_redaction = true`,
 it shows keywords and punctuation, masks literals and identifiers, and omits

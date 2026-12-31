@@ -49,3 +49,49 @@ async fn scram_accepts_correct_password_and_rejects_wrong_one() {
 
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_observes_role_expiry_connection_limit_and_cleared_password() {
+    let server = TestServer::start_with_transactional_ddl().await.unwrap();
+    let open = |user: &str| {
+        format!(
+            "host={} port={} user={user} password=nodus dbname=default",
+            server.pgwire_addr.ip(),
+            server.pgwire_addr.port()
+        )
+    };
+    let (admin, connection) = tokio_postgres::connect(&open("nodus"), NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    admin.batch_execute("CREATE ROLE limited LOGIN PASSWORD 'nodus' CONNECTION LIMIT 1 VALID UNTIL '2999-01-01'").await.unwrap();
+    let (first, session) = tokio_postgres::connect(&open("limited"), NoTls)
+        .await
+        .unwrap();
+    let session = tokio::spawn(session);
+    assert!(try_connect(&server, "limited", "nodus").await.is_err());
+    drop(first);
+    session.await.unwrap().unwrap();
+    try_connect(&server, "limited", "nodus").await.unwrap();
+    admin
+        .batch_execute("ALTER ROLE limited CONNECTION LIMIT -1 VALID UNTIL '2000-01-01T00:00:00Z'")
+        .await
+        .unwrap();
+    assert!(try_connect(&server, "limited", "nodus").await.is_err());
+    admin
+        .batch_execute("ALTER ROLE limited VALID UNTIL 'infinity'")
+        .await
+        .unwrap();
+    try_connect(&server, "limited", "nodus").await.unwrap();
+    admin
+        .batch_execute("ALTER ROLE limited PASSWORD NULL")
+        .await
+        .unwrap();
+    assert!(try_connect(&server, "limited", "nodus").await.is_err());
+    let denied = admin
+        .batch_execute("ALTER ROLE nodus NOLOGIN")
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code().unwrap().code(), "0A000");
+    server.shutdown().await;
+}
