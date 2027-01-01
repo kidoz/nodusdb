@@ -9,6 +9,40 @@ use anyhow::Result;
 use nodus_authz::Action;
 use nodus_catalog::{PrincipalDescriptor, PrincipalId, PrincipalType, ResourceRef, RoleAttributes};
 
+/// A SQL statement can expand to several edits, including implicit
+/// principal creation and replacing a privilege's grant option.
+enum RoleEdit {
+    Create(nodus_catalog::CreateRoleRequest),
+    Drop(PrincipalId),
+    Add(nodus_catalog::AddRoleMemberRequest),
+    Remove(nodus_catalog::RemoveRoleMemberRequest),
+    Grant(nodus_catalog::GrantPrivilegesRequest),
+    Revoke(nodus_catalog::RevokePrivilegesRequest),
+}
+
+impl MemExecutor {
+    fn apply_role_edits(&self, edits: Vec<RoleEdit>) -> Result<()> {
+        self.session_catalog
+            .mutate_statement(edits.len(), |writer| {
+                for edit in edits {
+                    match edit {
+                        RoleEdit::Create(request) => {
+                            writer.create_role(request)?;
+                        }
+                        RoleEdit::Drop(id) => writer.drop_principal(id)?,
+                        RoleEdit::Add(request) => writer.add_role_member(request)?,
+                        RoleEdit::Remove(request) => writer.remove_role_member(request)?,
+                        RoleEdit::Grant(request) => {
+                            writer.grant_privileges(request)?;
+                        }
+                        RoleEdit::Revoke(request) => writer.revoke_privileges(request)?,
+                    }
+                }
+                Ok(())
+            })
+    }
+}
+
 /// The session's effective role after `SET ROLE` / `SET SESSION
 /// AUTHORIZATION`.
 #[derive(Debug, Clone)]
@@ -226,26 +260,25 @@ impl MemExecutor {
             anyhow::bail!("role \"{name}\" already exists");
         }
         validate_login_options(&attributes)?;
-        let created = self
-            .catalog_writer
-            .create_role(nodus_catalog::CreateRoleRequest {
-                id: PrincipalId::new(),
-                name: name.clone(),
-                principal_type: PrincipalType::Role,
-                database_id: None,
-                attributes,
-            })?;
+        let id = PrincipalId::new();
+        let mut edits = vec![RoleEdit::Create(nodus_catalog::CreateRoleRequest {
+            id,
+            name: name.clone(),
+            principal_type: PrincipalType::Role,
+            database_id: None,
+            attributes,
+        })];
         // `CREATEROLE` without `SUPERUSER` leaves the creator with the
         // admin option on the new role, as PostgreSQL records it.
         if !self.is_superuser(ctx) {
-            self.catalog_writer
-                .add_role_member(nodus_catalog::AddRoleMemberRequest {
-                    role_principal_id: created.id,
-                    member_id: self.effective_principal(ctx),
-                    admin_option: true,
-                    grantor: Some(self.effective_principal(ctx)),
-                })?;
+            edits.push(RoleEdit::Add(nodus_catalog::AddRoleMemberRequest {
+                role_principal_id: id,
+                member_id: self.effective_principal(ctx),
+                admin_option: true,
+                grantor: Some(self.effective_principal(ctx)),
+            }));
         }
+        self.apply_role_edits(edits)?;
         Ok(crate::QueryOutput::tag("CREATE ROLE"))
     }
 
@@ -488,9 +521,7 @@ impl MemExecutor {
                 planned.push(principal.id);
             }
         }
-        for id in planned {
-            self.catalog_writer.drop_principal(id)?;
-        }
+        self.apply_role_edits(planned.into_iter().map(RoleEdit::Drop).collect())?;
         Ok(crate::QueryOutput::tag("DROP ROLE"))
     }
 
@@ -531,17 +562,47 @@ impl MemExecutor {
             self.authorize_grant(ctx, target.resource.clone(), &required)?;
             planned.push((target, required));
         }
-        let roles = self.resolve_grantees(ctx, &grantees)?;
+        let mut edits = Vec::new();
+        let roles = self.resolve_grantees(ctx, &grantees, Some(&mut edits))?;
+        let mut seen = std::collections::HashSet::new();
         for (target, required) in planned {
-            // Publish the same explicit privileges that passed preflight.
-            // A wildcard ALL record could otherwise confer authority beyond
-            // this object's supported privilege set (for example table DDL).
-            for privilege in &required {
-                for role in &roles {
-                    self.grant_one(role, &target.resource, privilege, with_grant_option, ctx)?;
+            let grants = self
+                .catalog_reader
+                .get_grants_for_resource(target.resource.clone())?;
+            for privilege in required {
+                for &role in &roles {
+                    if !seen.insert((
+                        role,
+                        target.resource.clone(),
+                        privilege.to_ascii_uppercase(),
+                    )) {
+                        continue;
+                    }
+                    if let Some(grant) = grants.iter().find(|grant| {
+                        grant.principal_id == role
+                            && grant.privilege.eq_ignore_ascii_case(&privilege)
+                    }) {
+                        if grant.grantable == with_grant_option {
+                            continue;
+                        }
+                        edits.push(RoleEdit::Revoke(nodus_catalog::RevokePrivilegesRequest {
+                            principal_id: role,
+                            resource: target.resource.clone(),
+                            privilege: privilege.clone(),
+                        }));
+                    }
+                    edits.push(RoleEdit::Grant(nodus_catalog::GrantPrivilegesRequest {
+                        id: nodus_catalog::GrantId::new(),
+                        principal_id: role,
+                        resource: target.resource.clone(),
+                        privilege: privilege.clone(),
+                        grantable: with_grant_option,
+                        grantor: Some(self.effective_principal(ctx)),
+                    }));
                 }
             }
         }
+        self.apply_role_edits(edits)?;
         Ok(crate::QueryOutput::tag("GRANT"))
     }
 
@@ -554,7 +615,7 @@ impl MemExecutor {
         grantees: Vec<String>,
         grant_option_for: bool,
     ) -> Result<crate::QueryOutput> {
-        let roles = self.resolve_grantees(ctx, &grantees)?;
+        let roles = self.resolve_grantees(ctx, &grantees, None)?;
         let targets = self.grant_targets(&objects)?;
         for target in &targets {
             self.authorize(ctx, Action::ManageGrants, target.resource.clone())?;
@@ -562,13 +623,44 @@ impl MemExecutor {
                 self.check_privilege(privilege, target.kind)?;
             }
         }
-        for target in &targets {
-            for privilege in &privileges {
-                for role in &roles {
-                    self.revoke_one(role, &target.resource, privilege, grant_option_for)?;
+        let mut edits = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for target in targets {
+            for grant in self
+                .catalog_reader
+                .get_grants_for_resource(target.resource)?
+            {
+                if !roles.contains(&grant.principal_id)
+                    || grant_option_for && !grant.grantable
+                    || !privileges.iter().any(|p| {
+                        p.eq_ignore_ascii_case("ALL") || p.eq_ignore_ascii_case(&grant.privilege)
+                    })
+                    || !seen.insert((
+                        grant.principal_id,
+                        grant.resource.clone(),
+                        grant.privilege.to_ascii_uppercase(),
+                    ))
+                {
+                    continue;
+                }
+                edits.push(RoleEdit::Revoke(nodus_catalog::RevokePrivilegesRequest {
+                    principal_id: grant.principal_id,
+                    resource: grant.resource.clone(),
+                    privilege: grant.privilege.clone(),
+                }));
+                if grant_option_for {
+                    edits.push(RoleEdit::Grant(nodus_catalog::GrantPrivilegesRequest {
+                        id: nodus_catalog::GrantId::new(),
+                        principal_id: grant.principal_id,
+                        resource: grant.resource,
+                        privilege: grant.privilege,
+                        grantable: false,
+                        grantor: grant.grantor,
+                    }));
                 }
             }
         }
+        self.apply_role_edits(edits)?;
         Ok(crate::QueryOutput::tag("REVOKE"))
     }
 
@@ -642,6 +734,7 @@ impl MemExecutor {
                 }
             }
         }
+        let mut edits = Vec::new();
         for role in &resolved {
             for member in &resolved_members {
                 let existing = memberships
@@ -663,23 +756,20 @@ impl MemExecutor {
                             )),
                         );
                     }
-                    self.catalog_writer
-                        .add_role_member(nodus_catalog::AddRoleMemberRequest {
-                            role_principal_id: role.id,
-                            member_id: member.id,
-                            admin_option,
-                            grantor: Some(self.effective_principal(ctx)),
-                        })?;
+                    edits.push(RoleEdit::Add(nodus_catalog::AddRoleMemberRequest {
+                        role_principal_id: role.id,
+                        member_id: member.id,
+                        admin_option,
+                        grantor: Some(self.effective_principal(ctx)),
+                    }));
                 } else {
                     if admin_only && let Some((_, _, true, grantor)) = existing {
-                        self.catalog_writer.add_role_member(
-                            nodus_catalog::AddRoleMemberRequest {
-                                role_principal_id: role.id,
-                                member_id: member.id,
-                                admin_option: false,
-                                grantor,
-                            },
-                        )?;
+                        edits.push(RoleEdit::Add(nodus_catalog::AddRoleMemberRequest {
+                            role_principal_id: role.id,
+                            member_id: member.id,
+                            admin_option: false,
+                            grantor,
+                        }));
                         continue;
                     }
                     if existing.is_none() {
@@ -700,16 +790,15 @@ impl MemExecutor {
                         continue;
                     }
                     if !admin_only {
-                        self.catalog_writer.remove_role_member(
-                            nodus_catalog::RemoveRoleMemberRequest {
-                                role_principal_id: role.id,
-                                member_id: member.id,
-                            },
-                        )?;
+                        edits.push(RoleEdit::Remove(nodus_catalog::RemoveRoleMemberRequest {
+                            role_principal_id: role.id,
+                            member_id: member.id,
+                        }));
                     }
                 }
             }
         }
+        self.apply_role_edits(edits)?;
         let tag = if grant { "GRANT ROLE" } else { "REVOKE ROLE" };
         Ok(crate::QueryOutput::tag(tag))
     }
@@ -852,13 +941,13 @@ impl MemExecutor {
         self.role_named(name)
     }
 
-    /// The grantees of a `GRANT` / `REVOKE`, with `PUBLIC` made on first
-    /// use.
+    /// Only a grant can create PUBLIC. Stage it in the same statement.
     fn resolve_grantees(
         &self,
         ctx: &ExecutionContext,
         grantees: &[String],
-    ) -> Result<Vec<PrincipalDescriptor>> {
+        grant_edits: Option<&mut Vec<RoleEdit>>,
+    ) -> Result<Vec<PrincipalId>> {
         let mut roles = Vec::new();
         let mut needs_public = false;
         for grantee in grantees {
@@ -867,24 +956,23 @@ impl MemExecutor {
                     .catalog_reader
                     .get_principal_by_name(nodus_catalog::PUBLIC_ROLE)
                 {
-                    Ok(role) => roles.push(role),
+                    Ok(role) => roles.push(role.id),
                     Err(_) => needs_public = true,
                 }
-                continue;
+            } else {
+                roles.push(self.resolve_grantee_name(ctx, grantee)?.id);
             }
-            roles.push(self.resolve_grantee_name(ctx, grantee)?);
         }
-        if needs_public {
-            roles.push(
-                self.catalog_writer
-                    .create_role(nodus_catalog::CreateRoleRequest {
-                        id: PrincipalId::new(),
-                        name: nodus_catalog::PUBLIC_ROLE.to_string(),
-                        principal_type: PrincipalType::Public,
-                        database_id: None,
-                        attributes: Default::default(),
-                    })?,
-            );
+        if needs_public && let Some(edits) = grant_edits {
+            let id = PrincipalId::new();
+            edits.push(RoleEdit::Create(nodus_catalog::CreateRoleRequest {
+                id,
+                name: nodus_catalog::PUBLIC_ROLE.to_string(),
+                principal_type: PrincipalType::Public,
+                database_id: None,
+                attributes: Default::default(),
+            }));
+            roles.push(id);
         }
         Ok(roles)
     }
@@ -991,116 +1079,6 @@ impl MemExecutor {
             "invalid privilege type {privilege} for {}",
             kind.error_noun()
         )
-    }
-
-    /// Applies one grant, replacing an existing one (the grant option may
-    /// change).
-    fn grant_one(
-        &self,
-        role: &PrincipalDescriptor,
-        resource: &ResourceRef,
-        privilege: &str,
-        grantable: bool,
-        ctx: &ExecutionContext,
-    ) -> Result<()> {
-        let existing = self
-            .catalog_reader
-            .get_grants_for_resource(resource.clone())?
-            .into_iter()
-            .find(|grant| {
-                grant.principal_id == role.id && grant.privilege.eq_ignore_ascii_case(privilege)
-            });
-        match existing {
-            Some(grant) if grant.grantable == grantable => Ok(()),
-            Some(_) => {
-                self.catalog_writer
-                    .revoke_privileges(nodus_catalog::RevokePrivilegesRequest {
-                        principal_id: role.id,
-                        resource: resource.clone(),
-                        privilege: privilege.to_string(),
-                    })?;
-                self.catalog_writer
-                    .grant_privileges(nodus_catalog::GrantPrivilegesRequest {
-                        id: nodus_catalog::GrantId::new(),
-                        principal_id: role.id,
-                        resource: resource.clone(),
-                        privilege: privilege.to_string(),
-                        grantable,
-                        grantor: Some(self.effective_principal(ctx)),
-                    })?;
-                Ok(())
-            }
-            None => {
-                self.catalog_writer
-                    .grant_privileges(nodus_catalog::GrantPrivilegesRequest {
-                        id: nodus_catalog::GrantId::new(),
-                        principal_id: role.id,
-                        resource: resource.clone(),
-                        privilege: privilege.to_string(),
-                        grantable,
-                        grantor: Some(self.effective_principal(ctx)),
-                    })?;
-                Ok(())
-            }
-        }
-    }
-
-    /// Applies one revoke; `GRANT OPTION FOR` withdraws only the option.
-    fn revoke_one(
-        &self,
-        role: &PrincipalDescriptor,
-        resource: &ResourceRef,
-        privilege: &str,
-        grant_option_for: bool,
-    ) -> Result<()> {
-        // `ALL` takes back every privilege the role holds on the resource;
-        // a named one just itself.
-        let all = privilege.eq_ignore_ascii_case("ALL");
-        let held: Vec<nodus_catalog::GrantDescriptor> = self
-            .catalog_reader
-            .get_grants_for_resource(resource.clone())?
-            .into_iter()
-            .filter(|grant| {
-                grant.principal_id == role.id
-                    && (all || grant.privilege.eq_ignore_ascii_case(privilege))
-            })
-            .collect();
-        if all {
-            for grant in held {
-                self.revoke_one(role, resource, &grant.privilege, grant_option_for)?;
-            }
-            return Ok(());
-        }
-        let Some(existing) = held.into_iter().next() else {
-            return Ok(());
-        };
-        if grant_option_for {
-            if !existing.grantable {
-                return Ok(());
-            }
-            self.catalog_writer
-                .revoke_privileges(nodus_catalog::RevokePrivilegesRequest {
-                    principal_id: role.id,
-                    resource: resource.clone(),
-                    privilege: privilege.to_string(),
-                })?;
-            self.catalog_writer
-                .grant_privileges(nodus_catalog::GrantPrivilegesRequest {
-                    id: nodus_catalog::GrantId::new(),
-                    principal_id: role.id,
-                    resource: resource.clone(),
-                    privilege: privilege.to_string(),
-                    grantable: false,
-                    grantor: existing.grantor,
-                })?;
-            return Ok(());
-        }
-        self.catalog_writer
-            .revoke_privileges(nodus_catalog::RevokePrivilegesRequest {
-                principal_id: role.id,
-                resource: resource.clone(),
-                privilege: privilege.to_string(),
-            })
     }
 
     /// A resource as a dependency list names it.

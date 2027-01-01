@@ -1,3 +1,5 @@
+# requires: transactional-ddl-v6
+# Multi-privilege statements publish a single catalog image.
 # Roles, GRANT / REVOKE, and the role catalogs. Expectations from
 # PostgreSQL 18.4.
 

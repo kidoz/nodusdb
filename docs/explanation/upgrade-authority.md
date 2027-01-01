@@ -186,6 +186,14 @@ Before the upgrade can start, every coordinator must reach level 5 and finish it
 
 Finalization enables the `transactional_ddl` feature gate for SQL catalog writes. Before finalization, Raft clusters use the legacy standalone DDL path. The same rule covers single-member Raft groups so a later join or restart cannot expose committed catalog intents to an earlier reader. After finalization, starting a level 5 binary on the upgraded data directory fails validation of the durable level 6 record.
 
+SQL role and privilege statements plan all catalog edits before writing. From
+level 6 they stage a single catalog image, including changes to grant options,
+implicit creation of PUBLIC and role memberships. Earlier Raft levels return
+SQLSTATE `0A000` before the first write if a statement requires more than one
+edit. This also applies to a single named privilege when replacing its grant
+option requires removing and recreating the grant. No-op and single-edit
+statements remain available outside transaction blocks.
+
 Savepoint rollback across WAL rotation and recovery preserves the intents that
 existed at the savepoint. A level 6 writer records a single-key clear as
 `ClearIntentV6`. Before finalization, a clear uses the older abort and intent

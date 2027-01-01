@@ -457,3 +457,80 @@ async fn large_object_pages_and_functions_respect_ownership() {
         .unwrap();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_role_edits_fail_before_first_publication() {
+    let server = TestServer::start().await.unwrap();
+    let admin = connect(&server, "nodus").await;
+    for sql in [
+        "CREATE ROLE group_one",
+        "CREATE ROLE group_two",
+        "CREATE ROLE recipient",
+        "CREATE TABLE grant_a (id INT PRIMARY KEY)",
+        "GRANT SELECT ON grant_a TO recipient WITH GRANT OPTION",
+        "GRANT UPDATE ON grant_a TO recipient",
+    ] {
+        admin.batch_execute(sql).await.unwrap();
+    }
+    for sql in [
+        "GRANT group_one, group_two TO recipient",
+        "DROP ROLE group_one, group_two",
+        "REVOKE SELECT, UPDATE ON grant_a FROM recipient",
+        "REVOKE GRANT OPTION FOR SELECT ON grant_a FROM recipient",
+        "GRANT INSERT, DELETE ON grant_a TO recipient",
+    ] {
+        let err = admin.batch_execute(sql).await.unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "0A000", "{sql}: {err:?}");
+    }
+    let row = admin.query_one("SELECT pg_has_role('recipient', 'group_one', 'MEMBER'), pg_has_role('recipient', 'group_two', 'MEMBER')", &[]).await.unwrap();
+    assert!(!row.get::<_, bool>(0));
+    assert!(!row.get::<_, bool>(1));
+    let grants = admin.query("SELECT privilege_type, is_grantable FROM information_schema.table_privileges WHERE table_name = 'grant_a' AND grantee = 'recipient' ORDER BY privilege_type", &[]).await.unwrap();
+    assert_eq!(grants.len(), 2);
+    assert_eq!(grants[0].get::<_, String>(0), "SELECT");
+    assert_eq!(grants[0].get::<_, String>(1), "YES");
+    assert_eq!(grants[1].get::<_, String>(0), "UPDATE");
+    admin
+        .batch_execute("GRANT group_one TO recipient")
+        .await
+        .unwrap();
+    let err = admin
+        .batch_execute("REVOKE group_one, group_two FROM recipient")
+        .await;
+    // The second membership is absent, so the single effective edit is safe.
+    err.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn role_edit_batches_follow_transaction_and_savepoint_boundaries() {
+    let (server, admin, _) = fixture().await;
+    let observer = connect(&server, "nodus").await;
+    admin
+        .batch_execute("CREATE ROLE group_one; CREATE ROLE group_two")
+        .await
+        .unwrap();
+    admin.batch_execute("BEGIN; GRANT group_one, group_two TO recipient; GRANT SELECT, SELECT, UPDATE ON grant_a TO recipient, recipient; SAVEPOINT keep; REVOKE ALL ON grant_a FROM recipient; DROP ROLE group_one, group_two; ROLLBACK TO keep").await.unwrap();
+    no_recipient_grants(&observer).await;
+    let members = "SELECT pg_has_role('recipient', 'group_one', 'MEMBER'), pg_has_role('recipient', 'group_two', 'MEMBER')";
+    let row = observer.query_one(members, &[]).await.unwrap();
+    assert!(!row.get::<_, bool>(0));
+    assert!(!row.get::<_, bool>(1));
+    admin.batch_execute("COMMIT").await.unwrap();
+    let row = observer.query_one(members, &[]).await.unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert!(row.get::<_, bool>(1));
+    let grants = observer.query("SELECT privilege_type FROM information_schema.table_privileges WHERE table_name = 'grant_a' AND grantee = 'recipient'", &[]).await.unwrap();
+    assert_eq!(grants.len(), 2);
+    admin.batch_execute("REVOKE ALL ON grant_a FROM recipient; REVOKE group_one, group_two FROM recipient; DROP ROLE group_one, group_two").await.unwrap();
+    no_recipient_grants(&observer).await;
+    let count = observer
+        .query_one(
+            "SELECT count(*) FROM pg_roles WHERE rolname IN ('group_one', 'group_two')",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(count.get::<_, i64>(0), 0);
+    server.shutdown().await;
+}

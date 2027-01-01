@@ -239,6 +239,28 @@ impl SessionCatalog {
         Ok(())
     }
 
+    /// Legacy Raft catalog commands publish independently. Reject a
+    /// multi-edit statement before dispatching even its first command.
+    pub(crate) fn mutate_statement(
+        &self,
+        edits: usize,
+        op: impl FnOnce(&dyn CatalogWriter) -> Result<()>,
+    ) -> Result<()> {
+        if edits == 0 {
+            return Ok(());
+        }
+        if edits > 1 {
+            anyhow::ensure!(
+                self.binding().is_some() && self.writer.transactional_ddl()?,
+                crate::error_fields::DbError::new(
+                    "multiple role or privilege changes require transactional-ddl-v6"
+                )
+                .code("0A000")
+            );
+        }
+        self.mutate(op)
+    }
+
     fn mutate<T>(&self, op: impl FnOnce(&dyn CatalogWriter) -> Result<T>) -> Result<T> {
         let Some(binding) = self.binding() else {
             return op(self.writer.as_ref());
