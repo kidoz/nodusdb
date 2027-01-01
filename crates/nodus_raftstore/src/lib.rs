@@ -35,6 +35,8 @@ pub mod backup;
 use apply_progress::ApplyProgress;
 mod catalog_apply;
 mod control_recovery;
+mod log_cache;
+use log_cache::LogCache;
 #[cfg(test)]
 mod crash_tests;
 pub mod migration;
@@ -599,10 +601,7 @@ struct AppliedState {
 /// in the log) is left untouched, preserving the log for follower replication.
 ///
 /// Returns `true` when it changed the recovered state.
-fn reconcile_torn_recovery(
-    log: &mut BTreeMap<u64, Entry<NodusTypeConfig>>,
-    applied: &mut AppliedState,
-) -> bool {
+fn reconcile_torn_recovery(log: &mut LogCache, applied: &mut AppliedState) -> bool {
     let Some(applied_id) = applied.last_applied else {
         return false;
     };
@@ -611,12 +610,13 @@ fn reconcile_torn_recovery(
     if expected == 0 {
         return false; // No retained applied prefix to validate.
     }
-    let present = log.range(purged_idx + 1..=applied_id.index).count() as u64;
-    if present == expected && log.get(&applied_id.index).map(|e| e.log_id) == Some(applied_id) {
+    let present = log.slots.range(purged_idx + 1..=applied_id.index).count() as u64;
+    if present == expected && log.slots.get(&applied_id.index).map(|e| e.log_id) == Some(applied_id)
+    {
         return false; // Applied prefix intact — healthy recovery.
     }
     applied.last_purged = Some(applied_id);
-    log.retain(|index, _| *index > applied_id.index);
+    log.discard_through(applied_id.index);
     true
 }
 
@@ -763,8 +763,8 @@ impl RaftMetaStore {
     /// Reads the persisted log. A scan failure or an unreadable record is
     /// propagated (fail closed): silently dropping the log tail would invite
     /// re-application of committed entries or loss of unreplicated ones.
-    fn load_log(&self) -> anyhow::Result<BTreeMap<u64, Entry<NodusTypeConfig>>> {
-        let mut out = BTreeMap::new();
+    fn load_log(&self) -> anyhow::Result<LogCache> {
+        let mut out = LogCache::default();
         let range = KeyRange {
             start: Bytes::from_static(RAFT_LOG_PREFIX),
             end: Bytes::from_static(RAFT_LOG_END),
@@ -780,7 +780,11 @@ impl RaftMetaStore {
             let entry = serde_json::from_slice::<Entry<NodusTypeConfig>>(payload).map_err(|e| {
                 anyhow::anyhow!("decode persisted Raft log entry at key {:?}: {e}", pair.key)
             })?;
-            out.insert(entry.log_id.index, entry);
+            anyhow::ensure!(
+                pair.key.as_ref() == log_key(entry.log_id.index),
+                "persisted Raft log key disagrees with entry id"
+            );
+            out.insert(entry, payload.len() as u64, true);
         }
         Ok(out)
     }
@@ -872,10 +876,7 @@ pub struct NodusRaftStore {
     deferral: SnapshotDeferral,
     deferred_purge: Arc<std::sync::Mutex<Option<LogId<u64>>>>,
     telemetry_observer: RaftTelemetryObserver,
-    pub log: Arc<RwLock<BTreeMap<u64, Entry<NodusTypeConfig>>>>,
-    /// Serialized sizes share the log's lifetime so conflict truncation and
-    /// purge cannot leave stale bytes in the retention gauge.
-    log_serialized_sizes: Arc<std::sync::Mutex<BTreeMap<u64, u64>>>,
+    log: Arc<RwLock<LogCache>>,
     log_byte_retention: RaftLogByteRetention,
     pub vote: Arc<RwLock<Option<Vote<u64>>>>,
     pub state_machine: Arc<RwLock<StateMachine>>,
@@ -950,8 +951,7 @@ impl NodusRaftStore {
         Self {
             lifetime: tokio::sync::watch::channel(()).0,
             tracked_participants: Arc::new(AtomicBool::new(false)),
-            log: Arc::new(RwLock::new(BTreeMap::new())),
-            log_serialized_sizes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            log: Arc::new(RwLock::new(LogCache::default())),
             log_byte_retention: RaftLogByteRetention::default(),
             vote: Arc::new(RwLock::new(None)),
             state_machine: Arc::new(RwLock::new(StateMachine {
@@ -1013,7 +1013,7 @@ impl NodusRaftStore {
         // machine. Older releases could leave this shape on interrupted
         // conflict truncation. Never advertise the disconnected suffix.
         let mut previous = applied.last_applied.map(|id| id.index);
-        for &index in log.keys() {
+        for &index in log.slots.keys() {
             if applied.last_applied.is_some_and(|id| index <= id.index) {
                 continue;
             }
@@ -1079,18 +1079,15 @@ impl NodusRaftStore {
             }
             other => other,
         };
-        let log_serialized_sizes: BTreeMap<u64, u64> = log
-            .iter()
-            .map(|(index, entry)| Ok((*index, serialized_entry_bytes(entry)?)))
-            .collect::<anyhow::Result<_>>()?;
         let log_byte_retention = RaftLogByteRetention {
-            bytes: Arc::new(AtomicU64::new(log_serialized_sizes.values().sum())),
+            bytes: Arc::new(AtomicU64::new(
+                log.slots.values().map(|slot| slot.bytes).sum(),
+            )),
         };
         Ok(Self {
             lifetime: tokio::sync::watch::channel(()).0,
             tracked_participants: Arc::new(AtomicBool::new(tracked_participants)),
             log: Arc::new(RwLock::new(log)),
-            log_serialized_sizes: Arc::new(std::sync::Mutex::new(log_serialized_sizes)),
             log_byte_retention,
             vote: Arc::new(RwLock::new(vote)),
             state_machine: Arc::new(RwLock::new(StateMachine {
@@ -1606,20 +1603,6 @@ impl NodusRaftStore {
     }
 }
 
-impl RaftLogReader<NodusTypeConfig> for NodusRaftStore {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
-        &mut self,
-        range: RB,
-    ) -> Result<Vec<Entry<NodusTypeConfig>>, StorageError<u64>> {
-        let log = self.log.read().await;
-        let mut entries = vec![];
-        for (_, entry) in log.range(range.clone()) {
-            entries.push(entry.clone());
-        }
-        Ok(entries)
-    }
-}
-
 // --- Streamed snapshot record format ---------------------------------------
 // [magic "NSNP"][u16 version][u8 has_catalog][u64 len + catalog bytes?]
 // then repeated KV records to EOF: [u64 key_len][key][u64 val_len][val][u64 ver]
@@ -1901,7 +1884,14 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
     }
 
     async fn get_log_state(&mut self) -> Result<LogState<NodusTypeConfig>, StorageError<u64>> {
-        let last = self.log.read().await.values().last().map(|e| e.log_id);
+        let last = self
+            .log
+            .read()
+            .await
+            .slots
+            .values()
+            .next_back()
+            .map(|e| e.log_id);
         let purged = self.state_machine.read().await.last_purged;
         Ok(LogState {
             last_purged_log_id: purged,
@@ -1930,6 +1920,7 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
         // the JSON payloads it already serialized for storage.
         let serialized_bytes = if let Some(meta) = &self.meta {
             meta.append_entries(&batch).map_err(|e| {
+                log.invalidate();
                 StorageIOError::write_logs(AnyError::error(format!("persist log append: {e:#}")))
             })?
         } else {
@@ -1943,16 +1934,10 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
                     )))
                 })?
         };
-        let mut sizes = self
-            .log_serialized_sizes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (entry, bytes) in batch.into_iter().zip(serialized_bytes) {
-            if let Some(previous) = sizes.insert(entry.log_id.index, bytes) {
-                self.log_byte_retention.subtract(previous);
-            }
+            let previous = log.insert(entry, bytes, self.meta.is_some());
+            self.log_byte_retention.subtract(previous);
             self.log_byte_retention.add(bytes);
-            log.insert(entry.log_id.index, entry);
         }
         tracing::debug!(
             entries,
@@ -1970,13 +1955,14 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
         let mut log = self.log.write().await;
         // Delete from the tail. Each durable intermediate state must itself
         // be a prefix, including after process exit before the cache update.
-        while let Some((&key, _)) = log.range(log_id.index..).next_back() {
+        while let Some((&key, _)) = log.slots.range(log_id.index..).next_back() {
             // Drop the durable record before the cache entry: on failure the
             // entry stays cached and openraft sees the error, so a conflict
             // truncation is never acknowledged while the conflicting entry
             // would survive a restart.
             if let Some(meta) = &self.meta {
                 meta.delete_entry(key).map_err(|e| {
+                    log.invalidate();
                     StorageIOError::write_logs(AnyError::error(format!(
                         "delete conflict log entry {key}: {e:#}"
                     )))
@@ -1984,15 +1970,7 @@ impl RaftStorage<NodusTypeConfig> for NodusRaftStore {
             }
             #[cfg(test)]
             crash_tests::cut("truncate", key);
-            log.remove(&key);
-            let bytes = self
-                .log_serialized_sizes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
-            if let Some(bytes) = bytes {
-                self.log_byte_retention.subtract(bytes);
-            }
+            self.log_byte_retention.subtract(log.remove(key));
         }
         Ok(())
     }
@@ -2774,7 +2752,7 @@ mod tests {
     fn store_construction_succeeds_on_genuine_absence() {
         let engine: Arc<dyn KvEngine> = Arc::new(FailingKv::default());
         let store = NodusRaftStore::with_kv(engine).unwrap();
-        assert!(store.log.blocking_read().is_empty());
+        assert!(store.log.blocking_read().slots.is_empty());
         assert!(store.vote.blocking_read().is_none());
         let state_machine = store.state_machine.blocking_read();
         assert!(state_machine.last_applied_log.is_none());
@@ -2798,7 +2776,7 @@ mod tests {
             "error must carry the storage cause: {err}"
         );
         assert!(
-            store.log.read().await.is_empty(),
+            store.log.read().await.slots.is_empty(),
             "a failed append must not enter the cache"
         );
         // A failed intent write (before commit) propagates the same way.
@@ -2808,15 +2786,8 @@ mod tests {
             store.append_to_log(vec![blank_entry(1, 1)]).await.is_err(),
             "write-intent failure must also be reported"
         );
-        assert!(store.log.read().await.is_empty());
+        assert!(store.log.read().await.slots.is_empty());
         assert_eq!(store.log_byte_retention().get(), 0);
-        assert!(
-            store
-                .log_serialized_sizes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty()
-        );
     }
 
     /// A failed durable vote write is returned to openraft and the cached vote
@@ -2925,39 +2896,41 @@ mod tests {
     fn reconcile_leaves_a_healthy_recovery_untouched() {
         // The applied prefix (indices 1..=2) is fully present, plus an unapplied
         // tail at 3 — a normal restart, which must not be disturbed.
-        let mut log: BTreeMap<u64, Entry<NodusTypeConfig>> = [1, 2, 3]
-            .into_iter()
-            .map(|i| (i, blank_entry(1, i)))
-            .collect();
+        let mut log = LogCache::default();
+        for i in 1..=3 {
+            log.insert(blank_entry(1, i), 1, true);
+        }
         let mut applied = applied_at(2);
         assert!(!reconcile_torn_recovery(&mut log, &mut applied));
-        assert_eq!(log.len(), 3, "log preserved for follower replication");
+        assert_eq!(log.slots.len(), 3, "log preserved for follower replication");
         assert_eq!(applied.last_purged, None);
     }
 
     #[test]
     fn reconcile_repairs_an_applied_pointer_beyond_a_lost_log() {
         // Applied through index 3, but every log entry was lost on the crash.
-        let mut log: BTreeMap<u64, Entry<NodusTypeConfig>> = BTreeMap::new();
+        let mut log = LogCache::default();
         let mut applied = applied_at(3);
         let applied_id = applied.last_applied;
         assert!(reconcile_torn_recovery(&mut log, &mut applied));
         // Reported as purged through the applied watermark, so openraft serves
         // it from the snapshot/state machine instead of reading a missing entry.
         assert_eq!(applied.last_purged, applied_id);
-        assert!(log.is_empty());
+        assert!(log.slots.is_empty());
     }
 
     #[test]
     fn reconcile_drops_a_partial_applied_prefix() {
         // Applied through 3, but only 1,2 survived (index 3's append was lost).
-        let mut log: BTreeMap<u64, Entry<NodusTypeConfig>> =
-            [1, 2].into_iter().map(|i| (i, blank_entry(1, i))).collect();
+        let mut log = LogCache::default();
+        for i in 1..=2 {
+            log.insert(blank_entry(1, i), 1, true);
+        }
         let mut applied = applied_at(3);
         assert!(reconcile_torn_recovery(&mut log, &mut applied));
         assert_eq!(applied.last_purged, applied.last_applied);
         assert!(
-            log.is_empty(),
+            log.slots.is_empty(),
             "stale applied entries dropped below the purge watermark"
         );
     }

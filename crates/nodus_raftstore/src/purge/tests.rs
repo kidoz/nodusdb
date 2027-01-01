@@ -134,20 +134,13 @@ fn entry(index: u64) -> Entry<NodusTypeConfig> {
 }
 
 async fn assert_byte_accounting(store: &NodusRaftStore) {
-    let log = store.log.read().await;
-    let expected: u64 = log
-        .values()
+    let entries = store.clone().try_get_log_entries(..).await.unwrap();
+    let expected: u64 = entries
+        .iter()
         .map(|entry| serialized_entry_bytes(entry).unwrap())
         .sum();
     assert_eq!(store.log_byte_retention().get(), expected);
-    assert_eq!(
-        store
-            .log_serialized_sizes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len(),
-        log.len()
-    );
+    assert_eq!(entries.len(), store.log.read().await.slots.len());
 }
 
 async fn seed(kv: Arc<dyn KvEngine>, dir: PathBuf, count: u64) -> NodusRaftStore {
@@ -188,7 +181,12 @@ async fn assert_prefix(kv: Arc<dyn KvEngine>, dir: PathBuf, count: u64, purged: 
         (purged > 0).then_some(purged)
     );
     assert_eq!(
-        meta.load_log().unwrap().keys().copied().collect::<Vec<_>>(),
+        meta.load_log()
+            .unwrap()
+            .slots
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
         ((purged + 1)..=count).collect::<Vec<_>>()
     );
     let mut reopened = NodusRaftStore::with_kv_at(kv, dir).unwrap();
@@ -291,10 +289,24 @@ async fn purge_failures_keep_a_recoverable_prefix_and_report_error() {
             store.get_log_state().await.unwrap().last_purged_log_id,
             Some(entry(256).log_id)
         );
-        assert_eq!(
-            store.try_get_log_entries(257..=601).await.unwrap().len(),
-            345
-        );
+        let retained = store.try_get_log_entries(257..=601).await;
+        if matches!(fault, Fault::AfterCommit) {
+            // The second batch is gone on disk. Neither an evicted entry nor
+            // the formerly cached end of that batch may be returned as live.
+            assert!(
+                retained
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing durable Raft entry at index 257")
+            );
+            assert!(store.try_get_log_entries(512..=512).await.is_err());
+            assert_eq!(
+                store.try_get_log_entries(513..=601).await.unwrap().len(),
+                89
+            );
+        } else {
+            assert_eq!(retained.unwrap().len(), 345);
+        }
         drop(store);
         drop(kv);
         let reopened = Arc::new(LsmKvEngine::with_wal(dir.path().join("data"), None).unwrap());

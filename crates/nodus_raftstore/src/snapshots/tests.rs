@@ -270,13 +270,15 @@ async fn higher_term_snapshot_cannot_move_applied_index_backwards() {
 fn recovery_purges_conflicting_log_term_covered_by_checkpoint() {
     let old = LogId::new(openraft::CommittedLeaderId::new(1, 1), 1);
     let new = LogId::new(openraft::CommittedLeaderId::new(2, 1), 1);
-    let mut log = BTreeMap::from([(
-        1,
+    let mut log = LogCache::default();
+    log.insert(
         Entry {
             log_id: old,
             payload: openraft::EntryPayload::Blank,
         },
-    )]);
+        1,
+        true,
+    );
     let mut applied = AppliedState {
         last_applied: Some(new),
         ..Default::default()
@@ -284,7 +286,7 @@ fn recovery_purges_conflicting_log_term_covered_by_checkpoint() {
     assert!(reconcile_torn_recovery(&mut log, &mut applied));
     assert_eq!(applied.last_applied, Some(new));
     assert_eq!(applied.last_purged, Some(new));
-    assert!(log.is_empty());
+    assert!(log.slots.is_empty());
 }
 
 struct Compatibility {

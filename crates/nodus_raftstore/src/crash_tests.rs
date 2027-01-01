@@ -129,7 +129,7 @@ fn broken_unapplied_suffix_is_refused() {
     meta.append_entries(&[blank(1), blank(3)]).unwrap();
     let err = NodusRaftStore::with_kv(kv).err().unwrap();
     assert!(err.to_string().contains("Raft log gap"));
-    assert_eq!(meta.load_log().unwrap().len(), 2);
+    assert_eq!(meta.load_log().unwrap().slots.len(), 2);
 }
 
 #[tokio::test]

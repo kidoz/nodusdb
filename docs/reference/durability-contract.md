@@ -464,6 +464,15 @@ participate again. The server also reports HTTP 503 at `/readyz` when a
 hosted Raft worker stops and rejects local SQL reads from the stopped group.
 
 
+Each KV-backed Raft group keeps at most 256 decoded entries with at most
+4 MiB of serialized payload in its tail cache. Index, term and size metadata
+still grow with the retained log. The limits exclude the KV engine, the
+decoded object overhead and the caller's requested range. Recovery validates
+each persisted record and its index. A cache miss reads the backing KV store
+under the log read lock and fails on a missing entry or mismatched log ID.
+An uncertain append, truncation or purge invalidates the decoded cache.
+The ephemeral store retains every entry because it has no backing copy.
+
 Prefix purge writes at most 256 log tombstones and the corresponding applied-state
 record (including `last_purged`) in one KV transaction per batch. The WAL commit
 is synced before that batch updates the cached log and watermark. A crash between
