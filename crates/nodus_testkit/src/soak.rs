@@ -223,8 +223,11 @@ impl SoakArtifact {
             .output
             .lock()
             .map_err(|_| io::Error::other("soak artifact lock is poisoned"))?;
-        serde_json::to_writer(&mut *output, &event).map_err(io::Error::other)?;
-        output.write_all(b"\n")?;
+        // Emit each sample as one buffered record. Serializing directly
+        // into File makes every JSON token a separate system call.
+        let mut line = serde_json::to_vec(&event).map_err(io::Error::other)?;
+        line.push(b'\n');
+        output.write_all(&line)?;
         output.flush()
     }
 
