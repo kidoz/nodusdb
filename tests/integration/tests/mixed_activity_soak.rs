@@ -997,11 +997,14 @@ async fn execute(
     for _ in 0..5 {
         clients.push(Arc::new(cluster.pg_client(0).await?));
     }
-    let mut workers = Vec::new();
+    // On any early error cancel the clients before dropping the fixture.
+    // Detached workers would keep retrying against deleted storage and
+    // overwrite the original error samples in the final report.
+    let mut workers = tokio::task::JoinSet::new();
     for client in clients.iter().take(4).cloned() {
-        workers.push(tokio::spawn(writer(client, workload.clone())));
+        workers.spawn(writer(client, workload.clone()));
     }
-    workers.push(tokio::spawn(reader(clients[4].clone(), workload.clone())));
+    workers.spawn(reader(clients[4].clone(), workload.clone()));
 
     wait_for_acknowledged(&workload, 100).await?;
     set_phase(&phase, "backup");
@@ -1142,24 +1145,50 @@ async fn execute(
     let source = map["shards"][0]["id"]
         .as_str()
         .context("shard map omitted source id")?;
-    let split = cluster
-        .admin_post(
-            0,
-            &format!("/api/v1/shards/{table}/split?shard={source}&key={table}:3000"),
-        )
-        .await?;
-    let split_map = cluster
-        .wait_for_shards(&table, &split, &["left", "right"], Duration::from_secs(300))
-        .await?;
-    let rebalance = cluster.rebalance_after_split(&table, "1,2,3").await?;
-    if rebalance["rebalanced"] != true {
-        bail!("rebalance failed: {rebalance}");
-    }
-    let storage_before = allocated_storage(&cluster).await?;
-    wait_for_group_removal(&cluster, &format!("shard-{source}")).await?;
-    let storage_after =
-        wait_for_physical_reclamation(&cluster, &format!("shard-{source}"), &storage_before)
+    // A successful POST can already include source retirement. Capture
+    // the last complete sample while *all* replicas still host the source.
+    // Taking it after rebalance would measure unrelated WAL growth on
+    // replicas that finished reclaiming during the request.
+    let source_group = format!("shard-{source}");
+    let mut storage_before = None;
+    let observe = async {
+        loop {
+            let sample = allocated_storage(&cluster).await;
+            for node in &cluster.nodes {
+                if node.raft_applied_index(&source_group).await.is_err() {
+                    return;
+                }
+            }
+            if let Ok(sample) = sample {
+                storage_before = Some(sample);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let migrate = async {
+        let split = cluster
+            .post_to_meta_leader(&format!(
+                "/api/v1/shards/{table}/split?shard={source}&key={table}:3000"
+            ))
             .await?;
+        let split_map = cluster
+            .wait_for_shards(&table, &split, &["left", "right"], Duration::from_secs(300))
+            .await?;
+        let rebalance = cluster.rebalance_after_split(&table, "1,2,3").await?;
+        if rebalance["rebalanced"] != true {
+            bail!("rebalance failed: {rebalance}");
+        }
+        Ok::<_, anyhow::Error>((split, split_map))
+    };
+    tokio::pin!(migrate);
+    let (split, split_map) = tokio::select! {
+        result = &mut migrate => result?,
+        () = observe => migrate.await?,
+    };
+    let storage_before = storage_before.context("missing pre-retirement storage sample")?;
+    wait_for_group_removal(&cluster, &source_group).await?;
+    let storage_after =
+        wait_for_physical_reclamation(&cluster, &source_group, &storage_before).await?;
     workload.pause_writes.store(false, Ordering::Relaxed);
     set_phase(&phase, "workload");
     record_activity(
@@ -1197,8 +1226,8 @@ async fn execute(
         sustained_run = Some((started, initial_acknowledged, storage_before));
     }
     workload.stop_reads.store(true, Ordering::Relaxed);
-    for worker in workers {
-        worker.await.context("workload worker panicked")??;
+    while let Some(result) = workers.join_next().await {
+        result.context("workload worker panicked")??;
     }
     if let Some((started, initial_acknowledged, storage_before)) = sustained_run {
         let storage_after = allocated_storage(&cluster).await?;

@@ -93,11 +93,12 @@ Maintenance proceeds in this order while the workload continues:
    journaled-for-recovery response and wait for the two-shard map. Require the
    retired source group to be removed on every node and its physical namespace
    to be empty on every node before resuming writes. Allocated storage must not
-   increase after the baseline, and at least one node must show a decrease;
-   cleanup that completed before the baseline is therefore accepted without a
-   later decrease. Measurements are taken after destination copy/rebalance and
-   after source teardown, excluding the destination's own write growth from the
-   comparison. The activity record includes before/after logical and allocated
+   increase after the baseline, and at least one node must show a decrease.
+   Sample during the split and retain the last complete measurement for
+   which every node still hosts the source after the sample. The split request
+   can itself retire the source before returning. Compare that baseline to
+   storage after rebalance and source teardown. Any remaining destination
+   writes count against the measured savings. The activity record includes before/after logical and allocated
    bytes and sets `physical_reclamation_verified=true`; archived WAL is
    deliberately retained for backup policy. Any other split error fails. Copy
    checkpoints contain 256
