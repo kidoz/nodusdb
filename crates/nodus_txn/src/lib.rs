@@ -183,7 +183,7 @@ pub trait TxnManager: Send + Sync {
 
 // In-Memory MVP Implementation
 use crate::sync::RwLock;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 /// The clock plus the highest timestamp it has durably reserved. Issued
 /// timestamps never exceed `reserved` without a preceding [`TimestampStore::store`].
@@ -220,8 +220,9 @@ impl ClockState {
 
 struct ManagedTxn {
     record: TxnRecord,
-    /// Snapshot used for each write in record.write_set, in the same order.
-    write_snapshots: Vec<Timestamp>,
+    /// Each distinct write key needs only the earliest snapshot it used.
+    write_snapshots: HashMap<Vec<u8>, Timestamp>,
+    oldest_write: Option<Timestamp>,
 }
 
 #[derive(Default)]
@@ -230,6 +231,44 @@ struct Transactions {
     // Co-located under the same lock as publication. Overwriting a key
     // supersedes all earlier conflict sources for that key.
     latest: HashMap<Vec<u8>, Timestamp>,
+    readers: BTreeSet<(Timestamp, TxnId)>,
+    writers: BTreeSet<(Timestamp, TxnId)>,
+    finished: VecDeque<(Timestamp, TxnId)>,
+}
+
+impl Transactions {
+    fn unpin(&mut self, id: TxnId) {
+        let txn = &self.records[&id];
+        self.readers.remove(&(txn.record.read_ts, id));
+        if let Some(ts) = txn.oldest_write {
+            self.writers.remove(&(ts, id));
+        }
+    }
+
+    /// The commit clock advances under the table lock. Pop each obsolete
+    /// conflict source once, without scanning open or still-pinned records.
+    fn reap_finished(&mut self) {
+        let floor = self
+            .readers
+            .first()
+            .into_iter()
+            .chain(self.writers.first())
+            .map(|&(ts, _)| ts)
+            .min();
+        while let Some(&(ts, id)) = self.finished.front() {
+            if floor.is_some_and(|pin| ts >= pin) {
+                break;
+            }
+            self.finished.pop_front();
+            if let Some(txn) = self.records.remove(&id) {
+                for key in txn.write_snapshots.keys() {
+                    if self.latest.get(key) == Some(&ts) {
+                        self.latest.remove(key);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct MemTxnManager {
@@ -268,55 +307,6 @@ impl MemTxnManager {
             }),
             persistence: Some(store),
         })
-    }
-
-    /// Drops transaction records that can no longer affect a conflict check, so
-    /// the records map stays bounded instead of retaining every transaction ever
-    /// run. A committed record is only a conflict source for a future committer
-    /// whose `read_ts` is below its `commit_ts`; once `commit_ts` is at or below
-    /// the oldest still-open `read_ts` (and ≤ every future `read_ts`, since the
-    /// clock only advances), it can never conflict again. Aborted records never
-    /// participate in the check at all.
-    fn reap_finished(table: &mut Transactions) {
-        let Transactions { records, latest } = table;
-        let is_open = |s: TxnState| {
-            matches!(
-                s,
-                TxnState::Pending | TxnState::Writing | TxnState::Prepared | TxnState::Resolving
-            )
-        };
-        let watermark = records
-            .values()
-            .filter(|r| is_open(r.record.state))
-            .map(|r| {
-                r.write_snapshots
-                    .first()
-                    .copied()
-                    .unwrap_or(r.record.read_ts)
-            })
-            .min();
-        records.retain(|_, r| {
-            let keep = match r.record.state {
-                s if is_open(s) => true,
-                TxnState::Aborted => false,
-                // With no open readers, no future committer can have a read_ts below
-                // any existing commit_ts, so every committed record is reapable.
-                TxnState::Committed => match (watermark, r.record.commit_ts) {
-                    (Some(w), Some(c)) => c >= w,
-                    _ => false,
-                },
-                // Unreachable: every other state is covered by `is_open` above.
-                _ => true,
-            };
-            if !keep && let Some(ts) = r.record.commit_ts {
-                for key in &r.record.write_set {
-                    if latest.get(key) == Some(&ts) {
-                        latest.remove(key);
-                    }
-                }
-            }
-            keep
-        });
     }
 
     /// Guarantees `ts` is covered by a durable reservation before it is handed
@@ -363,11 +353,13 @@ impl TxnManager for MemTxnManager {
             commit_ts: None,
             write_set: Vec::new(),
         };
+        guard.readers.insert((read_ts, txn_id));
         guard.records.insert(
             txn_id,
             ManagedTxn {
                 record: record.clone(),
-                write_snapshots: Vec::new(),
+                write_snapshots: HashMap::new(),
+                oldest_write: None,
             },
         );
         Ok(record)
@@ -383,14 +375,19 @@ impl TxnManager for MemTxnManager {
             .get_mut(&txn_id)
             .filter(|r| matches!(r.record.state, TxnState::Pending | TxnState::Writing))
             .ok_or_else(|| anyhow::anyhow!("Transaction {} is not active", txn_id.0))?;
-        record.record.read_ts = self
+        let previous = record.record.read_ts;
+        let next = self
             .clock
             .write()
             .map_err(|_| anyhow::anyhow!("transaction clock lock poisoned, restart required"))?
             .hlc
             .tick()
             .min(upper_bound);
-        Ok(record.record.read_ts)
+        record.record.read_ts = next;
+        records.readers.remove(&(previous, txn_id));
+        records.readers.insert((next, txn_id));
+        records.reap_finished();
+        Ok(next)
     }
 
     fn track_write(&self, txn_id: TxnId, key: Vec<u8>) -> Result<()> {
@@ -398,13 +395,24 @@ impl TxnManager for MemTxnManager {
             .records
             .write()
             .map_err(|_| anyhow::anyhow!("transaction records lock poisoned, restart required"))?;
-        if let Some(record) = guard.records.get_mut(&txn_id) {
-            record.record.write_set.push(key);
-            record.write_snapshots.push(record.record.read_ts);
-            Ok(())
-        } else {
-            anyhow::bail!("Transaction {} not found", txn_id.0);
+        let txn = guard
+            .records
+            .get_mut(&txn_id)
+            .filter(|t| matches!(t.record.state, TxnState::Pending | TxnState::Writing))
+            .ok_or_else(|| anyhow::anyhow!("Transaction {} is not active", txn_id.0))?;
+        let ts = txn.record.read_ts;
+        txn.write_snapshots
+            .entry(key)
+            .and_modify(|first| *first = (*first).min(ts))
+            .or_insert(ts);
+        if txn.oldest_write.is_none_or(|old| ts < old) {
+            let previous = txn.oldest_write.replace(ts);
+            if let Some(old) = previous {
+                guard.writers.remove(&(old, txn_id));
+            }
+            guard.writers.insert((ts, txn_id));
         }
+        Ok(())
     }
 
     fn commit_with_storage(
@@ -422,12 +430,7 @@ impl TxnManager for MemTxnManager {
                 .records
                 .get(&txn_id)
                 .ok_or_else(|| anyhow::anyhow!("unknown transaction {}", txn_id.0))?;
-            let mut snapshots = HashMap::new();
-            for (key, &ts) in txn.record.write_set.iter().zip(&txn.write_snapshots) {
-                let first = snapshots.entry(key.clone()).or_insert(ts);
-                *first = (*first).min(ts);
-            }
-            snapshots
+            txn.write_snapshots.clone()
         };
         if !snapshots.is_empty()
             && let Err(error) = kv.validate_write_snapshots(txn_id, &snapshots)
@@ -458,14 +461,13 @@ impl TxnManager for MemTxnManager {
         // Later READ COMMITTED statements may advance the reader's GC pin, but
         // cannot erase an earlier write's conflict with a concurrent commit.
         let conflict = record
-            .record
-            .write_set
+            .write_snapshots
             .iter()
-            .zip(&record.write_snapshots)
             .any(|(key, snapshot)| guard.latest.get(key).is_some_and(|ts| ts > snapshot));
         if conflict {
+            guard.unpin(txn_id);
             guard.records.remove(&txn_id);
-            Self::reap_finished(&mut guard);
+            guard.reap_finished();
             anyhow::bail!("Write-write conflict detected on key. Transaction aborted.");
         }
 
@@ -482,18 +484,22 @@ impl TxnManager for MemTxnManager {
             ts
         };
 
-        let Transactions { records, latest } = &mut *guard;
+        guard.unpin(txn_id);
+        guard.finished.push_back((commit_ts, txn_id));
+        let Transactions {
+            records, latest, ..
+        } = &mut *guard;
         let record_mut = records
             .get_mut(&txn_id)
             .ok_or_else(|| anyhow::anyhow!("transaction {} disappeared", txn_id.0))?;
-        for key in &record_mut.record.write_set {
+        for key in record_mut.write_snapshots.keys() {
             latest.insert(key.clone(), commit_ts);
         }
         record_mut.record.state = TxnState::Committed;
         record_mut.record.commit_ts = Some(commit_ts);
         // Bound the records map: reclaim finished transactions that can no longer
         // be a conflict source now that this commit advanced the timeline.
-        Self::reap_finished(&mut guard);
+        guard.reap_finished();
         Ok(commit_ts)
     }
 
@@ -509,8 +515,9 @@ impl TxnManager for MemTxnManager {
             Some(_) => {
                 // An aborted transaction never participates in a conflict check,
                 // so drop its record immediately rather than retaining it.
+                guard.unpin(txn_id);
                 guard.records.remove(&txn_id);
-                Self::reap_finished(&mut guard);
+                guard.reap_finished();
                 Ok(())
             }
             None => anyhow::bail!("Transaction {} not found", txn_id.0),
@@ -523,17 +530,7 @@ impl TxnManager for MemTxnManager {
         let Ok(records) = self.records.read() else {
             return 0;
         };
-        let oldest_active = records
-            .records
-            .values()
-            .filter(|r| {
-                matches!(
-                    r.record.state,
-                    TxnState::Pending | TxnState::Writing | TxnState::Prepared
-                )
-            })
-            .map(|r| r.record.read_ts)
-            .min();
+        let oldest_active = records.readers.first().map(|&(ts, _)| ts);
         // Keep everything an active reader could still see; with no active txns,
         // the current clock lets GC reclaim all superseded versions.
         oldest_active.unwrap_or_else(|| self.clock.read().map_or(0, |clock| clock.hlc.now()))
@@ -621,6 +618,35 @@ mod tests {
         let other = manager.begin_txn().unwrap();
         manager.commit_txn(other.txn_id).unwrap();
         assert!(manager.commit_txn(tx.txn_id).is_err());
+    }
+
+    #[test]
+    fn coincident_pins_and_repeated_writes_are_tracked_independently() {
+        let manager = MemTxnManager::new();
+        let a = manager.begin_txn_at(10).unwrap().txn_id;
+        let b = manager.begin_txn_at(10).unwrap().txn_id;
+        manager.abort_txn(a).unwrap();
+        assert_eq!(manager.gc_watermark(), 10);
+        let writer = manager.begin_txn().unwrap().txn_id;
+        manager.track_write(writer, vec![1]).unwrap();
+        let committed = manager.commit_txn(writer).unwrap();
+        assert!(manager.track_write(writer, vec![2]).is_err());
+        for _ in 0..1000 {
+            manager.track_write(b, vec![1]).unwrap();
+        }
+        assert!(manager.refresh_snapshot(b, u64::MAX).unwrap() > committed);
+        manager.track_write(b, vec![1]).unwrap();
+        {
+            let state = manager.records.read().unwrap();
+            assert_eq!(state.records[&b].write_snapshots.len(), 1);
+            assert!(state.writers.contains(&(10, b)));
+            assert_eq!(state.finished.len(), 1);
+        }
+        assert!(manager.commit_txn(b).is_err());
+        let state = manager.records.read().unwrap();
+        assert!(state.readers.is_empty() && state.writers.is_empty());
+        assert!(state.latest.is_empty() && state.finished.is_empty());
+        assert!(state.records.is_empty());
     }
 
     #[test]
