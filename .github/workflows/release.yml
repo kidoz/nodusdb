@@ -44,13 +44,13 @@ jobs:
       - name: Stage artifacts
         run: |
           mkdir -p dist
-          cp target/release/nodus_server dist/
+          cp target/release/nodus_server deploy/nodus-check-reader dist/
           cp target/release/nodus_cli dist/nodusctl
           cp LICENSE NOTICE dist/
 
       - name: Generate checksums
         working-directory: dist
-        run: sha256sum nodus_server nodusctl LICENSE NOTICE > SHA256SUMS
+        run: sha256sum nodus_server nodus-check-reader nodusctl LICENSE NOTICE > SHA256SUMS
 
       - name: Generate binary SBOM
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
@@ -189,6 +189,7 @@ jobs:
         with:
           files: |
             dist/nodus_server
+            dist/nodus-check-reader
             dist/nodusctl
             dist/LICENSE
             dist/NOTICE

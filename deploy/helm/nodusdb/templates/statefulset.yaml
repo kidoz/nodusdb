@@ -32,6 +32,7 @@ spec:
               if [ "$ordinal" != "0" ]; then
                 export NODUS_CLUSTER__JOIN_PEERS="[\"{{ include "nodusdb.fullname" . }}-0.{{ include "nodusdb.fullname" . }}:{{ .Values.service.httpPort }}\"]"
               fi
+              /usr/local/bin/nodus-check-reader /usr/local/bin/nodus_server
               exec /usr/local/bin/nodus_server
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}

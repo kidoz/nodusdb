@@ -1,5 +1,30 @@
 # Test a rolling upgrade with two binaries
 
+## Operational rollback
+
+1. Before opening any production directory with a new release, retain the
+   original executable, configuration and a verified pre-upgrade backup.
+   Restore the backup to a separate directory and check representative rows.
+2. Keep the current `nodus-check-reader` outside the directory being upgraded.
+   Run `/usr/local/bin/nodus-check-reader /absolute/path/to/nodus_server`
+   before swapping a binary or attaching a volume. The check requires a
+   trusted executable. It runs an isolated capability probe without opening
+   the live store. A refusal stops the rollout. A pass establishes reader
+   capability only. The normal manifest, WAL and membership checks still apply.
+3. Replace one voter at a time. Verify readiness, catch-up and SQL results
+   before advancing. Use feature rollback only while the base level is 1
+   and the first upgrade remains unfinalized. Keep the compatible executable.
+4. To return to an older executable, isolate the upgraded cluster, preserve
+   its data and restore the verified copy with its matching release into
+   separate storage. Reconcile writes since that copy before redirecting
+   clients. Never point a historical reader at an upgraded volume.
+
+The current systemd unit, Helm chart and default container entrypoint run the check.
+An old image, an old unit or a direct invocation can bypass it. Keep the
+check in the deployment pipeline when replacing an entire image or unit.
+
+## Historical compatibility matrix
+
 The gate compares an authority-only maintenance reader with an admission-capable
 newer reader. Both contain the bootstrap-authentication and local WAL-retention
 fixes. The older reader still lacks admission commands; patching these defects

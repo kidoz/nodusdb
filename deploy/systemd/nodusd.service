@@ -10,6 +10,7 @@ User=nodus
 Group=nodus
 Environment=NODUS_CONFIG=/etc/nodus/nodus.toml
 EnvironmentFile=-/etc/nodus/nodus.env
+ExecStartPre=/usr/local/bin/nodus-check-reader /usr/local/bin/nodus_server
 ExecStart=/usr/local/bin/nodus_server
 Restart=on-failure
 RestartSec=5s

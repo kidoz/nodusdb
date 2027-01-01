@@ -173,6 +173,14 @@ restore-drill alerts; `staleAfterSeconds` defaults to 26 hours. Enabling the
 rules without the drill metrics pipeline will correctly report missing evidence,
 not a healthy backup.
 
+## Server replacement
+
+The current systemd unit, Helm chart and default image check the server's declared
+storage reader before launch. The chart requires an image containing
+`/usr/local/bin/nodus-check-reader`. Keep the installed checker when replacing
+the executable. Follow the [rolling upgrade and rollback procedure](../docs/how-to/test-mixed-binary-upgrades.md)
+before reusing a data volume or reverting an image.
+
 ## systemd
 
 `deploy/nodus.example.toml` intentionally contains no admin password or token.
@@ -182,6 +190,7 @@ that config:
 
 ```bash
 sudo cp target/release/nodus_server /usr/local/bin/
+sudo install -m 755 deploy/nodus-check-reader /usr/local/bin/
 sudo cp deploy/nodus.example.toml /etc/nodus/nodus.toml
 sudo cp deploy/systemd/nodusd.service /etc/systemd/system/
 sudo id -u nodus >/dev/null 2>&1 || \

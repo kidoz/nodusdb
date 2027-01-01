@@ -16,6 +16,11 @@ helm = ARGV.empty? ? ["helm"] : ARGV
   abort "Helm rendering failed for #{mode}" unless result.success?
   resources = YAML.load_stream(rendered).compact
   pod = resources.find { |r| r["kind"] == "StatefulSet" }.fetch("spec").fetch("template").fetch("spec")
+  startup = pod.fetch("containers").fetch(0).fetch("command")
+  raise "reader check must fail closed" unless startup[0..1] == ["/bin/sh", "-ec"]
+  raise "reader check before server startup" unless startup.last.lines.map(&:strip).last(2) == [
+    "/usr/local/bin/nodus-check-reader /usr/local/bin/nodus_server", "exec /usr/local/bin/nodus_server"
+  ]
   endpoints = resources.find { |r| r["kind"] == "ServiceMonitor" }.fetch("spec").fetch("endpoints")
   scrape = endpoints.fetch(0)
   scheme = mode == "http" ? "http" : "https"

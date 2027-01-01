@@ -33,6 +33,12 @@ async fn shutdown_signal() -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // This offline probe must precede configuration, socket and storage access.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--storage-reader")) {
+        println!("nodusdb:wal-v2:sst-checksums-v1:read-fence-v8");
+        return Ok(());
+    }
+
     // Config layering: defaults <- TOML file (NODUS_CONFIG or ./nodus.toml) <- env.
     let config_path = std::env::var("NODUS_CONFIG").unwrap_or_else(|_| "nodus.toml".to_string());
     let config = NodusConfig::load(&config_path)?;

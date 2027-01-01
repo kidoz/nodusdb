@@ -27,6 +27,7 @@ COPY --from=builder /src/target/release/nodus_cli /usr/local/bin/nodusctl
 COPY --from=frontend-builder /src/frontend/dist /usr/local/share/nodusdb/console
 COPY LICENSE NOTICE /usr/share/doc/nodusdb/
 COPY deploy/nodus.example.toml /etc/nodus/nodus.toml
+COPY deploy/nodus-check-reader /usr/local/bin/nodus-check-reader
 COPY deploy/docker/entrypoint.sh /usr/local/bin/nodus-entrypoint
 
 ENV NODUS_CONFIG=/etc/nodus/nodus.toml

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Keep this check from the installed release when swapping server binaries.
+# Historical servers ignore CLI arguments. Never let the probe inherit the
+# live configuration, data directory, or even a usable listening address.
+set -eu
+if [ "$#" -ne 1 ]; then
+    echo "usage: nodus-check-reader /absolute/path/to/nodus_server" >&2
+    exit 2
+fi
+case "$1" in
+    /*) ;;
+    *) echo "server path must be absolute" >&2; exit 2 ;;
+esac
+if reader=$(cd / && env -i NODUS_CONFIG=/dev/null \
+    NODUS_SERVER__PGWIRE_ADDR=invalid NODUS_SERVER__HTTP_ADDR=invalid \
+    NODUS_STORAGE__DATA_DIR=/dev/null "$1" --storage-reader) &&
+    [ "$reader" = "nodusdb:wal-v2:sst-checksums-v1:read-fence-v8" ]; then
+    exit 0
+fi
+echo "Refusing incompatible NodusDB reader. Keep the current server or restore a verified pre-upgrade copy with its matching release." >&2
+exit 1

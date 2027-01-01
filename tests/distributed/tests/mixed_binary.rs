@@ -489,6 +489,22 @@ async fn pinned_binary_upgrade_matrix() {
 #[ignore = "requires pinned level-5 and candidate production binaries"]
 async fn transactional_ddl_previous_reader_boundary() {
     let mut matrix = Matrix::new();
+    let previous = std::path::PathBuf::from(std::env::var_os("NODUS_MIXED_V5").unwrap());
+    let guard =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/nodus-check-reader");
+    for (binary, expected) in [(&matrix.old, 1), (&previous, 1), (&matrix.new, 0)] {
+        let result = std::process::Command::new(&guard)
+            .arg(binary)
+            .env("NODUS_STORAGE__DATA_DIR", matrix.root.join("probe"))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(expected), "{result:?}");
+        assert!(!matrix.root.join("probe").exists());
+    }
+    matrix.record(
+        "offline_reader_guard",
+        json!({"historical": "refused", "level5": "refused", "current": "accepted"}),
+    );
     for node in 0..3 {
         matrix.start(node, true, node > 0);
         matrix.alive(node).await;
@@ -496,7 +512,6 @@ async fn transactional_ddl_previous_reader_boundary() {
     }
     // Exercise a forward upgrade. The level-5 binary cannot open a directory
     // that a current binary has already converted to the protected WAL.
-    let previous = std::path::PathBuf::from(std::env::var_os("NODUS_MIXED_V5").unwrap());
     let peers: Vec<_> = matrix.nodes[..3].iter().map(|n| n.http.clone()).collect();
     matrix.nodes[3].start(&previous, &matrix.root, &peers);
     matrix.alive(3).await;
