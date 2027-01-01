@@ -569,6 +569,40 @@ async fn oversized_checkpoint_defers_without_advancing_or_stopping_apply() {
 }
 
 #[tokio::test]
+async fn read_fence_survives_streamed_install_and_cannot_regress() {
+    use nodus_storage_api::catalog::{READ_FENCE_KEY, read_fence};
+    let (source, kv, compatibility, _) = mvcc_source().await;
+    let mut source = source.with_snapshot_group("shard-meta");
+    compatibility.finalized.store(8, Ordering::SeqCst);
+    compatibility.formats.lock().unwrap().insert(2, 2);
+    let absent = source.build_snapshot().await.unwrap();
+    const FIRST: [u8; 8] = 100u64.to_be_bytes();
+    put(kv.as_ref(), READ_FENCE_KEY, &FIRST, 100);
+    let earlier = source.build_snapshot().await.unwrap();
+    const LAST: [u8; 8] = 200u64.to_be_bytes();
+    put(kv.as_ref(), READ_FENCE_KEY, &LAST, 200);
+    let current = source.build_snapshot().await.unwrap();
+    let target = Arc::new(MemKvEngine::new());
+    let mut receiver = NodusRaftStore::with_kv(target.clone())
+        .unwrap()
+        .with_snapshot_group("shard-meta");
+    receiver
+        .install_snapshot(&current.meta, current.snapshot)
+        .await
+        .unwrap();
+    assert_eq!(read_fence(target.as_ref()).unwrap(), 200);
+    for old in [absent, earlier] {
+        assert!(
+            receiver
+                .install_snapshot(&old.meta, old.snapshot)
+                .await
+                .is_err()
+        );
+        assert_eq!(read_fence(target.as_ref()).unwrap(), 200);
+    }
+}
+
+#[tokio::test]
 async fn streamed_decoder_handles_fragmented_reads_and_rejects_trailing_data() {
     struct Fragmented<'a>(&'a [u8]);
     impl std::io::Read for Fragmented<'_> {

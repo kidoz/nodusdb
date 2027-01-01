@@ -519,6 +519,7 @@ fn level_five_admission_and_learner_promotion_require_transaction_readers() {
     for (level, old_reader) in [
         (TXN_AUTHORITY_LEVEL, None),
         (TRANSACTIONAL_DDL_LEVEL, Some(TXN_AUTHORITY_VERSION)),
+        (READ_FENCE_LEVEL, Some(CATALOG_TXN_READER)),
     ] {
         let mut a = authority();
         a.cluster_version = level;
@@ -531,7 +532,7 @@ fn level_five_admission_and_learner_promotion_require_transaction_readers() {
         let approved = transition(&a, None, &good, &a.membership, 11).unwrap();
         assert_eq!(
             approved.admitted[&2].report.txn_authority_version,
-            Some(CATALOG_TXN_READER)
+            Some(READ_FENCE_READER)
         );
         let learner = membership(vec![[1].into()], true);
         let good = command(Some(&approved), OperationV1::Promote, learner.clone());

@@ -149,3 +149,80 @@ async fn closing_waits_for_the_last_storage_worker() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn read_fence_and_applied_pointer_recover_together() {
+    use nodus_storage_api::catalog::{READ_FENCE_KEY, read_fence};
+    let cmd = entry(1, ShardCommand::ReadFenceV8 { read_ts: 500 });
+    if let Some(path) = std::env::var_os("NODUS_TEST_FENCE_DIR").map(PathBuf::from) {
+        let kv = Arc::new(LsmKvEngine::with_wal(&path, None).unwrap());
+        let session = uuid::Uuid::new_v4();
+        let mut report = upgrade::CapabilityV1::local(1, session);
+        report.ready_for_finalize = true;
+        let gate = upgrade::RecordV1 {
+            version: 1,
+            revision: 1,
+            phase: upgrade::Phase::Finalized,
+            cluster_version: upgrade::READ_FENCE_LEVEL,
+            session,
+            membership: StoredMembership::new(
+                None,
+                openraft::Membership::new(
+                    vec![[1].into()],
+                    BTreeMap::from([(1, openraft::BasicNode::new("one"))]),
+                ),
+            ),
+            reports: BTreeMap::from([(1, report)]),
+        };
+        let id = TxnId::new();
+        kv.write_intent(
+            id,
+            Bytes::from_static(upgrade::KEY),
+            serde_json::to_vec(&gate).unwrap().into(),
+        )
+        .unwrap();
+        kv.commit(id, 1).unwrap();
+        let mut store = NodusRaftStore::with_kv_at(kv, path.join("snap"))
+            .unwrap()
+            .with_snapshot_group("shard-meta");
+        store.append_to_log([cmd.clone()]).await.unwrap();
+        store.apply_to_state_machine(&[cmd]).await.unwrap();
+        panic!("exit point was not reached");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (point, published) in [("staged-1", false), ("published-1", true)] {
+        let path = dir.path().join(point);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "crash_tests::read_fence_and_applied_pointer_recover_together",
+            ])
+            .env("NODUS_TEST_RAFT_CUT", point)
+            .env("NODUS_TEST_FENCE_DIR", &path)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        let kv = Arc::new(LsmKvEngine::with_wal(&path, None).unwrap());
+        let mut store = NodusRaftStore::with_kv_at(kv.clone(), path.join("snap"))
+            .unwrap()
+            .with_snapshot_group("shard-meta");
+        assert_eq!(
+            store.last_applied_state().await.unwrap().0,
+            published.then_some(cmd.log_id)
+        );
+        assert_eq!(
+            read_fence(kv.as_ref()).unwrap(),
+            if published { 500 } else { 0 }
+        );
+        if !published {
+            let entries = store.try_get_log_entries(..).await.unwrap();
+            assert!(store.apply_to_state_machine(&entries).await.unwrap()[0].success);
+        }
+        assert_eq!(read_fence(kv.as_ref()).unwrap(), 500);
+        assert!(!kv.key_has_intent(READ_FENCE_KEY).unwrap());
+        assert_eq!(
+            store.last_applied_state().await.unwrap().0,
+            Some(cmd.log_id)
+        );
+    }
+}

@@ -33,7 +33,10 @@ pub const CATALOG_TXN_READER: u64 = 2;
 pub const PLACEMENT_TARGET: &str = "placement-cas-v7";
 pub const PLACEMENT_LEVEL: u64 = 7;
 pub const PLACEMENT_READER: u64 = 5;
-pub const MAX_CLUSTER_VERSION: u64 = PLACEMENT_LEVEL;
+pub const READ_FENCE_TARGET: &str = "read-fence-v8";
+pub const READ_FENCE_LEVEL: u64 = 8;
+pub const READ_FENCE_READER: u64 = 3;
+pub const MAX_CLUSTER_VERSION: u64 = READ_FENCE_LEVEL;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProbeV1 {
@@ -78,6 +81,12 @@ pub fn require_txn_reader(report: &CapabilityV1) -> Result<()> {
 }
 
 pub fn require_reader_for_level(report: &CapabilityV1, level: u64) -> Result<()> {
+    if level >= READ_FENCE_LEVEL {
+        ensure!(
+            report.txn_authority_version >= Some(READ_FENCE_READER),
+            "read-fence-v8 requires authenticated transaction protocol version 3 on every voter and learner"
+        );
+    }
     if level >= PLACEMENT_LEVEL {
         ensure!(
             report.migration_version >= Some(PLACEMENT_READER),
@@ -129,7 +138,7 @@ impl CapabilityV1 {
             admission_version: 1,
             migration_version: Some(PLACEMENT_READER),
             write_batch_version: Some(WRITE_BATCH_VERSION),
-            txn_authority_version: Some(CATALOG_TXN_READER),
+            txn_authority_version: Some(READ_FENCE_READER),
             catalog_transition_applied: false,
         }
     }

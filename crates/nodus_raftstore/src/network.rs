@@ -379,6 +379,9 @@ impl RaftNetwork<NodusTypeConfig> for NodusNetwork {
                 openraft::EntryPayload::Normal(crate::ShardCommand::UpgradeControlV1(cmd)) => {
                     cmd.target_level
                 }
+                openraft::EntryPayload::Normal(crate::ShardCommand::ReadFenceV8 { .. }) => {
+                    Some(crate::upgrade::READ_FENCE_LEVEL)
+                }
                 openraft::EntryPayload::Normal(crate::ShardCommand::RebalanceV7(_)) => {
                     Some(crate::upgrade::PLACEMENT_LEVEL)
                 }

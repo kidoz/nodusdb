@@ -21,8 +21,17 @@ pub(super) fn apply_classic(
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("catalog mutation requires a catalog"))?;
         if let Some(kv) = &sm.kv {
-            let transactional =
-                upgrade::read(kv.as_ref())?.cluster_version >= upgrade::TRANSACTIONAL_DDL_LEVEL;
+            let level = upgrade::read(kv.as_ref())?.cluster_version;
+            let transactional = level >= upgrade::TRANSACTIONAL_DDL_LEVEL;
+            if level >= upgrade::READ_FENCE_LEVEL
+                && let Some(ts) = timestamp
+                && ts <= nodus_storage_api::catalog::read_fence(kv.as_ref())?
+            {
+                return Ok(Some(ShardResponse {
+                    success: false,
+                    error: Some(txn_authority::FENCE_CONFLICT.into()),
+                }));
+            }
             if transactional != timestamp.is_some() {
                 return Ok(Some(ShardResponse {
                     success: false,
@@ -102,12 +111,13 @@ pub(super) fn apply_classic(
 }
 
 pub(super) use nodus_storage_api::catalog::{
-    LAST_WRITE_KEY, READ_AT_PREFIX, SQL_STATE_KEY, WRITER_PREFIX, writer_key,
+    LAST_WRITE_KEY, READ_AT_PREFIX, READ_FENCE_KEY, SQL_STATE_KEY, WRITER_PREFIX, writer_key,
 };
 
 fn reserved(key: &[u8]) -> bool {
     key == snapshots::CATALOG_KEY
         || key == SQL_STATE_KEY
+        || key == READ_FENCE_KEY
         || key == LAST_WRITE_KEY
         || key.starts_with(nodus_storage_api::catalog::PART_PREFIX)
         || key.starts_with(WRITER_PREFIX)
@@ -128,7 +138,11 @@ pub(super) fn check_intent(
     if !reserved(key) {
         return Ok(None);
     }
-    if group != "shard-meta" || key == LAST_WRITE_KEY || key == snapshots::CATALOG_KEY {
+    if group != "shard-meta"
+        || key == READ_FENCE_KEY
+        || key == LAST_WRITE_KEY
+        || key == snapshots::CATALOG_KEY
+    {
         return Ok(Some("reserved catalog key"));
     }
     if upgrade::read(kv)?.cluster_version < upgrade::TRANSACTIONAL_DDL_LEVEL {

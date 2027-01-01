@@ -1051,6 +1051,28 @@ impl KvEngine for RaftKvEngine {
         Ok(())
     }
 
+    fn protect_snapshot(&self, read_ts: Timestamp) -> Result<()> {
+        self.router.read_barrier(META_SHARD)?;
+        if nodus_raftstore::upgrade::read(self.local.as_ref())?.cluster_version
+            < nodus_raftstore::upgrade::READ_FENCE_LEVEL
+        {
+            return Ok(());
+        }
+        self.router
+            .submit(META_SHARD, ShardCommand::ReadFenceV8 { read_ts })?;
+        // A decision just before the fence may have been fully acknowledged
+        // while this replica was behind. Catch up every local participant.
+        let bound = self.catalog_snapshot_bound()?;
+        if bound < read_ts {
+            return Err(
+                nodus_error::DbError::new(nodus_raftstore::txn_authority::FENCE_CONFLICT)
+                    .code("40001")
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     fn catalog_snapshot_bound(&self) -> Result<Timestamp> {
         self.router.read_barrier(META_SHARD)?;
         let bound = self.pending_catalog_snapshot()?;

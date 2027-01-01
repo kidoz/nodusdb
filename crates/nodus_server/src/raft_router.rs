@@ -371,6 +371,15 @@ impl RaftRouter {
         permit: SemaphorePermit<'_>,
     ) -> Result<()> {
         let response = self.submit_inner_with_permit(shard_id, cmd, permit)?;
+        if !response.success
+            && response.error.as_deref() == Some(nodus_raftstore::txn_authority::FENCE_CONFLICT)
+        {
+            return Err(
+                nodus_error::DbError::new(nodus_raftstore::txn_authority::FENCE_CONFLICT)
+                    .code("40001")
+                    .into(),
+            );
+        }
         anyhow::ensure!(
             response.success,
             "{}",
@@ -792,7 +801,9 @@ async fn forward_txn_protocol(
         &report,
         transport
             .consensus_level()?
-            .max(if cmd.requires_catalog_reader() {
+            .max(if matches!(cmd, ShardCommand::ReadFenceV8 { .. }) {
+                nodus_raftstore::upgrade::READ_FENCE_LEVEL
+            } else if cmd.requires_catalog_reader() {
                 nodus_raftstore::upgrade::TRANSACTIONAL_DDL_LEVEL
             } else {
                 nodus_raftstore::upgrade::TXN_AUTHORITY_LEVEL

@@ -299,12 +299,27 @@ fn sequential_lifecycle_restarts_after_finalized_and_reaches_level_four() {
         placement = transition(&placement, &command(&placement, action), &roster(), index).unwrap();
     }
     assert_eq!(placement.cluster_version, PLACEMENT_LEVEL);
+    for (index, action) in [
+        (20, OperationV1::Start),
+        (21, OperationV1::Refresh),
+        (22, OperationV1::Finalize),
+    ] {
+        let cmd = command(&placement, action);
+        for member in 0..cmd.reports.len() {
+            let mut stale = cmd.clone();
+            stale.reports[member].txn_authority_version = Some(CATALOG_TXN_READER);
+            assert!(transition(&placement, &stale, &roster(), index).is_err());
+        }
+        placement = transition(&placement, &cmd, &roster(), index).unwrap();
+        assert_eq!(consensus_level(&placement), READ_FENCE_LEVEL);
+    }
+    assert_eq!(placement.cluster_version, READ_FENCE_LEVEL);
     assert!(
         transition(
             &placement,
             &command(&placement, OperationV1::Start),
             &roster(),
-            20
+            23
         )
         .is_err()
     );

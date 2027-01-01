@@ -70,7 +70,8 @@ impl MemExecutor {
                         self.kv.as_ref(),
                         nodus_storage_api::catalog::LAST_WRITE_KEY,
                     )?;
-                    Ok(catalog.max(writes))
+                    let fence = nodus_storage_api::catalog::read_fence(self.kv.as_ref())?;
+                    Ok(catalog.max(writes).max(fence))
                 },
             );
         }
@@ -86,8 +87,14 @@ impl MemExecutor {
             .read()
             .get(session_id)
             .filter(|txn| !txn.queried || txn.isolation != "repeatable read")
-            .map(|txn| (txn.txn_id, txn.queried.then_some(txn.read_ts)));
-        if let Some((txn_id, previous)) = refresh {
+            .map(|txn| {
+                (
+                    txn.txn_id,
+                    txn.queried.then_some(txn.read_ts),
+                    txn.isolation == "repeatable read",
+                )
+            });
+        if let Some((txn_id, previous, fixed)) = refresh {
             let bound = self.catalog_snapshot_bound()?;
             if previous.is_some_and(|ts| ts > bound) {
                 return Err(crate::error_fields::DbError::new(
@@ -97,6 +104,9 @@ impl MemExecutor {
                 .into());
             }
             let ts = self.txn.refresh_snapshot(txn_id, bound)?;
+            if fixed {
+                self.kv.protect_snapshot(ts)?;
+            }
             if let Some(txn) = self.active_txns.write().get_mut(session_id) {
                 txn.read_ts = ts;
                 txn.queried = true;

@@ -1,11 +1,11 @@
 # Cluster upgrade authority
 
 The production server starts at compatibility level 1 and enables NSNP v2,
-shard migration, write batching, tracked transactions, transactional DDL and
-conditional rebalance only after their explicit, verified
+shard migration, write batching, tracked transactions, transactional DDL,
+conditional rebalance and fixed snapshot fences only after their explicit, verified
 finalizations. The sequential targets are **`snapshot-v2`**, **`migration-v3`**,
-**`write-batching-v4`**, **`transaction-authority-v5`**, **`transactional-ddl-v6`**
-and **`placement-cas-v7`**. Meta membership is frozen while an upgrade is in
+**`write-batching-v4`**, **`transaction-authority-v5`**, **`transactional-ddl-v6`**,
+**`placement-cas-v7`** and **`read-fence-v8`**. Meta membership is frozen while an upgrade is in
 flight; after finalization, verified additive admission can introduce new
 voters. Feature finalization does not establish general rolling-binary or
 executable-downgrade compatibility.
@@ -67,12 +67,12 @@ Use the existing authenticated `/api/v1/upgrade` API on the meta leader:
 
 1. `GET /api/v1/upgrade` to inspect phase, revision, cluster level, membership,
    reports, the next target, and the `mvcc_snapshots`, `migration_v3`,
-   `write_batching`, `transaction_authority`, `transactional_ddl` and `placement_cas` feature gates.
+   `write_batching`, `transaction_authority`, `transactional_ddl`, `placement_cas` and `read_fence` feature gates.
 2. `POST /api/v1/upgrade/start?target=snapshot-v2` to verify readers and persist
    `RollingNodes`. After level 2 is finalized, use `target=migration-v3`; after
    level 3 is finalized, use `target=write-batching-v4`; after level 4, use
    `target=transaction-authority-v5`, then `target=transactional-ddl-v6`,
-   then `target=placement-cas-v7`. Skipping a target or
+   `target=placement-cas-v7` and finally `target=read-fence-v8`. Skipping a target or
    supplying any other target string is rejected.
 3. `POST /api/v1/upgrade/node-upgraded?node=<numeric-member-id>` to refresh reports
    from **all** members and persist `ReadyToFinalize`. The name supplied by the
@@ -221,6 +221,27 @@ leader to obtain a fresh plan. An already applied plan with the same map and
 desired placements succeeds on retry. Unconditional placement writes are
 disabled at this level.
 
+## Fixed SQL snapshots (`read-fence-v8`)
+
+After level 7, deploy a binary reporting authenticated transaction protocol
+version 3 or later to every voter and learner. Use the same upgrade flow to
+finalize level 8. Existing transactions that already took a snapshot keep
+their previous semantics. Start a new transaction to use this feature.
+
+The first statement of a `REPEATABLE READ` transaction orders its snapshot
+timestamp with transaction decisions on the meta group. If an earlier
+decision still awaits a participant acknowledgement, the statement fails
+with SQLSTATE `40001`. Otherwise the group records the highest protected
+timestamp at `\x00catalog\x00read_fence` and the coordinator catches up
+its data replicas before reading. A later decision at or below this timestamp
+must retry. Replaying a decision that already committed remains valid.
+
+This adds a meta Raft write and quorum reads to a fixed snapshot. Even
+unrelated unresolved transactions can force retries. Retry the whole
+transaction and investigate persistent resolution backlog or clock skew.
+Raft snapshots retain the fence. Logical restore starts a fresh transaction
+lineage without carrying over the source cluster's active readers.
+
 ## Adding members after finalization
 
 Deploy the admission-v1 reader to **every existing voter and learner** before
@@ -239,7 +260,7 @@ The finalized base authority stays immutable. A separate version 1 ledger at
    required by the finalized cluster level. At level 4 this includes
    `write_batch_version >= 4` on every existing member and the candidate.
    Level 5 additionally requires authenticated `txn_authority_version >= 1`. Level 6 requires version 2.
-   Level 7 also requires `migration_version >= 5`.
+   Level 7 also requires `migration_version >= 5`. Level 8 requires `txn_authority_version >= 3`.
    Replicate the reserved ID/address, candidate report, operation UUID and
    original membership.
 2. Add the candidate as a learner and wait for catch-up. Re-probe all members with

@@ -448,11 +448,16 @@ async fn write(
             .into_response();
     }
     if cmd.requires_txn_authority_protocol() {
+        let required = if matches!(cmd, ShardCommand::ReadFenceV8 { .. }) {
+            crate::upgrade::READ_FENCE_LEVEL
+        } else {
+            crate::upgrade::TXN_AUTHORITY_LEVEL
+        };
         let finalized = state
             .capability_kv
             .get()
             .and_then(|kv| crate::upgrade::read(kv.as_ref()).ok())
-            .is_some_and(|r| r.cluster_version >= crate::upgrade::TXN_AUTHORITY_LEVEL);
+            .is_some_and(|r| r.cluster_version >= required);
         if !finalized
             || !matches!(
                 auth_mode,

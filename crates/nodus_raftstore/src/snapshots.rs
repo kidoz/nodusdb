@@ -84,7 +84,9 @@ fn sync_dir(path: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn validate_control(kv: &dyn KvEngine, row: &SnapshotRow) -> anyhow::Result<()> {
-    if row.key.as_ref() == catalog_apply::LAST_WRITE_KEY {
+    if row.key.as_ref() == catalog_apply::LAST_WRITE_KEY
+        || row.key.as_ref() == catalog_apply::READ_FENCE_KEY
+    {
         for version in &row.versions {
             anyhow::ensure!(
                 !version.is_intent
@@ -98,7 +100,7 @@ fn validate_control(kv: &dyn KvEngine, row: &SnapshotRow) -> anyhow::Result<()> 
             .map(|v| v.version)
             .max()
             .ok_or_else(|| anyhow::anyhow!("empty catalog writer watermark"))?;
-        if let Some(current) = kv.get(catalog_apply::LAST_WRITE_KEY, u64::MAX)? {
+        if let Some(current) = kv.get(&row.key, u64::MAX)? {
             anyhow::ensure!(
                 current.len() == 8 && current.as_ref() <= latest.to_be_bytes().as_slice(),
                 "snapshot would roll back catalog writer watermark"
@@ -242,6 +244,7 @@ impl NodusRaftStore {
             .filter(|r| {
                 r.key.as_ref() == CATALOG_KEY
                     || r.key.as_ref() == SQL_STATE_KEY
+                    || r.key.as_ref() == catalog_apply::READ_FENCE_KEY
                     || r.key.as_ref() == catalog_apply::LAST_WRITE_KEY
                     || migration::is_control_key(&r.key)
                     || r.key.starts_with(b"\x01upgrade/")
@@ -529,6 +532,7 @@ impl NodusRaftStore {
         for row in kv.snapshot_rows(&scope)? {
             anyhow::ensure!(
                 !(migration::is_control_key(&row.key)
+                    || row.key.as_ref() == catalog_apply::READ_FENCE_KEY
                     || row.key.as_ref() == catalog_apply::LAST_WRITE_KEY
                     || row.key.as_ref() == SQL_STATE_KEY
                     || row.key.starts_with(b"\x01upgrade/"))

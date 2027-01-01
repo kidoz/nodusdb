@@ -1,6 +1,5 @@
-//! Dormant transaction decision authority. No production writer emits these
-//! commands and forwarded ingress rejects them until cluster-wide activation
-//! and participant fencing are implemented. Apply must hold the meta Raft lock.
+//! Transaction decision authority. Apply holds the meta Raft lock so the
+//! terminal decision, resolution queue and read fences share one order.
 
 use anyhow::{Result, ensure};
 use bytes::Bytes;
@@ -342,6 +341,57 @@ pub(crate) fn apply(kv: &dyn KvEngine, cmd: &CommandV1, index: u64) -> Result<Sh
     apply_entry(kv, cmd, index, &mut Default::default())
 }
 
+/// A retryable outcome shared with the coordinator, including peer forwarding.
+pub const FENCE_CONFLICT: &str =
+    "concurrent transaction crossed a repeatable read snapshot; retry transaction";
+
+fn retry_snapshot() -> ShardResponse {
+    ShardResponse {
+        success: false,
+        error: Some(FENCE_CONFLICT.into()),
+    }
+}
+
+/// Called under the same meta apply lock as the terminal decision and its
+/// resolution journal. A decision before this entry must already have been
+/// applied by every participant. Later decisions must sort above the cut.
+pub(crate) fn protect_snapshot(
+    kv: &dyn KvEngine,
+    read_ts: u64,
+    index: u64,
+    progress: &mut crate::ApplyProgress<'_>,
+) -> Result<ShardResponse> {
+    use crate::{txn_resolution, upgrade};
+    use nodus_storage_api::catalog::{READ_FENCE_KEY, read_fence};
+    if upgrade::read(kv)?.cluster_version < upgrade::READ_FENCE_LEVEL || read_ts == u64::MAX {
+        return Ok(ShardResponse {
+            success: false,
+            error: Some("invalid or inactive read fence".into()),
+        });
+    }
+    if !txn_resolution::pending_page(kv, 0, u64::MAX, 1)?.is_empty() {
+        return Ok(retry_snapshot());
+    }
+    if read_ts > read_fence(kv)? {
+        // A crash before publication may leave this exact intent behind.
+        // Derive its identity from the immutable log entry for replay.
+        let id = TxnId(Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            &[READ_FENCE_KEY, &index.to_be_bytes()].concat(),
+        ));
+        kv.write_intent(
+            id,
+            Bytes::from_static(READ_FENCE_KEY),
+            Bytes::copy_from_slice(&read_ts.to_be_bytes()),
+        )?;
+        progress.commit(kv, id, read_ts)?;
+    }
+    Ok(ShardResponse {
+        success: true,
+        error: None,
+    })
+}
+
 pub(crate) fn apply_entry(
     kv: &dyn KvEngine,
     cmd: &CommandV1,
@@ -375,6 +425,14 @@ pub(crate) fn apply_entry(
         }
     };
     if old.as_ref() != Some(&next) {
+        // Never reinterpret a replay of a decision already made. A pending
+        // foreign intent can become visible only above every protected cut.
+        if let PhaseV1::Committed { commit_ts } = next.phase
+            && crate::upgrade::read(kv)?.cluster_version >= crate::upgrade::READ_FENCE_LEVEL
+            && commit_ts <= nodus_storage_api::catalog::read_fence(kv)?
+        {
+            return Ok(retry_snapshot());
+        }
         let payload = serde_json::to_vec(&next)?;
         let bytes = nodus_common::versioned::encode(1, &payload);
         ensure!(

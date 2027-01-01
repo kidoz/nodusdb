@@ -41,6 +41,8 @@ impl RaftUpgradeCoordinator {
             || record.cluster_version >= upgrade::MAX_CLUSTER_VERSION
         {
             serde_json::Value::Null
+        } else if record.cluster_version >= upgrade::PLACEMENT_LEVEL {
+            upgrade::READ_FENCE_TARGET.into()
         } else if record.cluster_version >= upgrade::TRANSACTIONAL_DDL_LEVEL {
             upgrade::PLACEMENT_TARGET.into()
         } else if record.cluster_version >= upgrade::TXN_AUTHORITY_LEVEL {
@@ -55,6 +57,7 @@ impl RaftUpgradeCoordinator {
             upgrade::TARGET.into()
         };
         value["feature_gates"] = serde_json::json!({
+            "read_fence": record.cluster_version >= upgrade::READ_FENCE_LEVEL,
             "placement_cas": record.cluster_version >= upgrade::PLACEMENT_LEVEL,
             "mvcc_snapshots": record.cluster_version >= 2,
             "migration_v3": record.cluster_version >= 3,
@@ -82,6 +85,7 @@ impl RaftUpgradeCoordinator {
             4 => upgrade::TXN_AUTHORITY_TARGET,
             5 => upgrade::TRANSACTIONAL_DDL_TARGET,
             6 => upgrade::PLACEMENT_TARGET,
+            7 => upgrade::READ_FENCE_TARGET,
             _ => "",
         };
         ensure!(

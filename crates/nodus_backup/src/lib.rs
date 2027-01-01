@@ -200,6 +200,7 @@ pub fn is_transaction_control_key(key: &[u8]) -> bool {
         || inner.starts_with(nodus_storage_api::catalog::PART_PREFIX)
         || inner.starts_with(nodus_storage_api::catalog::WRITER_PREFIX)
         || inner.starts_with(nodus_storage_api::catalog::READ_AT_PREFIX)
+        || inner == nodus_storage_api::catalog::READ_FENCE_KEY
         || inner == nodus_storage_api::catalog::LAST_WRITE_KEY
 }
 

@@ -355,6 +355,10 @@ pub enum ShardCommand {
     },
     /// Compare and publish the placement projection after level 7.
     RebalanceV7(rebalance::PlanV7),
+    /// Order a fixed SQL snapshot with decisions on shard-meta.
+    ReadFenceV8 {
+        read_ts: u64,
+    },
 }
 
 impl ShardCommand {
@@ -379,12 +383,16 @@ impl ShardCommand {
     pub fn requires_txn_authority_protocol(&self) -> bool {
         matches!(
             self,
-            Self::TxnAuthorityV1(_) | Self::TxnParticipantV1(_) | Self::TxnResolutionV1(_)
+            Self::ReadFenceV8 { .. }
+                | Self::TxnAuthorityV1(_)
+                | Self::TxnParticipantV1(_)
+                | Self::TxnResolutionV1(_)
         )
     }
     /// Fixed, low-cardinality command kinds for metrics and tracing.
     pub fn metrics_kind(&self) -> &'static str {
         match self {
+            Self::ReadFenceV8 { .. } => "read_fence",
             Self::TxnAuthorityV1(_) => "txn_authority",
             Self::TxnParticipantV1(_) => "txn_participant",
             Self::TxnResolutionV1(_) => "txn_resolution",
@@ -1318,6 +1326,25 @@ impl NodusRaftStore {
             })?;
 
             return Ok(response);
+        }
+        if let ShardCommand::ReadFenceV8 { read_ts } = cmd {
+            if self.snapshot_group != "shard-meta" {
+                return Ok(ShardResponse {
+                    success: false,
+                    error: Some("read fence belongs to shard-meta".into()),
+                });
+            }
+            let kv = sm.kv.as_deref().ok_or_else(|| {
+                StorageIOError::write_state_machine(AnyError::error("read fence requires storage"))
+            })?;
+            return txn_authority::protect_snapshot(kv, *read_ts, log_id.index, progress).map_err(
+                |e| {
+                    StorageIOError::write_state_machine(AnyError::error(format!(
+                        "read fence apply: {e:#}"
+                    )))
+                    .into()
+                },
+            );
         }
         if let ShardCommand::TxnAuthorityV1(command) = cmd {
             let response = if self.snapshot_group != "shard-meta" {

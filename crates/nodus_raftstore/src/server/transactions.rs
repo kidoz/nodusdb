@@ -8,7 +8,8 @@ use anyhow::{Result, ensure};
 
 pub(super) async fn verify(state: &RaftState, group: &str, cmd: &ShardCommand) -> Result<bool> {
     match cmd {
-        ShardCommand::TxnAuthorityV1(_)
+        ShardCommand::ReadFenceV8 { .. }
+        | ShardCommand::TxnAuthorityV1(_)
         | ShardCommand::TxnResolutionV1(journal::CommandV1::Advance { .. }) => {
             return Ok(group == "shard-meta");
         }

@@ -454,3 +454,87 @@ async fn every_intent_mutation_path_rejects_authority_keys() {
         assert!(kv.get(b"safe", u64::MAX).unwrap().is_none());
     }
 }
+
+#[test]
+fn read_fences_reject_skewed_decisions_and_wait_for_all_participants() {
+    use crate::{txn_resolution, upgrade};
+    use nodus_storage_api::catalog::read_fence;
+
+    let kv = MemKvEngine::new();
+    let pending = preparing(&kv, Uuid::new_v4());
+    let fence = |ts, index| protect_snapshot(&kv, ts, index, &mut Default::default()).unwrap();
+    assert!(!fence(100, 5).success);
+    assert_eq!(read_fence(&kv).unwrap(), 0);
+
+    let session = Uuid::new_v4();
+    let mut report = upgrade::CapabilityV1::local(1, session);
+    report.ready_for_finalize = true;
+    let gate = upgrade::RecordV1 {
+        version: 1,
+        revision: 6,
+        phase: upgrade::Phase::Finalized,
+        cluster_version: upgrade::READ_FENCE_LEVEL,
+        session,
+        membership: openraft::StoredMembership::new(
+            None,
+            openraft::Membership::new(
+                vec![[1].into()],
+                BTreeMap::from([(1, openraft::BasicNode::new("one"))]),
+            ),
+        ),
+        reports: BTreeMap::from([(1, report)]),
+    };
+    let id = TxnId::new();
+    kv.write_intent(
+        id,
+        Bytes::from_static(upgrade::KEY),
+        serde_json::to_vec(&gate).unwrap().into(),
+    )
+    .unwrap();
+    kv.commit(id, 6).unwrap();
+
+    assert!(fence(100, 7).success);
+    assert!(fence(90, 8).success);
+    assert_eq!(read_fence(&kv).unwrap(), 100);
+    let decide = |commit_ts, index| {
+        apply(
+            &kv,
+            &command(&pending, OperationV1::Commit { commit_ts }),
+            index,
+        )
+        .unwrap()
+    };
+    for (ts, index) in [(99, 9), (100, 10)] {
+        assert_eq!(decide(ts, index).error.as_deref(), Some(FENCE_CONFLICT));
+        assert_eq!(read(&kv, pending.txn_id).unwrap().unwrap(), pending);
+        assert_eq!(txn_resolution::high_water(&kv).unwrap(), 0);
+    }
+    assert!(decide(101, 11).success);
+    assert!(!fence(200, 12).success);
+    let decided = read(&kv, pending.txn_id).unwrap().unwrap();
+    let ack = |group: &str, index| {
+        assert!(
+            txn_resolution::apply(
+                &kv,
+                &txn_resolution::CommandV1::Acknowledge {
+                    txn_id: decided.txn_id,
+                    decision: decided.token.clone(),
+                    group: group.to_owned(),
+                },
+                index
+            )
+            .unwrap()
+            .success
+        );
+    };
+    ack("shard-a", 13);
+    assert!(!fence(200, 14).success);
+    assert_eq!(read_fence(&kv).unwrap(), 100);
+    ack("shard-b", 15);
+    assert!(fence(200, 16).success);
+    assert_eq!(read_fence(&kv).unwrap(), 200);
+    assert!(
+        decide(101, 17).success,
+        "a prior decision remains authoritative"
+    );
+}

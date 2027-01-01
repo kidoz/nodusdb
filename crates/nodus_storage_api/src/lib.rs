@@ -398,6 +398,13 @@ pub trait KvEngine: Send + Sync {
         Ok(u64::MAX)
     }
 
+    /// Protect a fixed snapshot before its first statement. A local engine
+    /// shares a single commit clock. Distributed coordinators may need to
+    /// order the read with the replicated transaction authority.
+    fn protect_snapshot(&self, _read_ts: Timestamp) -> Result<()> {
+        Ok(())
+    }
+
     /// Establishes the read-barrier contract for a whole half-open range. Routed
     /// engines must cover all owners or reject unsupported consistency modes;
     /// checking only the start key is insufficient for a multi-shard scan.

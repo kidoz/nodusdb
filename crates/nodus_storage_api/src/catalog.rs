@@ -8,7 +8,16 @@ pub const SQL_STATE_KEY: &[u8] = b"\0catalog\0sql_state";
 pub const PART_PREFIX: &[u8] = b"\0catalog\0part/";
 pub const WRITER_PREFIX: &[u8] = b"\0catalog\0writer/";
 pub const READ_AT_PREFIX: &[u8] = b"\0catalog\0read_at/";
+/// Highest SQL snapshot protected against future meta commit decisions.
+pub const READ_FENCE_KEY: &[u8] = b"\0catalog\0read_fence";
 pub const LAST_WRITE_KEY: &[u8] = b"\0catalog\0last_write";
+
+pub fn read_fence(kv: &dyn crate::KvEngine) -> anyhow::Result<u64> {
+    let Some(value) = kv.get(READ_FENCE_KEY, u64::MAX)? else {
+        return Ok(0);
+    };
+    Ok(u64::from_be_bytes(value.as_ref().try_into()?))
+}
 
 pub fn writer_key(txn: Uuid) -> Vec<u8> {
     [WRITER_PREFIX, txn.as_bytes()].concat()
