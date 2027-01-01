@@ -76,8 +76,11 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--reuse-builds", action="store_true")
-    parser.add_argument("--candidate", action="store_true",
-                        help="build the current working tree as the new reader; retain source hashes and patch separately")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--candidate", action="store_true",
+                      help="historical diagnostic matrix including unsupported executable downgrades")
+    mode.add_argument("--forward", action="store_true",
+                      help="qualify the working tree through level 8 with the pinned level-5 reader")
     parser.add_argument("--diagnose", action="store_true",
                         help="continue after known snapshot-login failures using explicit restarts; gate still fails")
     args = parser.parse_args()
@@ -121,7 +124,8 @@ def main():
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Pinned binaries and evidence: {out}", flush=True)
     new_binary = out / "nodusd-new"
-    if args.candidate:
+    pinned_dir = out
+    if args.candidate or args.forward:
         for level, pinned, identity_file in [(4, TXN_BASELINE, "transaction-baseline.json"),
                                               (5, DDL_BASELINE, "ddl-baseline.json")]:
             baseline = out / f"nodusd-level{level}"
@@ -146,6 +150,12 @@ def main():
                 "revision": pinned, "binary_sha256": sha(baseline),
                 "lock_sha256": sha(source / "Cargo.lock"), "rustc": manifest["rustc"],
             }, f"level-{level} baseline identity changed")
+        if args.forward:
+            # Keep each run's result separate from the historical matrix.
+            out = Path(tempfile.mkdtemp(prefix="forward-", dir=pinned_dir))
+            print(f"Forward evidence: {out}", flush=True)
+            env["CARGO_TARGET_DIR"] = str(Path(os.environ.get(
+                "CARGO_TARGET_DIR", ROOT / "target/mixed-binary-build/forward")).resolve())
         # Keep historical artifacts intact. A candidate is explicitly identified
         # by HEAD, the tracked patch, untracked crate sources and binary hash.
         patch = subprocess.check_output(["git", "diff", "--binary", "HEAD", "--", "Cargo.toml", "Cargo.lock", "crates"], cwd=ROOT)
@@ -161,22 +171,33 @@ def main():
                     "patch_sha256": sha(out / "candidate.patch"), "untracked_sources": sources}
         fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         build_env = dict(env, CARGO_TARGET_DIR=str(ROOT / "target/mixed-binary-build" / ("candidate-" + fingerprint)))
+        profile = "release" if args.forward else "debug"
+        if args.forward:
+            build_env = env
+            identity.update(profile=profile, guard_sha256=sha(ROOT / "deploy/nodus-check-reader"))
         with (out / "build-candidate.log").open("w") as log:
-            run(["cargo", "build", "--locked", "-p", "nodus_server", "--bin", "nodus_server"],
+            run(["cargo", "build", "--locked", "-p", "nodus_server", "--bin", "nodus_server",
+                 *(["--release"] if args.forward else [])],
                 env=build_env, stdout=log, stderr=subprocess.STDOUT)
         new_binary = out / "nodusd-candidate"
-        shutil.copy2(Path(build_env["CARGO_TARGET_DIR"]) / "debug/nodus_server", new_binary)
+        shutil.copy2(Path(build_env["CARGO_TARGET_DIR"]) / profile / "nodus_server", new_binary)
         identity.update(binary_sha256=sha(new_binary), lock_sha256=sha(ROOT / "Cargo.lock"), rustc=manifest["rustc"])
         (out / "candidate.json").write_text(json.dumps(identity, indent=2) + "\n")
     if args.build_only:
         return
-    env.update(NODUS_MIXED_OLD=str(out / "nodusd-old"),
+    env.update(NODUS_MIXED_OLD=str(pinned_dir / "nodusd-old"),
                NODUS_MIXED_NEW=str(new_binary), NODUS_MIXED_OUTPUT=str(out))
     env["NODUS_MIXED_DIAGNOSE"] = "1" if args.diagnose else "0"
     env.pop("NODUS_MIXED_TXN_AUTHORITY", None)
     env.pop("NODUS_MIXED_V4", None)
     env.pop("NODUS_MIXED_V5", None)
-    if args.candidate:
+    test = "pinned_binary_upgrade_matrix"
+    expected = 27 if args.candidate else 14
+    if args.forward:
+        test = "transactional_ddl_previous_reader_boundary"
+        expected = 8
+        env["NODUS_MIXED_V5"] = str(pinned_dir / "nodusd-level5")
+    elif args.candidate:
         env["NODUS_MIXED_TXN_AUTHORITY"] = "1"
         env["NODUS_MIXED_V4"] = str(out / "nodusd-level4")
         env["NODUS_MIXED_V5"] = str(out / "nodusd-level5")
@@ -184,13 +205,14 @@ def main():
     try:
         with (out / "test.log").open("w") as log:
             run(["cargo", "test", "--locked", "-p", "nodus_distributed_tests", "--test",
-                 "mixed_binary", "--", "--ignored", "--exact", "pinned_binary_upgrade_matrix",
+                 "mixed_binary", *(["--release"] if args.forward else []),
+                 "--", "--ignored", "--exact", test,
                  "--nocapture"], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=1200)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise SystemExit(f"FAIL: {error}; see {out / 'test.log'} and {out / 'results.json'}") from error
     result = json.loads((out / "results.json").read_text())
     require(result["passed"] is True and result["matrix_completed"] is True
-            and len(result["checks"]) == (27 if args.candidate else 14)
+            and len(result["checks"]) == expected
             and not result["blockers"], "incomplete or blocked matrix")
     print(f"PASS: {len(result['checks'])} checkpoints; see {out / 'results.json'}", flush=True)
 

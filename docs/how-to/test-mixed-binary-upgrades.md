@@ -1,5 +1,25 @@
 # Test a rolling upgrade with two binaries
 
+## Current release candidate
+
+Run `just test-forward-upgrade` on a Unix host with Cargo, Git history for the
+pinned revisions, Python 3, OpenSSL and tar. To reuse verified baseline builds,
+run `python3 -B tools/testing/mixed_binary.py --forward --reuse-builds --output DIR`
+with the original build directory. Each attempt creates a separate
+`forward-*` directory. Check `candidate.json`, `test.log` and `results.json`.
+Acceptance requires eight checks, no blockers and a completed matrix.
+
+The test uses disposable storage. A level-5 voter joins three current voters.
+Before the first finalization, it checks that a feature rollback to level 1
+retains a row. It checks refusal of premature level 6, replaces the older
+voter in place, verifies replicated DDL, exercises a known strict level-5
+reader's refusal on disposable data, and checks savepoint recovery. At level
+7 it checks that rollback is closed, restarts all four voters in turn,
+checks all three rows on each and verifies the persisted level on the
+replacement leader while the former leader is down. Finally
+it activates level 8 and checks that a reader sees the same two rows across
+a concurrent insert through another coordinator, then three after commit.
+
 ## Operational rollback
 
 1. Before opening any production directory with a new release, retain the

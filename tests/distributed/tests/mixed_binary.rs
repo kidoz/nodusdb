@@ -519,6 +519,27 @@ async fn transactional_ddl_previous_reader_boundary() {
     matrix.elect(0).await;
     let leader = matrix.leader().await;
     matrix.voters(leader, 4).await;
+    // At level one feature rollback is still supported. Keep the executable
+    // and verify a row written while the upgrade was in progress.
+    matrix
+        .phase(leader, "start?target=snapshot-v2", "RollingNodes")
+        .await;
+    matrix
+        .sql(leader, "CREATE TABLE rollback_probe (id INT PRIMARY KEY)")
+        .await;
+    matrix
+        .sql(leader, "INSERT INTO rollback_probe VALUES (41)")
+        .await;
+    matrix.phase(leader, "rollback", "Idle").await;
+    assert_eq!(matrix.state(leader).await["cluster_version"], 1);
+    assert_eq!(
+        matrix.sql(leader, "SELECT id FROM rollback_probe").await,
+        vec!["41"]
+    );
+    matrix.record(
+        "feature_rollback_preserves_data",
+        json!({"cluster_version":1,"row":41}),
+    );
     for target in [
         "snapshot-v2",
         "migration-v3",
@@ -560,5 +581,111 @@ async fn transactional_ddl_previous_reader_boundary() {
         "catalog_savepoint_clear_survives_member_restart",
         json!({"kept_rows":2,"rolled_back_tables":1}),
     );
-    matrix.finish(4);
+    let leader = matrix.leader().await;
+    matrix
+        .phase(leader, "start?target=placement-cas-v7", "RollingNodes")
+        .await;
+    assert_eq!(
+        matrix.state(leader).await["feature_gates"]["placement_cas"],
+        false
+    );
+    matrix
+        .phase(leader, "node-upgraded?node=1", "ReadyToFinalize")
+        .await;
+    matrix.phase(leader, "finalize", "Finalized").await;
+    let before = matrix.state(leader).await;
+    assert_eq!(before["cluster_version"], 7);
+    assert_eq!(before["feature_gates"]["placement_cas"], true);
+    let (_, denied) = matrix
+        .api(leader, "upgrade/rollback", Some(json!({})))
+        .await;
+    assert!(
+        denied["error"].as_str().unwrap().contains("finalized"),
+        "{denied}"
+    );
+    assert_eq!(matrix.state(leader).await, before);
+    // Restart every voter. Leave the leader until last so the next
+    // leader necessarily reopened its own storage. Triggering an election
+    // on a specific follower does not guarantee that it will win.
+    for offset in 1..=4 {
+        let member = (leader + offset) % 4;
+        matrix.nodes[member].kill();
+        if member == leader {
+            let replacement = matrix.leader().await;
+            assert_ne!(replacement, leader);
+            assert_eq!(matrix.state(replacement).await["cluster_version"], 7);
+        }
+        matrix.start(member, true, true);
+        matrix.alive(member).await;
+        matrix.ready(member).await;
+        assert_eq!(
+            matrix.sql(member, "SELECT id FROM rollback_probe").await,
+            vec!["41"]
+        );
+        assert_eq!(
+            matrix
+                .sql(member, "SELECT id FROM ddl_upgrade ORDER BY id")
+                .await,
+            vec!["42", "43"]
+        );
+    }
+    let previous_leader = leader;
+    let leader = matrix.leader().await;
+    assert_eq!(matrix.state(leader).await["cluster_version"], 7);
+    matrix.record(
+        "placement_finalization_survives_restart",
+        json!({"cluster_version":7,"rollback":"refused","rows":[41,42,43],
+            "restarted_voters":4,"previous_leader":previous_leader+1,"leader":leader+1}),
+    );
+    matrix
+        .phase(leader, "start?target=read-fence-v8", "RollingNodes")
+        .await;
+    assert_eq!(
+        matrix.state(leader).await["feature_gates"]["read_fence"],
+        false
+    );
+    matrix
+        .phase(leader, "node-upgraded?node=1", "ReadyToFinalize")
+        .await;
+    matrix.phase(leader, "finalize", "Finalized").await;
+    assert_eq!(
+        matrix.state(leader).await["feature_gates"]["read_fence"],
+        true
+    );
+    let reader = (leader + 1) % 4;
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host=127.0.0.1 port={} user=nodus password=nodus dbname=default",
+            matrix.nodes[reader].pg
+        ),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    let task = tokio::spawn(connection);
+    client
+        .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    let count = || async {
+        client
+            .query_one("SELECT count(*) FROM ddl_upgrade", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    assert_eq!(count().await, 2);
+    matrix
+        .sql(leader, "INSERT INTO ddl_upgrade VALUES (44)")
+        .await;
+    assert_eq!(count().await, 2);
+    client.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(count().await, 3);
+    drop(client);
+    task.abort();
+    matrix.record(
+        "fixed_snapshot_across_coordinators",
+        json!({"cluster_version":8,"reader":reader+1,"writer":leader+1,"counts":[2,2,3]}),
+    );
+    matrix.finish(8);
 }

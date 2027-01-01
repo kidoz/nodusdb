@@ -128,6 +128,10 @@ compose-rerun:
 test-mixed-binary: test-mixed-binary-tools
     python3 -B tools/testing/mixed_binary.py
 
+# Qualify a current release candidate against the level-5 reader
+test-forward-upgrade: test-mixed-binary-tools
+    python3 -B tools/testing/mixed_binary.py --forward
+
 # Verify source pins and backport reconstruction without building servers
 test-mixed-binary-tools:
     python3 -B -m unittest discover -s tools/testing -v
