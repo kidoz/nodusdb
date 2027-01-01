@@ -871,14 +871,10 @@ pub async fn run_server_full(
         .await
         .map_err(|e| anyhow::anyhow!("raft init: {e}"))?;
     tracing::debug!("Raft created");
-    let has_persistent_raft_state = {
-        let metrics = raft.metrics();
-        let metrics = metrics.borrow();
-        metrics.last_log_index.is_some()
-            || metrics.last_applied.is_some()
-            || metrics.snapshot.is_some()
-            || metrics.purged.is_some()
-    };
+    // The metrics channel starts empty and the core publishes to it
+    // asynchronously. Ask the recovered core before choosing bootstrap
+    // versus join. A restarted voter must not need its original seed.
+    let has_persistent_raft_state = raft.is_initialized().await?;
 
     let raft_clone = raft.clone();
     let join_peers = config.cluster.join_peers.clone();
@@ -1029,6 +1025,11 @@ pub async fn run_server_full(
     let state_clone = state.clone();
     let reconcile_meta = meta.clone();
     let reconcile_manager = multi_raft.clone();
+    // A brand-new seed has a bound SQL socket before the initial catalog
+    // entries are committed. Keep SQL clients queued during that interval.
+    // HTTP and Raft listeners must remain independent of SQL startup.
+    let wait_for_bootstrap = !has_persistent_raft_state && join_peers.is_empty();
+    let (catalog_ready, catalog_started) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         if join_peers.is_empty() || has_persistent_raft_state {
             if has_persistent_raft_state {
@@ -1085,12 +1086,17 @@ pub async fn run_server_full(
                             return;
                         }
                         Err(error) => {
-                            tracing::debug!(%error, "bootstrap catalog command failed");
+                            tracing::error!(%error, "bootstrap catalog command failed");
+                            if wait_for_bootstrap {
+                                return;
+                            }
                             break;
                         }
                     }
                 }
             }
+
+            let _ = catalog_ready.send(());
 
             // Decided-but-incomplete cross-shard commits are re-driven by the
             // meta-leader recovery loop (`pending_txn_recovery_loop`), which
@@ -1417,12 +1423,20 @@ pub async fn run_server_full(
     let registry = Arc::new(SessionRegistry::new());
     let pgwire_metrics = state.metrics.clone();
     let pgwire_slow_log = slow_log.clone();
-    let pgwire_shutdown = shutdown.clone();
+    let mut pgwire_shutdown = shutdown.clone();
     let pgwire_registry = registry.clone();
     let pgwire_authenticator = authenticator.clone();
     let executor_pgwire = executor.clone();
     let pgwire_max_connections = config.server.max_connections as usize;
     let pgwire_task = tokio::spawn(async move {
+        if wait_for_bootstrap {
+            tokio::select! {
+                result = catalog_started => {
+                    result.map_err(|_| anyhow::anyhow!("initial SQL catalog bootstrap failed"))?;
+                }
+                _ = pgwire_shutdown.changed() => return Ok(()),
+            }
+        }
         nodus_pgwire::start_pgwire_server(
             pgwire_listener,
             executor_pgwire,

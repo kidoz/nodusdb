@@ -267,6 +267,57 @@ async fn an_mtls_restarted_node_rebinds_its_peer_listener_and_recovers_data() {
     assert_eq!(row.get::<_, String>(0), "after-restart");
 }
 
+/// A durable voter can recover and form a quorum while the original
+/// join address is unavailable. Repeating the join would never reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial(cluster)]
+async fn restarted_follower_recovers_without_the_original_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let certs = nodus_testkit::write_test_certs(dir.path());
+    let mut cluster = ClusterFixture::start_cluster_mtls(3, &certs, |_| {})
+        .await
+        .unwrap();
+    let seed = cluster.pg_client(0).await.unwrap();
+    seed.batch_execute("CREATE TABLE no_seed (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    seed.batch_execute("INSERT INTO no_seed VALUES (31)")
+        .await
+        .unwrap();
+    let follower = cluster.pg_client(2).await.unwrap();
+    follower
+        .batch_execute("SET nodus.linearizable_reads = on")
+        .await
+        .unwrap();
+    assert_eq!(
+        follower
+            .query_one("SELECT id FROM no_seed", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        31
+    );
+    drop(follower);
+    drop(seed);
+    cluster.stop(2).await.unwrap();
+    cluster.stop(0).await.unwrap();
+    cluster.restart(2).await.unwrap();
+    assert!(cluster.wait_ready(2, Duration::from_secs(30)).await);
+    let recovered = cluster.pg_client(2).await.unwrap();
+    recovered
+        .batch_execute("SET nodus.linearizable_reads = on")
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered
+            .query_one("SELECT id FROM no_seed", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        31
+    );
+}
+
 /// Killing the leader does not lose committed data: the surviving majority
 /// re-elects a new leader that keeps serving, and the pre-failure write is still
 /// readable. This is the consensus payoff of the harness + durable log.
