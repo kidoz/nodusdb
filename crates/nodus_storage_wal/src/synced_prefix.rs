@@ -162,6 +162,28 @@ fn read_marker(path: &Path, segment: u64, required: bool) -> anyhow::Result<Opti
     }))
 }
 
+/// Darwin fcntl(2) orders all previously fsynced data on the same device
+/// before subsequent writes. The barrier syncs the staged marker itself,
+/// so neither the marker nor its WAL prefix can lag the rename. Only the
+/// final directory F_FULLFSYNC drains the device and permits an ack.
+#[cfg(target_os = "macos")]
+fn order_before_rename(wal: &File, marker: &File, dir: &File) -> anyhow::Result<bool> {
+    use nix::errno::Errno;
+    use nix::fcntl::{FcntlArg, fcntl};
+    use std::os::unix::fs::MetadataExt;
+
+    let dev = dir.metadata()?.dev();
+    if wal.metadata()?.dev() != dev || marker.metadata()?.dev() != dev {
+        return Ok(false);
+    }
+    nix::unistd::fsync(wal)?;
+    match fcntl(marker, FcntlArg::F_BARRIERFSYNC) {
+        Ok(_) => Ok(true),
+        Err(Errno::EINVAL | Errno::ENOTSUP | Errno::ENOTTY | Errno::EOPNOTSUPP) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl FileWalEngine {
     /// Enable tracking on a validated, repaired segment. Restore the running
     /// hash once, never rescan the historical prefix on a normal commit.
@@ -178,6 +200,7 @@ impl FileWalEngine {
 
     pub(super) fn publish_synced_prefix(&self, file: &File) -> anyhow::Result<()> {
         let Some(tracker) = &self.tracker else {
+            file.sync_data()?;
             return Ok(());
         };
         let bytes = {
@@ -197,13 +220,33 @@ impl FileWalEngine {
         let dir = self.path.parent().context("missing WAL directory")?;
         let mut stage = tempfile::NamedTempFile::new_in(dir)?;
         stage.write_all(&bytes)?;
-        stage.as_file().sync_all()?;
+        let directory = File::open(dir)?;
+        #[cfg(target_os = "macos")]
+        let ordered = order_before_rename(file, stage.as_file(), &directory)?;
+        #[cfg(not(target_os = "macos"))]
+        let ordered = false;
+        if !ordered {
+            file.sync_data()?;
+        }
+        #[cfg(test)]
+        publication_checkpoint(&self.path, "after-sync");
+        if !ordered {
+            stage.as_file().sync_all()?;
+        }
         #[cfg(test)]
         publication_checkpoint(&self.path, "before-marker");
         stage.persist(self.path.with_extension("log.sync"))?;
         #[cfg(test)]
         publication_checkpoint(&self.path, "after-marker");
-        File::open(dir)?.sync_all()?;
+        #[cfg(target_os = "macos")]
+        if ordered {
+            // A plain fsync fallback here could acknowledge volatile data.
+            // Propagate even unsupported-operation failures at this point.
+            nix::fcntl::fcntl(&directory, nix::fcntl::FcntlArg::F_FULLFSYNC)?;
+        }
+        if !ordered {
+            directory.sync_all()?;
+        }
         #[cfg(test)]
         publication_checkpoint(&self.path, "after-directory");
         Ok(())

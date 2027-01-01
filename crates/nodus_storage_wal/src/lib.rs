@@ -398,9 +398,6 @@ impl WalEngine for FileWalEngine {
         let file = self.file.lock().unwrap();
         #[cfg(test)]
         publication_checkpoint(&self.path, "before-sync");
-        file.sync_data()?;
-        #[cfg(test)]
-        publication_checkpoint(&self.path, "after-sync");
         self.publish_synced_prefix(&file)
     }
 

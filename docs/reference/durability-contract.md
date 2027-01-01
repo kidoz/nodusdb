@@ -136,6 +136,13 @@ syncs the directory. Acknowledgement waits for all three syncs. An active
 write or publication failure fences the engine until reopen. A client
 interrupted during commit must treat the outcome as unknown.
 
+On macOS, when the WAL, marker and directory share a device that supports
+Darwin ordering barriers, the writer calls `fsync` on the WAL and
+`F_BARRIERFSYNC` on the staged marker before rename. The barrier orders
+both writes ahead of the rename. Only a successful directory
+`F_FULLFSYNC` permits acknowledgement. An unsupported barrier selects the
+ordinary file-sync path before rename. A failed final flush fences the writer.
+
 The NDBv version 2 marker carries a little-endian segment ID and byte length
 (two u64 values), a 16-byte local generation, a SHA-256 digest and a
 little-endian CRC32 of those 64 bytes. The digest covers the domain

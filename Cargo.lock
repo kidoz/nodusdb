@@ -3342,6 +3342,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "crc32fast",
+ "nix",
  "nodus_common",
  "nodus_storage_api",
  "rand 0.10.5",
