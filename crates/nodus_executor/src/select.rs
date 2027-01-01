@@ -4538,7 +4538,9 @@ mod availability_fix_tests {
     #[test]
     fn recursive_cte_respects_statement_timeout_during_run() {
         let run = crate::dml_join_tests::session();
-        run("SET statement_timeout = '50ms'").unwrap();
+        // The release build can exhaust 10,000 iterations in under 50 ms.
+        // Set the deadline well before the independent iteration limit.
+        run("SET statement_timeout = '5ms'").unwrap();
         let start = std::time::Instant::now();
         let err =
             run("WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r) SELECT * FROM r")
