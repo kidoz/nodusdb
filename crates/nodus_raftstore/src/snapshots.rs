@@ -218,10 +218,12 @@ impl NodusRaftStore {
                     .context(SnapshotArtifactError),
             );
         }
+        let _publication = self.snapshot_publication.lock().await;
         let sm = self.state_machine.read().await;
         let scope = scope(&sm);
         let mut rows = if let Some(kv) = &sm.kv {
-            kv.snapshot_rows(&scope)?
+            let kv = kv.clone();
+            tokio::task::spawn_blocking(move || kv.snapshot_rows(&scope)).await??
         } else {
             Vec::new()
         };
@@ -333,17 +335,21 @@ impl NodusRaftStore {
             }
             rows = indexed.into_values().collect();
         }
+        for row in &rows {
+            if let Some(kv) = &sm.kv {
+                validate_control(kv.as_ref(), row)?;
+            }
+        }
+        // The metadata, catalog and all MVCC rows are now owned. A newer
+        // apply may proceed, but an install or another build cannot overtake
+        // publication and replace the current descriptor out of order.
+        drop(sm);
         let tmp = self
             .snapshot_dir
             .join(format!("build-{}.tmp", uuid::Uuid::new_v4()));
         let _cleanup = StagedSnapshot(tmp.clone());
         let file = artifact(tokio::fs::File::create(&tmp).await, "create snapshot file")?;
         let mut writer = BufWriter::new(file);
-        for row in &rows {
-            if let Some(kv) = &sm.kv {
-                validate_control(kv.as_ref(), row)?;
-            }
-        }
         if use_v2 {
             v2::canonicalize(&mut rows)?;
             v2::encode(
@@ -419,13 +425,13 @@ impl NodusRaftStore {
             .join(format!("install-{}.tmp", uuid::Uuid::new_v4()));
         let _cleanup = StagedSnapshot(tmp.clone());
         let mut staged = tokio::fs::File::create(&tmp).await?;
+        let length = tokio::io::copy(
+            &mut file.take(SNAPSHOT_MEMORY_LIMIT as u64 + 1),
+            &mut staged,
+        )
+        .await?;
         anyhow::ensure!(
-            tokio::io::copy(
-                &mut file.take(SNAPSHOT_MEMORY_LIMIT as u64 + 1),
-                &mut staged
-            )
-            .await?
-                <= SNAPSHOT_MEMORY_LIMIT as u64,
+            length <= SNAPSHOT_MEMORY_LIMIT as u64,
             "snapshot exceeds 128 MiB input limit"
         );
         staged.sync_all().await?;
@@ -435,9 +441,16 @@ impl NodusRaftStore {
         reader.seek(SeekFrom::Start(0)).await?;
         let use_v2 = &prefix == b"NSNP\0\x02";
         let (catalog_header, incoming) = if use_v2 {
-            let mut bytes = Vec::new();
-            reader.read_to_end(&mut bytes).await?;
-            let (catalog, rows) = v2::decode(&bytes, &self.snapshot_group, meta)?;
+            // Decode from the private file without retaining a second,
+            // wire-sized buffer. Validate before taking the state machine
+            // lock. The atomic checkpoint still owns the decoded rows.
+            let group = self.snapshot_group.clone();
+            let expected = meta.clone();
+            let file = reader.into_inner().into_std().await;
+            let (catalog, rows) = tokio::task::spawn_blocking(move || {
+                v2::decode(std::io::BufReader::new(file), length, &group, &expected)
+            })
+            .await??;
             (catalog.then(nodus_catalog::CatalogSnapshot::default), rows)
         } else {
             let catalog_bytes = read_snapshot_catalog(&mut reader).await?;
@@ -458,6 +471,7 @@ impl NodusRaftStore {
             }
             (catalog, rows)
         };
+        let _publication = self.snapshot_publication.lock().await;
         let mut sm = self.state_machine.write().await;
         anyhow::ensure!(
             meta.last_log_id >= sm.last_applied_log

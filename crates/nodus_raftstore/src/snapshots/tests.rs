@@ -567,3 +567,67 @@ async fn oversized_checkpoint_defers_without_advancing_or_stopping_apply() {
         vec![Bytes::from_static(b"later")]
     );
 }
+
+#[tokio::test]
+async fn streamed_decoder_handles_fragmented_reads_and_rejects_trailing_data() {
+    struct Fragmented<'a>(&'a [u8]);
+    impl std::io::Read for Fragmented<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = buf.len().min(3);
+            std::io::Read::read(&mut self.0, &mut buf[..count])
+        }
+    }
+    let (mut source, _, compatibility, _) = mvcc_source().await;
+    compatibility.finalized.store(2, Ordering::SeqCst);
+    compatibility.formats.lock().unwrap().insert(2, 2);
+    let mut snapshot = source.build_snapshot().await.unwrap();
+    let mut bytes = Vec::new();
+    snapshot.snapshot.read_to_end(&mut bytes).await.unwrap();
+    let length = bytes.len() as u64;
+    let decode = |bytes: &[u8]| v2::decode(Fragmented(bytes), length, "shard-a", &snapshot.meta);
+    assert_eq!(decode(&bytes).unwrap().1.len(), 2);
+    bytes.push(0);
+    assert!(decode(&bytes).is_err());
+    bytes.truncate(length as usize - 1);
+    assert!(decode(&bytes).is_err());
+}
+
+#[tokio::test]
+async fn publishing_a_frozen_snapshot_allows_apply_and_keeps_the_original_cut() {
+    let (mut source, _, compatibility, _) = mvcc_source().await;
+    compatibility.finalized.store(2, Ordering::SeqCst);
+    compatibility.formats.lock().unwrap().insert(2, 2);
+    let entry = |index| Entry {
+        log_id: LogId::new(openraft::CommittedLeaderId::new(1, 1), index),
+        payload: EntryPayload::Blank,
+    };
+    source.apply_to_state_machine(&[entry(1)]).await.unwrap();
+    let mut builder = source.clone();
+    let descriptor = source.current_snapshot_meta.clone();
+    let pause = descriptor.write().await;
+    let build = tokio::spawn(async move { builder.build_snapshot().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if std::fs::read_dir(&source.snapshot_dir).unwrap().any(|e| {
+                e.unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("build-")
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(source.snapshot_publication.try_lock().is_err());
+        source.apply_to_state_machine(&[entry(2)]).await.unwrap();
+    })
+    .await
+    .expect("snapshot publication held the apply lock");
+    drop(pause);
+    let snapshot = build.await.unwrap();
+    assert_eq!(snapshot.meta.last_log_id, Some(entry(1).log_id));
+    assert_eq!(
+        source.state_machine.read().await.last_applied_log,
+        Some(entry(2).log_id)
+    );
+}

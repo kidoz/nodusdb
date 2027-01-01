@@ -464,6 +464,13 @@ participate again. The server also reports HTTP 503 at `/readyz` when a
 hosted Raft worker stops and rejects local SQL reads from the stopped group.
 
 
+A builder freezes the checkpoint rows and membership under the state
+machine lock, then releases it before encoding and syncing the artifact.
+Concurrent installs and builds serialize publication. The v2 installer
+parses the staged file incrementally, hashes the consumed payload and
+checks the trailer before applying any rows. It retains the decoded
+checkpoint and the 128 MiB input and checkpoint limits.
+
 Each KV-backed Raft group keeps at most 256 decoded entries with at most
 4 MiB of serialized payload in its tail cache. Index, term and size metadata
 still grow with the retained log. The limits exclude the KV engine, the

@@ -3,7 +3,7 @@ use super::*;
 use nodus_storage_api::SnapshotValue;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::{Cursor, Read};
+use std::io::{Read, Take};
 
 /// Supplied by a trusted, durable cluster-version/capability authority. The
 /// server uses the replicated meta authority; v1 remains the default until
@@ -161,44 +161,53 @@ pub(super) async fn encode(
     Ok(())
 }
 
-fn integer(input: &mut Cursor<&[u8]>) -> anyhow::Result<u64> {
+// Hash exactly the bytes consumed by the parser. The Take boundary keeps
+// lengths inside the payload and excludes the checksum from the digest.
+struct Payload<R> {
+    source: R,
+    hash: Sha256,
+}
+
+impl<R: Read> Read for Payload<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.source.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn integer(input: &mut impl Read) -> anyhow::Result<u64> {
     let mut bytes = [0; 8];
-    Read::read_exact(input, &mut bytes)?;
+    input.read_exact(&mut bytes)?;
     Ok(u64::from_be_bytes(bytes))
 }
-fn blob(input: &mut Cursor<&[u8]>) -> anyhow::Result<Vec<u8>> {
-    let size = usize::try_from(integer(input)?)?;
-    anyhow::ensure!(
-        size <= input
-            .get_ref()
-            .len()
-            .saturating_sub(input.position() as usize),
-        "truncated snapshot field"
-    );
-    let mut bytes = vec![0; size];
-    Read::read_exact(input, &mut bytes)?;
+
+fn blob(input: &mut Take<impl Read>) -> anyhow::Result<Vec<u8>> {
+    let size = integer(input)?;
+    anyhow::ensure!(size <= input.limit(), "truncated snapshot field");
+    let mut bytes = vec![0; usize::try_from(size)?];
+    input.read_exact(&mut bytes)?;
     Ok(bytes)
 }
 
 pub(super) fn decode(
-    data: &[u8],
+    source: impl Read,
+    length: u64,
     group: &str,
     meta: &NodusSnapshotMeta,
 ) -> anyhow::Result<(bool, Vec<SnapshotRow>)> {
     anyhow::ensure!(
-        data.len() >= 6 + 8 + 8 + 32 && data.len() <= SNAPSHOT_MEMORY_LIMIT,
+        (6 + 8 + 8 + 32..=SNAPSHOT_MEMORY_LIMIT as u64).contains(&length),
         "invalid snapshot size"
     );
-    let (payload, digest) = data.split_at(data.len() - 32);
-    anyhow::ensure!(
-        Sha256::digest(payload).as_slice() == digest,
-        "snapshot checksum mismatch"
-    );
-    anyhow::ensure!(
-        &payload[..6] == b"NSNP\0\x02",
-        "unsupported snapshot format"
-    );
-    let mut input = Cursor::new(&payload[6..]);
+    let mut input = Payload {
+        source,
+        hash: Sha256::new(),
+    }
+    .take(length - 32);
+    let mut prefix = [0; 6];
+    input.read_exact(&mut prefix)?;
+    anyhow::ensure!(&prefix == b"NSNP\0\x02", "unsupported snapshot format");
     let header: Header = serde_json::from_slice(&blob(&mut input)?)?;
     anyhow::ensure!(header.group == group, "snapshot group identity mismatch");
     anyhow::ensure!(
@@ -206,17 +215,14 @@ pub(super) fn decode(
         "snapshot metadata does not match payload"
     );
     let count = integer(&mut input)?;
-    anyhow::ensure!(
-        count <= (payload.len() / 16) as u64,
-        "invalid snapshot row count"
-    );
+    anyhow::ensure!(count <= input.limit() / 16, "invalid snapshot row count");
     let mut rows = Vec::new();
     let mut size = 0usize;
     for _ in 0..count {
         let key = Bytes::from(blob(&mut input)?);
         let count = integer(&mut input)?;
         anyhow::ensure!(
-            count > 0 && count <= (payload.len() / 9) as u64,
+            count > 0 && count <= input.limit() / 9,
             "invalid snapshot version count"
         );
         let mut versions = Vec::new();
@@ -254,9 +260,14 @@ pub(super) fn decode(
         validate_chain(&row)?;
         rows.push(row);
     }
+    anyhow::ensure!(input.limit() == 0, "trailing snapshot records");
+    let Payload { mut source, hash } = input.into_inner();
+    let mut expected = [0; 32];
+    source.read_exact(&mut expected)?;
     anyhow::ensure!(
-        input.position() as usize == input.get_ref().len(),
-        "trailing snapshot records"
+        hash.finalize().as_slice() == expected,
+        "snapshot checksum mismatch"
     );
+    anyhow::ensure!(source.read(&mut [0])? == 0, "trailing snapshot bytes");
     Ok((header.catalog, rows))
 }

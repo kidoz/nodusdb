@@ -892,6 +892,9 @@ pub struct NodusRaftStore {
     /// `{snapshot_dir}/current.snap`), served by `get_current_snapshot`. Persisted
     /// via `meta` and recovered on restart so a node resumes from the snapshot.
     current_snapshot_meta: Arc<RwLock<Option<NodusSnapshotMeta>>>,
+    /// Serialize snapshot publishers without holding up normal apply during
+    /// encoding or fsync. Always acquire before the state machine lock.
+    snapshot_publication: Arc<tokio::sync::Mutex<()>>,
     /// Fault-injection hook: while set, `build_atomic_snapshot` fails before
     /// touching storage, so tests can exercise the build-error path (which
     /// must defer, never fail the group) without breaking the filesystem.
@@ -970,6 +973,7 @@ impl NodusRaftStore {
             deferred_purge: Default::default(),
             telemetry_observer: Arc::new(|_| {}),
             snapshot_dir: temp_snapshot_dir(),
+            snapshot_publication: Default::default(),
             current_snapshot_meta: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             fail_builds_for_test: Arc::new(AtomicBool::new(false)),
@@ -1106,6 +1110,7 @@ impl NodusRaftStore {
             deferred_purge: Default::default(),
             telemetry_observer: Arc::new(|_| {}),
             snapshot_dir,
+            snapshot_publication: Default::default(),
             current_snapshot_meta: Arc::new(RwLock::new(snapshot_meta)),
             #[cfg(test)]
             fail_builds_for_test: Arc::new(AtomicBool::new(false)),
