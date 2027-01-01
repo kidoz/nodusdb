@@ -969,7 +969,7 @@ async fn execute(
         .context("catalog response omitted table id")?
         .to_owned();
     let body = cluster
-        .admin_post(0, &format!("/api/v1/shards/{table}/init"))
+        .post_to_meta_leader(&format!("/api/v1/shards/{table}/init"))
         .await?;
     cluster
         .wait_for_shards(&table, &body, &["shard_id"], Duration::from_secs(60))
@@ -1006,7 +1006,7 @@ async fn execute(
     wait_for_acknowledged(&workload, 100).await?;
     set_phase(&phase, "backup");
     let started = Instant::now();
-    let backup = cluster.admin_post(0, "/api/v1/backups").await?;
+    let backup = cluster.post_to_meta_leader("/api/v1/backups").await?;
     if backup["status"] != "Completed" {
         bail!("backup did not complete: {backup}");
     }
@@ -1015,7 +1015,7 @@ async fn execute(
         .context("backup omitted id")?
         .to_owned();
     let verified = cluster
-        .admin_post(0, &format!("/api/v1/backups/{backup_id}/verify"))
+        .post_to_meta_leader(&format!("/api/v1/backups/{backup_id}/verify"))
         .await?;
     if verified["verified"] != true {
         bail!("backup verification failed: {verified}");

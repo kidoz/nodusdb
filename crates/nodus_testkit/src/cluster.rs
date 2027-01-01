@@ -293,20 +293,55 @@ impl ClusterFixture {
         table: &str,
         nodes: &str,
     ) -> Result<serde_json::Value> {
-        let deadline = Instant::now() + Duration::from_secs(60);
         let path = format!("/api/v1/shards/{table}/rebalance?nodes={nodes}");
+        self.post_to_leader(&path, Some(table)).await
+    }
+
+    /// Upgrade status requires a successful ReadIndex on the current meta
+    /// leader. Retry explicit preflight redirects, never an uncertain POST.
+    pub async fn post_to_meta_leader(&self, path: &str) -> Result<serde_json::Value> {
+        self.post_to_leader(path, None).await
+    }
+
+    async fn post_to_leader(
+        &self,
+        path: &str,
+        wait_for_split: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            match self.admin_post(0, &path).await {
-                Err(error)
-                    if Instant::now() < deadline
-                        && error
-                            .to_string()
-                            .contains(&format!("migration in flight for table {table};")) =>
-                {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+            anyhow::ensure!(Instant::now() < deadline, "no ready meta leader for {path}");
+            for (idx, node) in self.nodes.iter().enumerate() {
+                if !node.is_running() {
+                    continue;
                 }
-                result => return result,
+                let status = self.admin_get(idx, "/api/v1/upgrade").await?;
+                if !status["phase"].is_string() {
+                    continue;
+                }
+                let error = match self.admin_post(idx, path).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => error,
+                };
+                let code = error
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(reqwest::Error::status);
+                let message = error.to_string();
+                let pending = code == Some(reqwest::StatusCode::CONFLICT)
+                    && wait_for_split.is_some_and(|table| {
+                        message.contains(&format!("migration in flight for table {table};"))
+                    });
+                let moved = code == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                    && (message.contains("backup journal scan failed:")
+                        || message.contains("migration journal scan failed:")
+                        || message.contains("meta read barrier failed:"))
+                    && message.contains("has to forward request to");
+                if Instant::now() >= deadline || !(pending || moved) {
+                    return Err(error);
+                }
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 

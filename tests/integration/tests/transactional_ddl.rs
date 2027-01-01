@@ -349,7 +349,7 @@ async fn journaled_snapshot_restores_one_side_of_a_distributed_ddl_commit() -> R
 async fn placement_upgrade_rebalances_a_live_cluster_and_preserves_rows() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let certs = nodus_testkit::write_test_certs(dir.path());
-    let cluster = ClusterFixture::start_cluster_mtls(3, &certs, |_| {}).await?;
+    let mut cluster = ClusterFixture::start_cluster_mtls(3, &certs, |_| {}).await?;
     cluster.upgrade_to("placement-cas-v7").await?;
     let writer = cluster.pg_client(0).await?;
     writer
@@ -361,13 +361,49 @@ async fn placement_upgrade_rebalances_a_live_cluster_and_preserves_rows() -> Res
         .admin_get(0, "/api/v1/catalog/table?name=placed")
         .await?;
     let id = info["id"].as_str().context("missing table")?;
-    let response = post_to_meta_leader(
-        &cluster,
-        &format!("/api/v1/shards/{id}/rebalance?nodes=2,1"),
-    )
-    .await?;
+    // Force the placement request to find a leader other than the seed.
+    // Wait for election before restarting the seed so it cannot retain its term.
+    drop(writer);
+    cluster.stop(0).await?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if cluster.admin_get(1, "/api/v1/upgrade").await?["phase"].is_string()
+            || cluster.admin_get(2, "/api/v1/upgrade").await?["phase"].is_string()
+        {
+            break;
+        }
+        ensure!(Instant::now() < deadline, "no replacement meta leader");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    cluster.restart(0).await?;
     ensure!(
-        response["assignments"][0]["node"] == "2",
+        cluster.wait_ready(0, Duration::from_secs(60)).await,
+        "seed failed to rejoin"
+    );
+    ensure!(
+        cluster.wait_nodes_live(3, Duration::from_secs(60)).await,
+        "cluster did not recover"
+    );
+    let path = format!("/api/v1/shards/{id}");
+    let map = cluster.admin_get(0, &path).await?;
+    let source = map["shards"][0]["id"]
+        .as_str()
+        .context("missing placement")?;
+    let split = cluster
+        .post_to_meta_leader(&format!("{path}/split?shard={source}&key={id}:2"))
+        .await?;
+    cluster
+        .wait_for_shards(id, &split, &["left", "right"], Duration::from_secs(60))
+        .await?;
+    let response = cluster.rebalance_after_split(id, "2,1").await?;
+    let writer = cluster.pg_client(0).await?;
+    ensure!(
+        response["assignments"]
+            .as_array()
+            .is_some_and(|assignments| assignments.len() == 2
+                && ["1", "2"]
+                    .iter()
+                    .all(|node| assignments.iter().any(|a| a["node"] == *node))),
         "unexpected rebalance {response}"
     );
     assert_eq!(

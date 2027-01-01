@@ -40,7 +40,7 @@ async fn initialize_table(cluster: &ClusterFixture) -> (String, String) {
         .unwrap()
         .to_owned();
     let body = cluster
-        .admin_post(0, &format!("/api/v1/shards/{table}/init"))
+        .post_to_meta_leader(&format!("/api/v1/shards/{table}/init"))
         .await
         .unwrap();
     cluster
@@ -236,10 +236,9 @@ async fn create_index_after_snapshot_catchup_replicates_every_entry() {
 
     let source = group.strip_prefix("shard-").unwrap();
     let split = cluster
-        .admin_post(
-            0,
-            &format!("/api/v1/shards/{table}/split?shard={source}&key={table}:3000"),
-        )
+        .post_to_meta_leader(&format!(
+            "/api/v1/shards/{table}/split?shard={source}&key={table}:3000"
+        ))
         .await
         .unwrap();
     let split_map = cluster
